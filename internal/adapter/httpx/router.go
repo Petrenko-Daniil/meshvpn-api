@@ -211,6 +211,12 @@ func AuditRegisteredRoutes(routes []web.Route, declared []RouteAccess, policy *a
 
 	var errs []string
 	for _, r := range routes {
+		// Laravel mounts a built-in JSON 404 fallback under APIPrefix for
+		// unmatched routes; it serves no resource and always returns 404.
+		if r.Handler == "go.laravel.com.notFound" {
+			continue
+		}
+
 		hasPublic := slices.Contains(r.Middleware, PublicRouteMiddlewareName)
 		hasBearer := slices.Contains(r.Middleware, BearerAuthMiddlewareName)
 		hasPerm := slices.Contains(r.Middleware, RequirePermMiddlewareName) || slices.Contains(r.Middleware, RequireNetPermMiddlewareName)

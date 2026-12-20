@@ -2,17 +2,62 @@ package services
 
 import (
 	"context"
+	"time"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
+
+	"meshvpn.local/admin-api/internal/adapter/broadcaster"
+	"meshvpn.local/admin-api/internal/adapter/clock"
+	"meshvpn.local/admin-api/internal/adapter/dbstore"
+	"meshvpn.local/admin-api/internal/adapter/hasher"
+	"meshvpn.local/admin-api/internal/adapter/ratelimit"
+	domainauth "meshvpn.local/admin-api/internal/domain/auth"
+	"meshvpn.local/admin-api/internal/domain/authz"
+	"meshvpn.local/admin-api/internal/domain/fleet"
+	"meshvpn.local/admin-api/internal/domain/realtime"
 )
 
-// Services holds the application's wired domain services.
-type Services struct{}
+// Services holds the application's wired domain services and adapters.
+type Services struct {
+	Policy   *authz.Policy
+	Auth     *domainauth.Service
+	Fleet    *fleet.Service
+	Realtime realtime.Publisher
+}
 
 // New constructs Services from the environment and application container.
-func New(env *config.Env, app *laravel.App) Services {
-	return Services{}
+func New(env *config.Env, _ *laravel.App) Services {
+	policy := authz.NewDefaultPolicy()
+
+	sessionTTL := 12 * time.Hour
+	if raw := env.String("OPERATOR_SESSION_TTL", ""); raw != "" {
+		if parsed, err := time.ParseDuration(raw); err == nil && parsed > 0 {
+			sessionTTL = parsed
+		}
+	}
+
+	accountPerMin := env.Int("LOGIN_RATE_LIMIT_ACCOUNT_PER_MINUTE", 5)
+	ipPerMin := env.Int("LOGIN_RATE_LIMIT_IP_PER_MINUTE", 20)
+
+	authSvc := domainauth.NewService(
+		dbstore.TxRunner{},
+		dbstore.AuthStore{},
+		hasher.Bcrypt{},
+		ratelimit.NewLoginLimiter(accountPerMin, ipPerMin),
+		policy,
+		clock.LaravelClock{},
+		sessionTTL,
+	)
+
+	fleetSvc := fleet.NewService(dbstore.FleetStore{}, policy)
+
+	return Services{
+		Policy:   policy,
+		Auth:     authSvc,
+		Fleet:    fleetSvc,
+		Realtime: broadcaster.ReverbPublisher{},
+	}
 }
 
 // From retrieves Services from the application context.
