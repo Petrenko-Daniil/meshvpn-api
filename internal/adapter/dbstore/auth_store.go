@@ -1,0 +1,249 @@
+package dbstore
+
+import (
+	"context"
+	"time"
+
+	"go.laravel.com/db"
+
+	"meshvpn.local/admin-api/internal/domain"
+	"meshvpn.local/admin-api/internal/domain/audit"
+	"meshvpn.local/admin-api/internal/domain/auth"
+	"meshvpn.local/admin-api/internal/domain/authz"
+	"meshvpn.local/admin-api/internal/domain/fleet"
+)
+
+// AuthStore implements domain/auth.Store using go.laravel.com/db.
+type AuthStore struct{}
+
+type operatorRow struct {
+	ID           int64      `db:"id"`
+	Handle       string     `db:"handle"`
+	Role         string     `db:"role"`
+	PasswordHash string     `db:"password_hash"`
+	DisabledAt   *time.Time `db:"disabled_at"`
+	CreatedAt    time.Time  `db:"created_at"`
+	UpdatedAt    time.Time  `db:"updated_at"`
+}
+
+func toDomainOperator(r operatorRow) auth.Operator {
+	var disabledAt *time.Time
+	if r.DisabledAt != nil {
+		t := r.DisabledAt.UTC()
+		disabledAt = &t
+	}
+	return auth.Operator{
+		ID:           r.ID,
+		Handle:       r.Handle,
+		Role:         authz.Role(r.Role),
+		PasswordHash: r.PasswordHash,
+		DisabledAt:   disabledAt,
+		CreatedAt:    r.CreatedAt.UTC(),
+		UpdatedAt:    r.UpdatedAt.UTC(),
+	}
+}
+
+func (AuthStore) FindOperatorByHandle(ctx context.Context, handle string) (auth.Operator, error) {
+	row, err := db.SelectOne[operatorRow](ctx,
+		"select id, handle, role, password_hash, disabled_at, created_at, updated_at from operators where handle = ?",
+		handle,
+	)
+	if err != nil {
+		return auth.Operator{}, mapDBError(err)
+	}
+	return toDomainOperator(row), nil
+}
+
+func (AuthStore) FindOperatorByID(ctx context.Context, id int64) (auth.Operator, error) {
+	row, err := db.SelectOne[operatorRow](ctx,
+		"select id, handle, role, password_hash, disabled_at, created_at, updated_at from operators where id = ?",
+		id,
+	)
+	if err != nil {
+		return auth.Operator{}, mapDBError(err)
+	}
+	return toDomainOperator(row), nil
+}
+
+func (AuthStore) CreateOperator(ctx context.Context, op *auth.Operator) error {
+	id, err := db.Table("operators").InsertGetID(ctx, db.Values{
+		"handle":        op.Handle,
+		"role":          string(op.Role),
+		"password_hash": op.PasswordHash,
+		"disabled_at":   op.DisabledAt,
+		"created_at":    op.CreatedAt.UTC(),
+		"updated_at":    op.UpdatedAt.UTC(),
+	})
+	if err != nil {
+		return mapDBError(err)
+	}
+	op.ID = id
+	return nil
+}
+
+func (AuthStore) UpdateOperatorPasswordHash(ctx context.Context, operatorID int64, passwordHash string, updatedAt time.Time) error {
+	_, err := db.Exec(ctx,
+		"update operators set password_hash = ?, updated_at = ? where id = ?",
+		passwordHash, updatedAt.UTC(), operatorID,
+	)
+	return mapDBError(err)
+}
+
+func (AuthStore) ListOperatorNetworkGrants(ctx context.Context, operatorID int64) (map[string]authz.Role, error) {
+	type grantRow struct {
+		NetworkID string `db:"network_id"`
+		Role      string `db:"role"`
+	}
+	rows, err := db.Select[grantRow](ctx,
+		"select network_id, role from operator_network_grants where operator_id = ?",
+		operatorID,
+	)
+	if err != nil {
+		return nil, mapDBError(err)
+	}
+	grants := make(map[string]authz.Role, len(rows))
+	for _, r := range rows {
+		grants[r.NetworkID] = authz.Role(r.Role)
+	}
+	return grants, nil
+}
+
+func (AuthStore) GetNetworkForOperator(ctx context.Context, operatorID int64, networkID string) (fleet.Network, error) {
+	type netRow struct {
+		ID            string    `db:"id"`
+		Name          string    `db:"name"`
+		AuthorityNode string    `db:"authority_node"`
+		Role          string    `db:"role"`
+		PeersCount    int       `db:"peers_count"`
+		Region        string    `db:"region"`
+		UpdatedAt     time.Time `db:"updated_at"`
+	}
+	row, err := db.SelectOne[netRow](ctx, `
+		select n.id, n.name, n.authority_node, g.role, n.peers_count, n.region, n.updated_at
+		from networks n
+		inner join operator_network_grants g on g.network_id = n.id
+		where g.operator_id = ? and n.id = ?
+	`, operatorID, networkID)
+	if err != nil {
+		return fleet.Network{}, mapDBError(err)
+	}
+	return fleet.Network{
+		ID:            row.ID,
+		Name:          row.Name,
+		AuthorityNode: row.AuthorityNode,
+		Role:          authz.Role(row.Role),
+		PeersCount:    row.PeersCount,
+		Region:        row.Region,
+		UpdatedAt:     row.UpdatedAt.UTC(),
+	}, nil
+}
+
+func (AuthStore) GrantNetworkAccess(ctx context.Context, operatorID int64, networkID string, role authz.Role, createdAt time.Time) error {
+	// Ensure the target network exists before creating the grant so callers get
+	// a clear ErrNotFound rather than an opaque foreign key error.
+	if _, err := db.SelectOne[string](ctx, "select id from networks where id = ?", networkID); err != nil {
+		return mapDBError(err)
+	}
+	_, err := db.Table("operator_network_grants").InsertGetID(ctx, db.Values{
+		"operator_id": operatorID,
+		"network_id":  networkID,
+		"role":        string(role),
+		"created_at":  createdAt.UTC(),
+	})
+	return mapDBError(err)
+}
+
+func (AuthStore) CreateSession(ctx context.Context, sess *auth.Session) error {
+	id, err := db.Table("operator_sessions").InsertGetID(ctx, db.Values{
+		"operator_id": sess.OperatorID,
+		"network_id":  sess.NetworkID,
+		"token_hash":  sess.TokenHash,
+		"expires_at":  sess.ExpiresAt.UTC(),
+		"revoked_at":  sess.RevokedAt,
+		"last_used_at": sess.LastUsedAt,
+		"created_ip":  sess.CreatedIP,
+		"created_at":  sess.CreatedAt.UTC(),
+	})
+	if err != nil {
+		return mapDBError(err)
+	}
+	sess.ID = id
+	return nil
+}
+
+type sessionRow struct {
+	ID         int64      `db:"id"`
+	OperatorID int64      `db:"operator_id"`
+	NetworkID  string     `db:"network_id"`
+	TokenHash  string     `db:"token_hash"`
+	ExpiresAt  time.Time  `db:"expires_at"`
+	RevokedAt  *time.Time `db:"revoked_at"`
+	LastUsedAt *time.Time `db:"last_used_at"`
+	CreatedIP  *string    `db:"created_ip"`
+	CreatedAt  time.Time  `db:"created_at"`
+}
+
+func (AuthStore) FindSessionByTokenHash(ctx context.Context, tokenHash string) (auth.Session, error) {
+	row, err := db.SelectOne[sessionRow](ctx, `
+		select id, operator_id, network_id, token_hash, expires_at, revoked_at, last_used_at, created_ip, created_at
+		from operator_sessions
+		where token_hash = ?
+	`, tokenHash)
+	if err != nil {
+		return auth.Session{}, mapDBError(err)
+	}
+	var revokedAt, lastUsedAt *time.Time
+	if row.RevokedAt != nil {
+		t := row.RevokedAt.UTC()
+		revokedAt = &t
+	}
+	if row.LastUsedAt != nil {
+		t := row.LastUsedAt.UTC()
+		lastUsedAt = &t
+	}
+	return auth.Session{
+		ID:         row.ID,
+		OperatorID: row.OperatorID,
+		NetworkID:  row.NetworkID,
+		TokenHash:  row.TokenHash,
+		ExpiresAt:  row.ExpiresAt.UTC(),
+		RevokedAt:  revokedAt,
+		LastUsedAt: lastUsedAt,
+		CreatedIP:  row.CreatedIP,
+		CreatedAt:  row.CreatedAt.UTC(),
+	}, nil
+}
+
+func (AuthStore) RevokeSession(ctx context.Context, sessionID int64, revokedAt time.Time) error {
+	res, err := db.Exec(ctx,
+		"update operator_sessions set revoked_at = ? where id = ? and revoked_at is null",
+		revokedAt.UTC(), sessionID,
+	)
+	if err != nil {
+		return mapDBError(err)
+	}
+	if affected, err := res.RowsAffected(); err == nil && affected == 0 {
+		return domain.ErrUnauthorized
+	}
+	return nil
+}
+
+func (AuthStore) AppendAudit(ctx context.Context, entry audit.Entry) error {
+	encodedDetails, err := audit.EncodeDetails(entry.Details)
+	if err != nil {
+		return err
+	}
+	_, err = db.Table("audit_logs").InsertGetID(ctx, db.Values{
+		"occurred_at":       entry.OccurredAt.UTC(),
+		"actor_operator_id": entry.ActorOperatorID,
+		"actor_handle":      entry.ActorHandle,
+		"action":            entry.Action,
+		"outcome":           entry.Outcome,
+		"network_id":        entry.NetworkID,
+		"target_type":       entry.TargetType,
+		"target_id":         entry.TargetID,
+		"remote_ip":         entry.RemoteIP,
+		"details_json":      encodedDetails,
+	})
+	return mapDBError(err)
+}

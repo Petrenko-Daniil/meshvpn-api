@@ -15,7 +15,7 @@ import (
 
 type fixedClock struct{ now time.Time }
 
-func (c *fixedClock) NowUTC() time.Time { return c.now.UTC() }
+func (c *fixedClock) NowUTC(context.Context) time.Time { return c.now.UTC() }
 
 type fakeTx struct{ txCount int }
 

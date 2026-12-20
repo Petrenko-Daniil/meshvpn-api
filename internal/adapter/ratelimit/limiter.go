@@ -1,0 +1,58 @@
+package ratelimit
+
+import (
+	"context"
+	"errors"
+
+	"go.laravel.com/rate"
+
+	"meshvpn.local/admin-api/internal/domain"
+)
+
+// LoginLimiter enforces independent per-account and per-IP login rate limits
+// through go.laravel.com/rate.
+type LoginLimiter struct {
+	accountLimit rate.Limit
+	ipLimit      rate.Limit
+}
+
+// NewLoginLimiter constructs a LoginLimiter with per-minute ceilings.
+func NewLoginLimiter(accountPerMinute, ipPerMinute int) *LoginLimiter {
+	if accountPerMinute <= 0 {
+		accountPerMinute = 5
+	}
+	if ipPerMinute <= 0 {
+		ipPerMinute = 20
+	}
+	return &LoginLimiter{
+		accountLimit: rate.PerMinute(accountPerMinute),
+		ipLimit:      rate.PerMinute(ipPerMinute),
+	}
+}
+
+func (l *LoginLimiter) AllowLogin(ctx context.Context, accountKey, ipKey string) error {
+	if accountKey != "" {
+		if _, err := rate.Attempt(ctx, "login:account:"+accountKey, l.accountLimit); err != nil {
+			if tooMany, ok := errors.AsType[*rate.TooManyAttemptsError](err); ok {
+				return &domain.RateLimitedError{RetryAfter: tooMany.RetryAfter}
+			}
+			return err
+		}
+	}
+	if ipKey != "" {
+		if _, err := rate.Attempt(ctx, "login:ip:"+ipKey, l.ipLimit); err != nil {
+			if tooMany, ok := errors.AsType[*rate.TooManyAttemptsError](err); ok {
+				return &domain.RateLimitedError{RetryAfter: tooMany.RetryAfter}
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func (l *LoginLimiter) ClearAccount(ctx context.Context, accountKey string) error {
+	if accountKey == "" {
+		return nil
+	}
+	return rate.Clear(ctx, "login:account:"+accountKey)
+}

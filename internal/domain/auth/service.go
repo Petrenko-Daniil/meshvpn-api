@@ -117,7 +117,7 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 		return LoginResult{}, &domain.ValidationError{Field: "credential", Message: "credential is required"}
 	}
 
-	now := s.clock.NowUTC()
+	now := s.clock.NowUTC(ctx)
 	accountKey := strings.ToLower(handle)
 
 	if s.limiter != nil {
@@ -285,7 +285,7 @@ func (s *Service) AuthenticateToken(ctx context.Context, rawToken string) (*Prin
 		return nil, err
 	}
 
-	now := s.clock.NowUTC()
+	now := s.clock.NowUTC(ctx)
 	if sess.RevokedAt != nil || !sess.ExpiresAt.After(now) {
 		return nil, domain.ErrUnauthorized
 	}
@@ -355,7 +355,7 @@ func (s *Service) Logout(ctx context.Context, principal *Principal, remoteIP str
 	if err := s.policy.Authorize(&principal.Subject, authz.PermSessionRevoke); err != nil {
 		return err
 	}
-	now := s.clock.NowUTC()
+	now := s.clock.NowUTC(ctx)
 	targetType := "operator_session"
 	targetID := strconv.FormatInt(principal.SessionID, 10)
 	actorID := principal.Subject.OperatorID
@@ -417,7 +417,7 @@ func (s *Service) CreateOperator(ctx context.Context, in CreateOperatorInput) (O
 		return Operator{}, err
 	}
 
-	now := s.clock.NowUTC()
+	now := s.clock.NowUTC(ctx)
 	actor := strings.TrimSpace(in.ActorHandle)
 	if actor == "" {
 		actor = "cli"
