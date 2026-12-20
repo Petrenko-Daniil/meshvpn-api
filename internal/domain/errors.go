@@ -1,0 +1,49 @@
+package domain
+
+import (
+	"errors"
+	"fmt"
+	"time"
+)
+
+var (
+	// ErrUnauthorized indicates missing, expired, or revoked authentication.
+	ErrUnauthorized = errors.New("unauthorized")
+	// ErrInvalidCredentials indicates failed operator authentication without
+	// revealing whether the account exists or the password was wrong.
+	ErrInvalidCredentials = fmt.Errorf("invalid credentials: %w", ErrUnauthorized)
+	// ErrForbidden indicates an authenticated operator lacks a required permission.
+	ErrForbidden = errors.New("forbidden")
+	// ErrNotFound indicates a resource does not exist or is outside the caller's grants.
+	ErrNotFound = errors.New("not found")
+	// ErrConflict indicates a uniqueness or state conflict.
+	ErrConflict = errors.New("conflict")
+	// ErrInvalidInput indicates invalid caller input.
+	ErrInvalidInput = errors.New("invalid input")
+)
+
+// ValidationError describes a single invalid input field.
+type ValidationError struct {
+	Field   string
+	Message string
+}
+
+func (e *ValidationError) Error() string {
+	if e.Field == "" {
+		return e.Message
+	}
+	return fmt.Sprintf("%s: %s", e.Field, e.Message)
+}
+
+func (e *ValidationError) Unwrap() error {
+	return ErrInvalidInput
+}
+
+// RateLimitedError indicates an action exceeded its allowed attempt rate.
+type RateLimitedError struct {
+	RetryAfter time.Duration
+}
+
+func (e *RateLimitedError) Error() string {
+	return "too many attempts"
+}

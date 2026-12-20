@@ -1,0 +1,98 @@
+package auth
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"time"
+
+	"meshvpn.local/admin-api/internal/domain/authz"
+	"meshvpn.local/admin-api/internal/domain/fleet"
+)
+
+// Operator is an admin console operator account stored in the admin database.
+type Operator struct {
+	ID           int64
+	Handle       string
+	Role         authz.Role
+	PasswordHash string
+	DisabledAt   *time.Time
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+}
+
+// Session is a hashed bearer token session in operator_sessions.
+type Session struct {
+	ID         int64
+	OperatorID int64
+	NetworkID  string
+	TokenHash  string
+	ExpiresAt  time.Time
+	RevokedAt  *time.Time
+	LastUsedAt *time.Time
+	CreatedIP  *string
+	CreatedAt  time.Time
+}
+
+// Principal is the authenticated operator and active session attached to a request.
+type Principal struct {
+	SessionID int64
+	NetworkID string
+	ExpiresAt time.Time
+	Subject   authz.Subject
+}
+
+// OperatorSummary is the public JSON view of an operator in session responses.
+type OperatorSummary struct {
+	Handle string     `json:"handle"`
+	Role   authz.Role `json:"role"`
+}
+
+// LoginInput carries credentials for POST /auth/login.
+type LoginInput struct {
+	NetworkID  string
+	Handle     string
+	Credential string
+	RemoteIP   string
+}
+
+// LoginResult matches AuthSession returned once on POST /auth/login.
+type LoginResult struct {
+	Token     string          `json:"token"`
+	ExpiresAt int64           `json:"expiresAt"`
+	Operator  OperatorSummary `json:"operator"`
+	Network   fleet.Network   `json:"network"`
+}
+
+// SessionView is returned by GET /auth/session. It intentionally omits the
+// bearer token because tokens are stored only as hashes.
+type SessionView struct {
+	ExpiresAt int64           `json:"expiresAt"`
+	Operator  OperatorSummary `json:"operator"`
+	Network   fleet.Network   `json:"network"`
+}
+
+// CreateOperatorInput describes parameters for creating an operator from CLI.
+type CreateOperatorInput struct {
+	Handle         string
+	Role           authz.Role
+	Password       string
+	GrantNetworkID string
+	ActorHandle    string
+}
+
+// HashToken returns the SHA-256 hex digest of a raw bearer token.
+func HashToken(rawToken string) string {
+	sum := sha256.Sum256([]byte(rawToken))
+	return hex.EncodeToString(sum[:])
+}
+
+// GenerateOpaqueToken generates a cryptographically random 256-bit bearer token.
+func GenerateOpaqueToken() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}

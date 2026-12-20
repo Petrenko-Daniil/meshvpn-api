@@ -1,0 +1,291 @@
+package auth_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"meshvpn.local/admin-api/internal/domain"
+	"meshvpn.local/admin-api/internal/domain/audit"
+	"meshvpn.local/admin-api/internal/domain/auth"
+	"meshvpn.local/admin-api/internal/domain/authz"
+	"meshvpn.local/admin-api/internal/domain/fleet"
+)
+
+type fixedClock struct{ now time.Time }
+
+func (c *fixedClock) NowUTC() time.Time { return c.now.UTC() }
+
+type fakeTx struct{ txCount int }
+
+func (f *fakeTx) InTx(ctx context.Context, fn func(ctx context.Context) error) error {
+	f.txCount++
+	return fn(ctx)
+}
+
+type fakeHasher struct {
+	checkCalls int
+	needsRehash bool
+}
+
+func (h *fakeHasher) Make(_ context.Context, plain string) (string, error) {
+	return "hashed:" + plain, nil
+}
+
+func (h *fakeHasher) Check(plain, hashed string) bool {
+	h.checkCalls++
+	return hashed == "hashed:"+plain
+}
+
+func (h *fakeHasher) NeedsRehash(_ context.Context, _ string) bool {
+	return h.needsRehash
+}
+
+type fakeLimiter struct {
+	accountCounts map[string]int
+	ipCounts      map[string]int
+	maxAccount    int
+	maxIP         int
+}
+
+func newFakeLimiter(maxAccount, maxIP int) *fakeLimiter {
+	return &fakeLimiter{
+		accountCounts: map[string]int{},
+		ipCounts:      map[string]int{},
+		maxAccount:    maxAccount,
+		maxIP:         maxIP,
+	}
+}
+
+func (l *fakeLimiter) AllowLogin(_ context.Context, accountKey, ipKey string) error {
+	l.accountCounts[accountKey]++
+	if l.accountCounts[accountKey] > l.maxAccount {
+		return &domain.RateLimitedError{RetryAfter: 30 * time.Second}
+	}
+	l.ipCounts[ipKey]++
+	if l.ipCounts[ipKey] > l.maxIP {
+		return &domain.RateLimitedError{RetryAfter: 30 * time.Second}
+	}
+	return nil
+}
+
+func (l *fakeLimiter) ClearAccount(_ context.Context, accountKey string) error {
+	delete(l.accountCounts, accountKey)
+	return nil
+}
+
+type memStore struct {
+	nextOpID   int64
+	nextSessID int64
+	operators  map[int64]auth.Operator
+	networks   map[string]fleet.Network
+	grants     map[int64]map[string]authz.Role
+	sessions   map[string]auth.Session
+	audits     []audit.Entry
+}
+
+func newMemStore() *memStore {
+	return &memStore{
+		nextOpID:   1,
+		nextSessID: 1,
+		operators:  map[int64]auth.Operator{},
+		networks: map[string]fleet.Network{
+			"net-eu-01": {ID: "net-eu-01", Name: "EU Primary", AuthorityNode: "se-auth", Region: "EU"},
+		},
+		grants:   map[int64]map[string]authz.Role{},
+		sessions: map[string]auth.Session{},
+	}
+}
+
+func (m *memStore) FindOperatorByHandle(_ context.Context, handle string) (auth.Operator, error) {
+	for _, op := range m.operators {
+		if op.Handle == handle {
+			return op, nil
+		}
+	}
+	return auth.Operator{}, domain.ErrNotFound
+}
+
+func (m *memStore) FindOperatorByID(_ context.Context, id int64) (auth.Operator, error) {
+	op, ok := m.operators[id]
+	if !ok {
+		return auth.Operator{}, domain.ErrNotFound
+	}
+	return op, nil
+}
+
+func (m *memStore) CreateOperator(_ context.Context, op *auth.Operator) error {
+	for _, existing := range m.operators {
+		if existing.Handle == op.Handle {
+			return domain.ErrConflict
+		}
+	}
+	op.ID = m.nextOpID
+	m.nextOpID++
+	m.operators[op.ID] = *op
+	return nil
+}
+
+func (m *memStore) UpdateOperatorPasswordHash(_ context.Context, operatorID int64, passwordHash string, updatedAt time.Time) error {
+	op := m.operators[operatorID]
+	op.PasswordHash = passwordHash
+	op.UpdatedAt = updatedAt
+	m.operators[operatorID] = op
+	return nil
+}
+
+func (m *memStore) ListOperatorNetworkGrants(_ context.Context, operatorID int64) (map[string]authz.Role, error) {
+	out := map[string]authz.Role{}
+	for netID, role := range m.grants[operatorID] {
+		out[netID] = role
+	}
+	return out, nil
+}
+
+func (m *memStore) GetNetworkForOperator(_ context.Context, operatorID int64, networkID string) (fleet.Network, error) {
+	role, ok := m.grants[operatorID][networkID]
+	if !ok {
+		return fleet.Network{}, domain.ErrNotFound
+	}
+	n, ok := m.networks[networkID]
+	if !ok {
+		return fleet.Network{}, domain.ErrNotFound
+	}
+	n.Role = role
+	return n, nil
+}
+
+func (m *memStore) GrantNetworkAccess(_ context.Context, operatorID int64, networkID string, role authz.Role, _ time.Time) error {
+	if _, ok := m.networks[networkID]; !ok {
+		return domain.ErrNotFound
+	}
+	if m.grants[operatorID] == nil {
+		m.grants[operatorID] = map[string]authz.Role{}
+	}
+	m.grants[operatorID][networkID] = role
+	return nil
+}
+
+func (m *memStore) CreateSession(_ context.Context, sess *auth.Session) error {
+	sess.ID = m.nextSessID
+	m.nextSessID++
+	m.sessions[sess.TokenHash] = *sess
+	return nil
+}
+
+func (m *memStore) FindSessionByTokenHash(_ context.Context, tokenHash string) (auth.Session, error) {
+	sess, ok := m.sessions[tokenHash]
+	if !ok {
+		return auth.Session{}, domain.ErrNotFound
+	}
+	return sess, nil
+}
+
+func (m *memStore) RevokeSession(_ context.Context, sessionID int64, revokedAt time.Time) error {
+	for h, sess := range m.sessions {
+		if sess.ID == sessionID {
+			sess.RevokedAt = &revokedAt
+			m.sessions[h] = sess
+			return nil
+		}
+	}
+	return domain.ErrNotFound
+}
+
+func (m *memStore) AppendAudit(_ context.Context, entry audit.Entry) error {
+	m.audits = append(m.audits, entry)
+	return nil
+}
+
+func TestUnknownUserStillRunsHasherAndWritesAudit(t *testing.T) {
+	store := newMemStore()
+	tx := &fakeTx{}
+	hasher := &fakeHasher{}
+	clk := &fixedClock{now: time.Date(2026, 12, 20, 5, 0, 0, 0, time.UTC)}
+	svc := auth.NewService(tx, store, hasher, newFakeLimiter(5, 20), authz.NewDefaultPolicy(), clk, time.Hour)
+
+	_, err := svc.Login(context.Background(), auth.LoginInput{
+		NetworkID:  "net-eu-01",
+		Handle:     "nobody",
+		Credential: "FAKE-CREDENTIAL-123",
+		RemoteIP:   "192.0.2.10",
+	})
+	if !errors.Is(err, domain.ErrInvalidCredentials) {
+		t.Fatalf("got %v, want ErrInvalidCredentials", err)
+	}
+	if hasher.checkCalls != 1 {
+		t.Fatalf("expected hasher.Check to be invoked once for unknown operator, got %d", hasher.checkCalls)
+	}
+	if len(store.audits) != 1 || store.audits[0].Action != "auth.login.failed" {
+		t.Fatalf("expected 1 failed login audit entry, got %+v", store.audits)
+	}
+}
+
+func TestLoginTokenHashedOnlyExpiryAndRevocation(t *testing.T) {
+	store := newMemStore()
+	tx := &fakeTx{}
+	hasher := &fakeHasher{}
+	clk := &fixedClock{now: time.Date(2026, 12, 20, 5, 0, 0, 0, time.UTC)}
+	svc := auth.NewService(tx, store, hasher, newFakeLimiter(5, 20), authz.NewDefaultPolicy(), clk, time.Hour)
+
+	op, err := svc.CreateOperator(context.Background(), auth.CreateOperatorInput{
+		Handle:         "op-admin",
+		Role:           authz.RoleOwner,
+		Password:       "correct-horse-battery",
+		GrantNetworkID: "net-eu-01",
+	})
+	if err != nil {
+		t.Fatalf("create operator: %v", err)
+	}
+	if op.ID <= 0 {
+		t.Fatalf("expected operator id > 0")
+	}
+
+	res, err := svc.Login(context.Background(), auth.LoginInput{
+		NetworkID:  "net-eu-01",
+		Handle:     "op-admin",
+		Credential: "correct-horse-battery",
+		RemoteIP:   "192.0.2.10",
+	})
+	if err != nil {
+		t.Fatalf("login failed: %v", err)
+	}
+	if res.Token == "" {
+		t.Fatal("expected non-empty opaque token")
+	}
+	if _, storedPlain := store.sessions[res.Token]; storedPlain {
+		t.Fatal("raw token must never be stored as key/hash")
+	}
+	if _, storedHash := store.sessions[auth.HashToken(res.Token)]; !storedHash {
+		t.Fatal("expected SHA-256 hash of token to be stored")
+	}
+
+	principal, err := svc.AuthenticateToken(context.Background(), res.Token)
+	if err != nil {
+		t.Fatalf("authenticate token failed: %v", err)
+	}
+
+	// Logout revokes the token immediately.
+	if err := svc.Logout(context.Background(), principal, "192.0.2.10"); err != nil {
+		t.Fatalf("logout failed: %v", err)
+	}
+	if _, err := svc.AuthenticateToken(context.Background(), res.Token); !errors.Is(err, domain.ErrUnauthorized) {
+		t.Fatalf("expected revoked token to fail with ErrUnauthorized, got %v", err)
+	}
+
+	// Login again and verify expiry.
+	res2, err := svc.Login(context.Background(), auth.LoginInput{
+		NetworkID:  "net-eu-01",
+		Handle:     "op-admin",
+		Credential: "correct-horse-battery",
+		RemoteIP:   "192.0.2.10",
+	})
+	if err != nil {
+		t.Fatalf("second login failed: %v", err)
+	}
+	clk.now = clk.now.Add(2 * time.Hour)
+	if _, err := svc.AuthenticateToken(context.Background(), res2.Token); !errors.Is(err, domain.ErrUnauthorized) {
+		t.Fatalf("expected expired token to fail with ErrUnauthorized, got %v", err)
+	}
+}

@@ -1,0 +1,504 @@
+package auth
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"meshvpn.local/admin-api/internal/domain"
+	"meshvpn.local/admin-api/internal/domain/audit"
+	"meshvpn.local/admin-api/internal/domain/authz"
+	"meshvpn.local/admin-api/internal/domain/fleet"
+)
+
+const (
+	MinPasswordLen   = 8
+	MaxPasswordBytes = 72
+)
+
+var validHandle = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$`)
+
+// TxRunner runs fn inside a database transaction.
+type TxRunner interface {
+	InTx(ctx context.Context, fn func(ctx context.Context) error) error
+}
+
+// PasswordHasher hides the concrete password hashing algorithm (Laravel bcrypt).
+type PasswordHasher interface {
+	Make(ctx context.Context, plain string) (string, error)
+	Check(plain, hashed string) bool
+	NeedsRehash(ctx context.Context, hashed string) bool
+}
+
+// LoginRateLimiter enforces independent account and IP rate limits on login.
+type LoginRateLimiter interface {
+	AllowLogin(ctx context.Context, accountKey, ipKey string) error
+	ClearAccount(ctx context.Context, accountKey string) error
+}
+
+// Store persists operators, sessions, grants, and audit log rows.
+type Store interface {
+	FindOperatorByHandle(ctx context.Context, handle string) (Operator, error)
+	FindOperatorByID(ctx context.Context, id int64) (Operator, error)
+	CreateOperator(ctx context.Context, op *Operator) error
+	UpdateOperatorPasswordHash(ctx context.Context, operatorID int64, passwordHash string, updatedAt time.Time) error
+	ListOperatorNetworkGrants(ctx context.Context, operatorID int64) (map[string]authz.Role, error)
+	GetNetworkForOperator(ctx context.Context, operatorID int64, networkID string) (fleet.Network, error)
+	GrantNetworkAccess(ctx context.Context, operatorID int64, networkID string, role authz.Role, createdAt time.Time) error
+	CreateSession(ctx context.Context, sess *Session) error
+	FindSessionByTokenHash(ctx context.Context, tokenHash string) (Session, error)
+	RevokeSession(ctx context.Context, sessionID int64, revokedAt time.Time) error
+	AppendAudit(ctx context.Context, entry audit.Entry) error
+}
+
+// Service implements operator authentication, session lifecycle, and creation.
+type Service struct {
+	tx         TxRunner
+	store      Store
+	hasher     PasswordHasher
+	limiter    LoginRateLimiter
+	policy     *authz.Policy
+	clock      domain.Clock
+	sessionTTL time.Duration
+
+	dummyMu   sync.Mutex
+	dummyHash string
+}
+
+// NewService constructs an auth Service.
+func NewService(
+	tx TxRunner,
+	store Store,
+	hasher PasswordHasher,
+	limiter LoginRateLimiter,
+	policy *authz.Policy,
+	clock domain.Clock,
+	sessionTTL time.Duration,
+) *Service {
+	if clock == nil {
+		clock = domain.SystemClock{}
+	}
+	if sessionTTL <= 0 {
+		sessionTTL = 12 * time.Hour
+	}
+	return &Service{
+		tx:         tx,
+		store:      store,
+		hasher:     hasher,
+		limiter:    limiter,
+		policy:     policy,
+		clock:      clock,
+		sessionTTL: sessionTTL,
+	}
+}
+
+// Login authenticates an operator into networkID, rate-limiting by account and
+// IP, performing constant-work password checking even for unknown handles, and
+// recording an audit row for every attempt.
+func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error) {
+	networkID := strings.TrimSpace(in.NetworkID)
+	handle := strings.TrimSpace(in.Handle)
+	remoteIP := strings.TrimSpace(in.RemoteIP)
+
+	if networkID == "" {
+		return LoginResult{}, &domain.ValidationError{Field: "networkId", Message: "networkId is required"}
+	}
+	if handle == "" {
+		return LoginResult{}, &domain.ValidationError{Field: "handle", Message: "handle is required"}
+	}
+	if in.Credential == "" {
+		return LoginResult{}, &domain.ValidationError{Field: "credential", Message: "credential is required"}
+	}
+
+	now := s.clock.NowUTC()
+	accountKey := strings.ToLower(handle)
+
+	if s.limiter != nil {
+		if err := s.limiter.AllowLogin(ctx, accountKey, remoteIP); err != nil {
+			var rlErr *domain.RateLimitedError
+			if errors.As(err, &rlErr) {
+				if auditErr := s.recordAuditInTx(ctx, audit.Entry{
+					OccurredAt:  now,
+					ActorHandle: handle,
+					Action:      "auth.login.rate_limited",
+					Outcome:     audit.OutcomeDenied,
+					NetworkID:   strPtr(networkID),
+					RemoteIP:    optStrPtr(remoteIP),
+					Details:     map[string]any{"retry_after_sec": int(rlErr.RetryAfter.Seconds())},
+				}); auditErr != nil {
+					return LoginResult{}, auditErr
+				}
+			}
+			return LoginResult{}, err
+		}
+	}
+
+	op, findErr := s.store.FindOperatorByHandle(ctx, handle)
+	operatorFound := false
+	if findErr == nil {
+		operatorFound = true
+	} else if !errors.Is(findErr, domain.ErrNotFound) {
+		return LoginResult{}, findErr
+	}
+
+	// Always run the password hasher with the active cost factor so unknown
+	// accounts and wrong passwords take comparable time.
+	hashToCheck := op.PasswordHash
+	if !operatorFound {
+		dummy, err := s.getOrCreateDummyHash(ctx)
+		if err != nil {
+			return LoginResult{}, err
+		}
+		hashToCheck = dummy
+	}
+
+	passwordOK := s.hasher.Check(in.Credential, hashToCheck)
+
+	var failureReason string
+	var actorID *int64
+	if operatorFound {
+		actorID = &op.ID
+	}
+
+	var boundNetwork fleet.Network
+	switch {
+	case !operatorFound:
+		failureReason = "unknown_operator"
+	case op.DisabledAt != nil:
+		failureReason = "operator_disabled"
+	case !passwordOK:
+		failureReason = "invalid_password"
+	default:
+		netCtx, err := s.store.GetNetworkForOperator(ctx, op.ID, networkID)
+		if err != nil {
+			if errors.Is(err, domain.ErrNotFound) {
+				failureReason = "network_not_granted"
+			} else {
+				return LoginResult{}, err
+			}
+		} else {
+			boundNetwork = netCtx
+		}
+	}
+
+	if failureReason != "" {
+		if err := s.recordAuditInTx(ctx, audit.Entry{
+			OccurredAt:      now,
+			ActorOperatorID: actorID,
+			ActorHandle:     handle,
+			Action:          "auth.login.failed",
+			Outcome:         audit.OutcomeFailure,
+			NetworkID:       strPtr(networkID),
+			RemoteIP:        optStrPtr(remoteIP),
+			Details:         map[string]any{"reason": failureReason},
+		}); err != nil {
+			return LoginResult{}, err
+		}
+		return LoginResult{}, domain.ErrInvalidCredentials
+	}
+
+	rawToken, err := GenerateOpaqueToken()
+	if err != nil {
+		return LoginResult{}, fmt.Errorf("generate session token: %w", err)
+	}
+	tokenHash := HashToken(rawToken)
+	expiresAt := now.Add(s.sessionTTL).UTC()
+
+	var rehashed string
+	if s.hasher.NeedsRehash(ctx, op.PasswordHash) {
+		rehashed, err = s.hasher.Make(ctx, in.Credential)
+		if err != nil {
+			return LoginResult{}, err
+		}
+	}
+
+	sess := Session{
+		OperatorID: op.ID,
+		NetworkID:  boundNetwork.ID,
+		TokenHash:  tokenHash,
+		ExpiresAt:  expiresAt,
+		CreatedIP:  optStrPtr(remoteIP),
+		CreatedAt:  now,
+	}
+
+	err = s.tx.InTx(ctx, func(txCtx context.Context) error {
+		if rehashed != "" {
+			if err := s.store.UpdateOperatorPasswordHash(txCtx, op.ID, rehashed, now); err != nil {
+				return err
+			}
+		}
+		if err := s.store.CreateSession(txCtx, &sess); err != nil {
+			return err
+		}
+		targetType := "operator_session"
+		targetID := strconv.FormatInt(sess.ID, 10)
+		return s.store.AppendAudit(txCtx, audit.Entry{
+			OccurredAt:      now,
+			ActorOperatorID: &op.ID,
+			ActorHandle:     op.Handle,
+			Action:          "auth.login.succeeded",
+			Outcome:         audit.OutcomeSuccess,
+			NetworkID:       strPtr(boundNetwork.ID),
+			TargetType:      &targetType,
+			TargetID:        &targetID,
+			RemoteIP:        optStrPtr(remoteIP),
+			Details:         map[string]any{"session_id": sess.ID},
+		})
+	})
+	if err != nil {
+		return LoginResult{}, err
+	}
+
+	if s.limiter != nil {
+		_ = s.limiter.ClearAccount(ctx, accountKey)
+	}
+
+	return LoginResult{
+		Token:     rawToken,
+		ExpiresAt: expiresAt.UnixMilli(),
+		Operator: OperatorSummary{
+			Handle: op.Handle,
+			Role:   op.Role,
+		},
+		Network: boundNetwork,
+	}, nil
+}
+
+// AuthenticateToken validates a bearer token against hashed operator_sessions
+// and resolves the operator's granted network roles.
+func (s *Service) AuthenticateToken(ctx context.Context, rawToken string) (*Principal, error) {
+	if rawToken == "" {
+		return nil, domain.ErrUnauthorized
+	}
+	sess, err := s.store.FindSessionByTokenHash(ctx, HashToken(rawToken))
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil, domain.ErrUnauthorized
+		}
+		return nil, err
+	}
+
+	now := s.clock.NowUTC()
+	if sess.RevokedAt != nil || !sess.ExpiresAt.After(now) {
+		return nil, domain.ErrUnauthorized
+	}
+
+	op, err := s.store.FindOperatorByID(ctx, sess.OperatorID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil, domain.ErrUnauthorized
+		}
+		return nil, err
+	}
+	if op.DisabledAt != nil {
+		return nil, domain.ErrUnauthorized
+	}
+
+	grants, err := s.store.ListOperatorNetworkGrants(ctx, op.ID)
+	if err != nil {
+		return nil, err
+	}
+	if _, stillGranted := grants[sess.NetworkID]; !stillGranted {
+		return nil, domain.ErrUnauthorized
+	}
+
+	return &Principal{
+		SessionID: sess.ID,
+		NetworkID: sess.NetworkID,
+		ExpiresAt: sess.ExpiresAt.UTC(),
+		Subject: authz.Subject{
+			OperatorID:   op.ID,
+			Handle:       op.Handle,
+			GlobalRole:   op.Role,
+			NetworkRoles: grants,
+		},
+	}, nil
+}
+
+// CurrentSession returns the active session metadata without exposing any token.
+func (s *Service) CurrentSession(ctx context.Context, principal *Principal) (SessionView, error) {
+	if principal == nil {
+		return SessionView{}, domain.ErrUnauthorized
+	}
+	if err := s.policy.Authorize(&principal.Subject, authz.PermSessionRead); err != nil {
+		return SessionView{}, err
+	}
+	netCtx, err := s.store.GetNetworkForOperator(ctx, principal.Subject.OperatorID, principal.NetworkID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return SessionView{}, domain.ErrUnauthorized
+		}
+		return SessionView{}, err
+	}
+	return SessionView{
+		ExpiresAt: principal.ExpiresAt.UTC().UnixMilli(),
+		Operator: OperatorSummary{
+			Handle: principal.Subject.Handle,
+			Role:   principal.Subject.GlobalRole,
+		},
+		Network: netCtx,
+	}, nil
+}
+
+// Logout revokes the active session and records an audit entry in one transaction.
+func (s *Service) Logout(ctx context.Context, principal *Principal, remoteIP string) error {
+	if principal == nil {
+		return domain.ErrUnauthorized
+	}
+	if err := s.policy.Authorize(&principal.Subject, authz.PermSessionRevoke); err != nil {
+		return err
+	}
+	now := s.clock.NowUTC()
+	targetType := "operator_session"
+	targetID := strconv.FormatInt(principal.SessionID, 10)
+	actorID := principal.Subject.OperatorID
+
+	return s.tx.InTx(ctx, func(txCtx context.Context) error {
+		if err := s.store.RevokeSession(txCtx, principal.SessionID, now); err != nil {
+			return err
+		}
+		return s.store.AppendAudit(txCtx, audit.Entry{
+			OccurredAt:      now,
+			ActorOperatorID: &actorID,
+			ActorHandle:     principal.Subject.Handle,
+			Action:          "auth.logout",
+			Outcome:         audit.OutcomeSuccess,
+			NetworkID:       strPtr(principal.NetworkID),
+			TargetType:      &targetType,
+			TargetID:        &targetID,
+			RemoteIP:        optStrPtr(remoteIP),
+			Details:         map[string]any{"session_id": principal.SessionID},
+		})
+	})
+}
+
+// CreateOperator creates a new operator account and writes an audit row in the
+// same transaction. Used by the operator:create console command.
+func (s *Service) CreateOperator(ctx context.Context, in CreateOperatorInput) (Operator, error) {
+	handle := strings.TrimSpace(in.Handle)
+	if !validHandle.MatchString(handle) {
+		return Operator{}, &domain.ValidationError{
+			Field:   "handle",
+			Message: "handle must be 2-64 ASCII characters starting with a letter or digit (letters, digits, ., _, -)",
+		}
+	}
+	role := in.Role
+	if role == "" {
+		role = authz.RoleOwner
+	}
+	if !s.policy.IsKnownRole(role) {
+		return Operator{}, &domain.ValidationError{
+			Field:   "role",
+			Message: fmt.Sprintf("unknown role %q", role),
+		}
+	}
+	if len(in.Password) < MinPasswordLen {
+		return Operator{}, &domain.ValidationError{
+			Field:   "password",
+			Message: fmt.Sprintf("password must be at least %d characters", MinPasswordLen),
+		}
+	}
+	if len([]byte(in.Password)) > MaxPasswordBytes {
+		return Operator{}, &domain.ValidationError{
+			Field:   "password",
+			Message: fmt.Sprintf("password must not exceed %d bytes", MaxPasswordBytes),
+		}
+	}
+
+	hashed, err := s.hasher.Make(ctx, in.Password)
+	if err != nil {
+		return Operator{}, err
+	}
+
+	now := s.clock.NowUTC()
+	actor := strings.TrimSpace(in.ActorHandle)
+	if actor == "" {
+		actor = "cli"
+	}
+	grantNet := strings.TrimSpace(in.GrantNetworkID)
+
+	op := Operator{
+		Handle:       handle,
+		Role:         role,
+		PasswordHash: hashed,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+
+	err = s.tx.InTx(ctx, func(txCtx context.Context) error {
+		if err := s.store.CreateOperator(txCtx, &op); err != nil {
+			return err
+		}
+		details := map[string]any{
+			"handle": op.Handle,
+			"role":   string(op.Role),
+		}
+		var netPtr *string
+		if grantNet != "" {
+			if err := s.store.GrantNetworkAccess(txCtx, op.ID, grantNet, op.Role, now); err != nil {
+				return err
+			}
+			details["granted_network_id"] = grantNet
+			netPtr = &grantNet
+		}
+		targetType := "operator"
+		targetID := strconv.FormatInt(op.ID, 10)
+		return s.store.AppendAudit(txCtx, audit.Entry{
+			OccurredAt:  now,
+			ActorHandle: actor,
+			Action:      "operator.created",
+			Outcome:     audit.OutcomeSuccess,
+			NetworkID:   netPtr,
+			TargetType:  &targetType,
+			TargetID:    &targetID,
+			Details:     details,
+		})
+	})
+	if err != nil {
+		return Operator{}, err
+	}
+
+	return op, nil
+}
+
+func (s *Service) getOrCreateDummyHash(ctx context.Context) (string, error) {
+	s.dummyMu.Lock()
+	defer s.dummyMu.Unlock()
+	if s.dummyHash != "" {
+		return s.dummyHash, nil
+	}
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	hashed, err := s.hasher.Make(ctx, hex.EncodeToString(buf))
+	if err != nil {
+		return "", err
+	}
+	s.dummyHash = hashed
+	return s.dummyHash, nil
+}
+
+func (s *Service) recordAuditInTx(ctx context.Context, entry audit.Entry) error {
+	return s.tx.InTx(ctx, func(txCtx context.Context) error {
+		return s.store.AppendAudit(txCtx, entry)
+	})
+}
+
+func strPtr(s string) *string {
+	return &s
+}
+
+func optStrPtr(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
