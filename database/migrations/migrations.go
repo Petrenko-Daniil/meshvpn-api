@@ -1,0 +1,19 @@
+package migrations
+
+import (
+	"go.laravel.com/cache"
+	"go.laravel.com/db"
+	"go.laravel.com/queue"
+)
+
+// All lists the application's forward-only database migrations in execution order.
+var All = []db.Migration{
+	{Name: "0001_01_01_000000_create_cache_tables", Run: cache.CreateTables},
+	{Name: "0001_01_01_000001_create_queue_tables", Run: queue.CreateTables},
+	{Name: "0001_01_01_000002_create_operators_table", Run: createOperatorsTable},
+	{Name: "0001_01_01_000003_create_networks_table", Run: createNetworksTable},
+	{Name: "0001_01_01_000004_create_operator_sessions_table", Run: createOperatorSessionsTable},
+	{Name: "0001_01_01_000005_create_operator_network_grants_table", Run: createOperatorNetworkGrantsTable},
+	{Name: "0001_01_01_000006_create_servers_table", Run: createServersTable},
+	{Name: "0001_01_01_000007_create_audit_logs_table", Run: createAuditLogsTable},
+}
