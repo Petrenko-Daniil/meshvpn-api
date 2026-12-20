@@ -1,0 +1,19 @@
+# Environment & local secrets
+.env
+.env.local
+.env.*.local
+
+# Project-local toolchain & caches
+.tools/
+
+# Local Go workspace containing machine-specific core/spec replace paths
+go.work
+go.work.sum
+
+# Build outputs and runtime storage
+bin/
+storage/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+/meshvpn-admin-api

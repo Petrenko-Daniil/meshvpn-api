@@ -1,0 +1,10 @@
+go 1.27
+
+use .
+
+// Copy this file to go.work (git-ignored) and point the replace directives to
+// your local MeshVPN core and spec checkouts.
+replace (
+	meshvpn.local/core => ../meshvpn/core
+	meshvpn.local/spec => ../meshvpn/spec
+)
