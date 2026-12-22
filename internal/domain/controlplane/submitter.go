@@ -108,7 +108,20 @@ func (s *Submitter) signReserveAndSubmit(
 		return nil, oplog.Hash{}, err
 	}
 	if st.PendingOp != nil {
-		return nil, oplog.Hash{}, ErrPendingOpExists
+		// A previous submit left its slot reserved (transport error, timeout,
+		// or restart). Resend those exact persisted bytes first; only once that
+		// op has a definitive outcome may a new op take the slot. If the
+		// resend is still ambiguous, nothing new is signed or sent.
+		if err := s.resolvePendingLocked(ctx, netID, netHex, *st.PendingOp); err != nil {
+			return nil, oplog.Hash{}, fmt.Errorf("%w: %w", ErrPendingOpExists, err)
+		}
+		st, err = s.store.GetSigner(ctx, netHex)
+		if err != nil {
+			return nil, oplog.Hash{}, err
+		}
+		if st.PendingOp != nil {
+			return nil, oplog.Hash{}, ErrPendingOpExists
+		}
 	}
 	if st.Incarnation != s.signer.Incarnation() {
 		return nil, oplog.Hash{}, ErrChainConflict
@@ -134,6 +147,18 @@ func (s *Submitter) signReserveAndSubmit(
 		return nil, oplog.Hash{}, err
 	}
 	return s.submitAndReconcile(ctx, netID, netHex, pending)
+}
+
+// resolvePendingLocked resends pending bytes and reconciles the reservation.
+// It returns nil only when the op reached a definitive accepted, duplicate,
+// stored, or rejected outcome and the slot is free again (committed or cleared).
+// Caller must hold s.mu.
+func (s *Submitter) resolvePendingLocked(ctx context.Context, netID [32]byte, netHex string, pending PendingOp) error {
+	if pending.Incarnation != s.signer.Incarnation() {
+		return ErrChainConflict
+	}
+	_, _, err := s.submitAndReconcile(ctx, netID, netHex, pending)
+	return err
 }
 
 func (s *Submitter) submitAndReconcile(ctx context.Context, netID [32]byte, netHex string, pending PendingOp) (*sync.SubmitOpResponse, oplog.Hash, error) {

@@ -213,6 +213,7 @@ func TestSubmitterReservesBeforeSubmitAndRetriesIdenticalBytes(t *testing.T) {
 
 	ctx := context.Background()
 	dropFirstResponse := true
+	failSubmits := false
 	reservedBeforeSubmit := false
 
 	client := &fakeAuthorityClient{
@@ -223,6 +224,9 @@ func TestSubmitterReservesBeforeSubmitAndRetriesIdenticalBytes(t *testing.T) {
 			}
 			if st.PendingOp != nil && bytes.Equal(st.PendingOp.Op, req.Op) && st.PendingOp.Seq == 1 {
 				reservedBeforeSubmit = true
+			}
+			if failSubmits {
+				return nil, errors.New("dial tcp: connection refused")
 			}
 			resp, err := auth.SubmitOp(caller, req)
 			if err != nil {
@@ -273,7 +277,10 @@ func TestSubmitterReservesBeforeSubmitAndRetriesIdenticalBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Attempting to submit a DIFFERENT op while slot 1 is ambiguous must fail closed.
+	// A DIFFERENT op while slot 1 is still unresolved must fail closed: the
+	// pending op is resent first (identical bytes), and while that resolution
+	// keeps failing no new op may be signed or sent.
+	failSubmits = true
 	if _, _, err := sub2.SubmitSeatLeasePut(ctx, controlplane.SeatLeasePut{
 		ResourceID: resID,
 		SeatIdx:    0,
@@ -285,9 +292,15 @@ func TestSubmitterReservesBeforeSubmitAndRetriesIdenticalBytes(t *testing.T) {
 	}); !errors.Is(err, controlplane.ErrPendingOpExists) {
 		t.Fatalf("different op during pending = %v, want ErrPendingOpExists", err)
 	}
-	if len(client.calls) != 1 {
-		t.Fatalf("expected no SubmitOp call for blocked op, got %d calls", len(client.calls))
+	if len(client.calls) != 2 {
+		t.Fatalf("expected one failed resend of the pending op, got %d calls", len(client.calls))
 	}
+	for i, c := range client.calls {
+		if !bytes.Equal(c, client.calls[0]) {
+			t.Fatalf("call %d sent different bytes than the pending op", i)
+		}
+	}
+	failSubmits = false
 
 	// Retrying the pending op must resend the EXACT bytes and commit on SubmitDuplicate.
 	retryResp, retryHash, err := sub2.RetryPending(ctx)
@@ -300,7 +313,7 @@ func TestSubmitterReservesBeforeSubmitAndRetriesIdenticalBytes(t *testing.T) {
 	if retryHash != h1 {
 		t.Fatalf("retry hash = %x, want %x", retryHash, h1)
 	}
-	if len(client.calls) != 2 || !bytes.Equal(client.calls[0], client.calls[1]) {
+	if len(client.calls) != 3 || !bytes.Equal(client.calls[0], client.calls[2]) {
 		t.Fatal("RetryPending did not resend identical signed op bytes")
 	}
 
@@ -385,6 +398,164 @@ func TestSubmitterReservesBeforeSubmitAndRetriesIdenticalBytes(t *testing.T) {
 	}
 	if st.PendingOp != nil || st.LastSeq != 2 {
 		t.Fatalf("expected pending cleared and seq unchanged at 2, got seq=%d pending=%v", st.LastSeq, st.PendingOp)
+	}
+}
+
+type h1Harness struct {
+	f       *fixture
+	del     *signing.DelegatedSigner
+	netHex  string
+	store   *memSignerStore
+	client  *fakeAuthorityClient
+	clock   fixedDomainClock
+	auth    *sync.Authority
+	failing *bool
+}
+
+func newH1Harness(t *testing.T) *h1Harness {
+	t.Helper()
+	f := newFixture(t)
+	del, err := signing.NewDelegatedSigner(f.state, f.netID, f.head, f.service, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netHex := hex.EncodeToString(f.netID[:])
+	kid := del.KeyID()
+	store := newMemSignerStore(controlplane.SignerState{
+		NetworkID:   netHex,
+		KeyID:       hex.EncodeToString(kid[:]),
+		KeyRole:     "service",
+		Incarnation: 1,
+	})
+	authStore := sync.NewMemStore()
+	if _, err := authStore.AddAUMsAtomic(f.aums); err != nil {
+		t.Fatal(err)
+	}
+	auth := sync.NewAuthority(sync.AuthorityConfig{
+		NetworkID:   f.netID,
+		AuthorityID: [32]byte{0x01},
+		Store:       authStore,
+		Clock:       fixedClock(f.now.Physical()),
+	})
+	failing := false
+	client := &fakeAuthorityClient{}
+	client.submitFn = func(req *sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
+		if failing {
+			return nil, errors.New("dial tcp: connection refused")
+		}
+		return auth.SubmitOp(sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(kid[:])}, req)
+	}
+	return &h1Harness{
+		f:       f,
+		del:     del,
+		netHex:  netHex,
+		store:   store,
+		client:  client,
+		clock:   fixedDomainClock{t: time.Unix(1_700_000_000, 0).UTC()},
+		auth:    auth,
+		failing: &failing,
+	}
+}
+
+func (h *h1Harness) submitter(t *testing.T) *controlplane.Submitter {
+	t.Helper()
+	signer, err := controlplane.NewSigner(h.del, 0, oplog.Hash{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := controlplane.NewSubmitter(signer, h.store, h.client, h.clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sub
+}
+
+func seatPut(seatIdx uint64, holder []byte, tm uint64) controlplane.SeatLeasePut {
+	return controlplane.SeatLeasePut{
+		ResourceID: bytes.Repeat([]byte{0x21}, 16),
+		SeatIdx:    seatIdx,
+		Epoch:      1,
+		HolderKind: oplog.HolderNode,
+		HolderID:   holder,
+		State:      oplog.SeatActive,
+		Time:       tm,
+	}
+}
+
+// A plain transport failure leaves the PendingOp behind. The next submit must
+// resend those exact bytes first, and only then sign and send the new op.
+func TestSubmitterResolvesPendingOpBeforeSigningNewOp(t *testing.T) {
+	h := newH1Harness(t)
+	ctx := context.Background()
+	nodeA := bytes.Repeat([]byte{0x31}, 32)
+	nodeB := bytes.Repeat([]byte{0x32}, 32)
+
+	*h.failing = true
+	if _, _, err := h.submitter(t).SubmitSeatLeasePut(ctx, seatPut(0, nodeA, h.f.now.Uint64())); err == nil {
+		t.Fatal("first submit unexpectedly succeeded")
+	}
+	pendingBytes := bytes.Clone(h.client.calls[0])
+
+	*h.failing = false
+	resp, _, err := h.submitter(t).SubmitSeatLeasePut(ctx, seatPut(1, nodeB, h.f.now.Uint64()+1))
+	if err != nil {
+		t.Fatalf("submit after pending op: %v", err)
+	}
+	if resp.Status != sync.SubmitAccepted {
+		t.Fatalf("status = %d, want SubmitAccepted", resp.Status)
+	}
+	if len(h.client.calls) != 3 {
+		t.Fatalf("calls = %d, want 3 (failed A, resent A, new B)", len(h.client.calls))
+	}
+	if !bytes.Equal(h.client.calls[1], pendingBytes) {
+		t.Fatal("pending op was not resent with identical bytes")
+	}
+	if bytes.Equal(h.client.calls[2], pendingBytes) {
+		t.Fatal("new op reused the pending bytes")
+	}
+	st, err := h.store.GetSigner(ctx, h.netHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.PendingOp != nil || st.LastSeq != 2 {
+		t.Fatalf("state after resolve: pending=%v seq=%d, want nil and 2", st.PendingOp, st.LastSeq)
+	}
+}
+
+// While the stored op cannot be resolved, no new op is signed or sent.
+func TestSubmitterDoesNotSignWhenPendingOpStillUnresolved(t *testing.T) {
+	h := newH1Harness(t)
+	ctx := context.Background()
+	nodeA := bytes.Repeat([]byte{0x31}, 32)
+	nodeB := bytes.Repeat([]byte{0x32}, 32)
+
+	*h.failing = true
+	if _, _, err := h.submitter(t).SubmitSeatLeasePut(ctx, seatPut(0, nodeA, h.f.now.Uint64())); err == nil {
+		t.Fatal("first submit unexpectedly succeeded")
+	}
+	for i := 0; i < 3; i++ {
+		_, _, err := h.submitter(t).SubmitSeatLeaseTombstone(ctx, controlplane.SeatLeaseTombstone{
+			ResourceID: bytes.Repeat([]byte{0x21}, 16),
+			SeatIdx:    1,
+			Epoch:      1,
+			Time:       h.f.now.Uint64() + uint64(i) + 1,
+		})
+		if !errors.Is(err, controlplane.ErrPendingOpExists) {
+			t.Fatalf("attempt %d error = %v, want ErrPendingOpExists", i, err)
+		}
+	}
+	_ = nodeB
+	for i, c := range h.client.calls {
+		if !bytes.Equal(c, h.client.calls[0]) {
+			t.Fatalf("call %d sent a different op while the pending op was unresolved", i)
+		}
+	}
+	st, err := h.store.GetSigner(ctx, h.netHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.PendingOp == nil || st.LastSeq != 0 {
+		t.Fatalf("pending op must stay reserved, got pending=%v seq=%d", st.PendingOp, st.LastSeq)
 	}
 }
 

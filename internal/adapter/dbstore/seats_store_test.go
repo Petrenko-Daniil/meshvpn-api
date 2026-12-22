@@ -512,43 +512,22 @@ func TestSeatReservationDoesNotBreakPendingOpRetry(t *testing.T) {
 		t.Fatalf("first IssueSeat: got %v, want ErrUnavailable", err)
 	}
 
-	// Issuing seat 1 fails with ErrConflict (ErrPendingOpExists) AND releases seat 1's reservation.
-	if _, err := svc.IssueSeat(ctx, owner, netHex, resID, seats.CreateSeatLeaseInput{
-		SeatIdx: 1, HolderKind: seats.HolderKindNode, HolderID: nodeB,
-	}, "192.0.2.1"); !errors.Is(err, domain.ErrConflict) {
-		t.Fatalf("seat 1 while pending: got %v, want ErrConflict", err)
-	}
-
-	// Issuing seat 0 again conflicts immediately without signing a second op.
-	if _, err := svc.IssueSeat(ctx, owner, netHex, resID, seats.CreateSeatLeaseInput{
-		SeatIdx: 0, HolderKind: seats.HolderKindNode, HolderID: nodeB,
-	}, "192.0.2.1"); !errors.Is(err, domain.ErrConflict) {
-		t.Fatalf("seat 0 while pending: got %v, want ErrConflict", err)
-	}
-	if len(authClient.calls) != 1 {
-		t.Fatalf("expected 1 SubmitOp call before retry, got %d", len(authClient.calls))
-	}
-
-	// RetryPending resends the exact original signed op bytes and clears PendingOp.
-	if _, _, err := submitter.RetryPending(ctx); err != nil {
-		t.Fatalf("RetryPending: %v", err)
-	}
-	if len(authClient.calls) != 2 || !bytes.Equal(authClient.calls[0], authClient.calls[1]) {
-		t.Fatal("RetryPending did not resend identical op bytes")
-	}
-
-	// Seat 1's reservation was released on ErrPendingOpExists, so it succeeds now.
+	// Issuing seat 1 first resends the stored seat-0 op with identical bytes
+	// (authority answers duplicate/accepted), and only then signs seat 1.
 	lease1, err := svc.IssueSeat(ctx, owner, netHex, resID, seats.CreateSeatLeaseInput{
 		SeatIdx: 1, HolderKind: seats.HolderKindNode, HolderID: nodeB,
 	}, "192.0.2.1")
 	if err != nil {
-		t.Fatalf("seat 1 after RetryPending: %v", err)
+		t.Fatalf("seat 1 while pending: %v", err)
 	}
 	if lease1.LeaseEpoch != 1 {
 		t.Fatalf("seat 1 epoch = %d, want 1", lease1.LeaseEpoch)
 	}
+	if len(authClient.calls) != 3 || !bytes.Equal(authClient.calls[0], authClient.calls[1]) {
+		t.Fatalf("expected pending op resent before new op, got %d calls", len(authClient.calls))
+	}
 
-	// Seat 0's reservation is still held until resolved, blocking a conflicting epoch 1 put.
+	// Seat 0's reservation is not resolved by the seats layer yet (follow-up to MESH-184), so a conflicting put stays blocked.
 	if _, err := svc.IssueSeat(ctx, owner, netHex, resID, seats.CreateSeatLeaseInput{
 		SeatIdx: 0, HolderKind: seats.HolderKindNode, HolderID: nodeB,
 	}, "192.0.2.1"); !errors.Is(err, domain.ErrConflict) {
