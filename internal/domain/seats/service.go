@@ -55,6 +55,8 @@ type Store interface {
 	GetSeat(ctx context.Context, networkID, resourceID, seatID string) (SeatLease, error)
 	ReserveSeat(ctx context.Context, networkID, resourceID string, in ReserveSeatInput) (SeatReservation, error)
 	CommitSeatReservation(ctx context.Context, networkID string, seat SeatLease) error
+	ReserveSeatRevoke(ctx context.Context, networkID, resourceID, seatID string, reservedAt int64) (SeatLease, error)
+	CommitSeatRevoke(ctx context.Context, networkID, resourceID, seatID string, updatedAt int64) error
 	ReleaseSeatReservation(ctx context.Context, networkID, resourceID, seatID string) error
 	MarkSeatReleased(ctx context.Context, networkID, resourceID, seatID string, updatedAt int64) error
 }
@@ -286,7 +288,8 @@ func (s *Service) IssueSeat(ctx context.Context, sub *authz.Subject, networkID, 
 
 // RevokeSeat submits a delegated EntitySeatLease Tombstone op via the
 // network's res:lease Submitter, marks the seat released, and appends an audit
-// entry.
+// entry. A reservation is held while the revocation is in flight so concurrent
+// revocations or re-issues cannot sign conflicting ops for the same seat.
 func (s *Service) RevokeSeat(ctx context.Context, sub *authz.Subject, networkID, resourceID, seatID, remoteIP string) error {
 	if err := s.policy.AuthorizeNetwork(sub, networkID, authz.PermSeatsRevoke); err != nil {
 		return err
@@ -298,23 +301,17 @@ func (s *Service) RevokeSeat(ctx context.Context, sub *authz.Subject, networkID,
 	if _, err := decodeLowerHex(seatID, seatIDLen, seatIDLen, "seatId"); err != nil {
 		return err
 	}
-	if _, err := s.store.GetResource(ctx, networkID, resourceID); err != nil {
-		return err
-	}
-	seat, err := s.store.GetSeat(ctx, networkID, resourceID, seatID)
-	if err != nil {
-		return err
-	}
-	if seat.State == SeatStateReleased {
-		return domain.ErrConflict
-	}
-
 	submitter, err := s.resolveSubmitter(ctx, networkID)
 	if err != nil {
 		return err
 	}
 
 	now := s.clock.NowUTC(ctx)
+	seat, err := s.store.ReserveSeatRevoke(ctx, networkID, resourceID, seatID, now.UnixMilli())
+	if err != nil {
+		return err
+	}
+
 	tombstone := controlplane.SeatLeaseTombstone{
 		ResourceID: resBytes,
 		SeatIdx:    seat.SeatIdx,
@@ -327,8 +324,11 @@ func (s *Service) RevokeSeat(ctx context.Context, sub *authz.Subject, networkID,
 		}
 	}
 
-	resp, _, err := submitter.SubmitSeatLeaseTombstone(ctx, tombstone)
+	resp, opHash, err := submitter.SubmitSeatLeaseTombstone(ctx, tombstone)
 	if err != nil {
+		if shouldReleaseReservation(err, opHash) {
+			_ = s.store.ReleaseSeatReservation(ctx, networkID, resourceID, seatID)
+		}
 		_ = s.appendAudit(ctx, sub, networkID, "seat.revoked", audit.OutcomeFailure, seatID, remoteIP, map[string]any{
 			"resource_id": resourceID,
 			"seat_idx":    seat.SeatIdx,
@@ -337,6 +337,7 @@ func (s *Service) RevokeSeat(ctx context.Context, sub *authz.Subject, networkID,
 		return mapSubmitError(err)
 	}
 	if resp.Status == sync.SubmitRejected {
+		_ = s.store.ReleaseSeatReservation(ctx, networkID, resourceID, seatID)
 		_ = s.appendAudit(ctx, sub, networkID, "seat.revoked", audit.OutcomeFailure, seatID, remoteIP, map[string]any{
 			"resource_id": resourceID,
 			"seat_idx":    seat.SeatIdx,
@@ -346,7 +347,7 @@ func (s *Service) RevokeSeat(ctx context.Context, sub *authz.Subject, networkID,
 		return fmt.Errorf("%w: authority rejected seat revocation", domain.ErrConflict)
 	}
 
-	if err := s.store.MarkSeatReleased(ctx, networkID, resourceID, seatID, now.UnixMilli()); err != nil {
+	if err := s.store.CommitSeatRevoke(ctx, networkID, resourceID, seatID, now.UnixMilli()); err != nil {
 		return err
 	}
 	return s.appendAudit(ctx, sub, networkID, "seat.revoked", audit.OutcomeSuccess, seatID, remoteIP, map[string]any{

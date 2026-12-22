@@ -21,6 +21,8 @@ import (
 const (
 	MinPasswordLen   = 8
 	MaxPasswordBytes = 72
+	MaxHandleLen     = 128
+	MaxNetworkIDLen  = 128
 )
 
 var validHandle = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$`)
@@ -110,11 +112,20 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 	if networkID == "" {
 		return LoginResult{}, &domain.ValidationError{Field: "networkId", Message: "networkId is required"}
 	}
+	if len(networkID) > MaxNetworkIDLen {
+		return LoginResult{}, &domain.ValidationError{Field: "networkId", Message: fmt.Sprintf("networkId must not exceed %d characters", MaxNetworkIDLen)}
+	}
 	if handle == "" {
 		return LoginResult{}, &domain.ValidationError{Field: "handle", Message: "handle is required"}
 	}
+	if len(handle) > MaxHandleLen {
+		return LoginResult{}, &domain.ValidationError{Field: "handle", Message: fmt.Sprintf("handle must not exceed %d characters", MaxHandleLen)}
+	}
 	if in.Credential == "" {
 		return LoginResult{}, &domain.ValidationError{Field: "credential", Message: "credential is required"}
+	}
+	if len([]byte(in.Credential)) > MaxPasswordBytes {
+		return LoginResult{}, &domain.ValidationError{Field: "credential", Message: fmt.Sprintf("credential must not exceed %d bytes", MaxPasswordBytes)}
 	}
 
 	now := s.clock.NowUTC(ctx)

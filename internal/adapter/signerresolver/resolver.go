@@ -135,6 +135,7 @@ func LoadChainState(ctx context.Context, client controlplane.AuthorityClient, ne
 	var head chain.Hash
 	var aumIDs [][]byte
 	seenIDs := make(map[[32]byte]struct{})
+	seenDigCursors := make(map[string]struct{})
 	var cursor []byte
 
 	for {
@@ -178,9 +179,17 @@ func LoadChainState(ctx context.Context, client controlplane.AuthorityClient, ne
 		if len(dig.NextCursor) == 0 {
 			break
 		}
+		nextKey := string(dig.NextCursor)
 		if bytes.Equal(cursor, dig.NextCursor) {
 			return nil, chain.Hash{}, fmt.Errorf("%w: stalled digest cursor", ErrChainSyncFailed)
 		}
+		if _, dup := seenDigCursors[nextKey]; dup {
+			return nil, chain.Hash{}, fmt.Errorf("%w: cyclic digest cursor", ErrChainSyncFailed)
+		}
+		if len(seenDigCursors) >= maxChainAUMs {
+			return nil, chain.Hash{}, fmt.Errorf("%w: digest pagination exceeded limit", ErrChainSyncFailed)
+		}
+		seenDigCursors[nextKey] = struct{}{}
 		cursor = bytes.Clone(dig.NextCursor)
 	}
 
@@ -192,6 +201,7 @@ func LoadChainState(ctx context.Context, client controlplane.AuthorityClient, ne
 	for start := 0; start < len(aumIDs); start += sync.MaxSyncOpsAUMIDs {
 		end := min(start+sync.MaxSyncOpsAUMIDs, len(aumIDs))
 		batch := aumIDs[start:end]
+		seenOpsCursors := make(map[string]struct{})
 		var opsCursor []byte
 		for {
 			req := &sync.SyncOpsRequest{
@@ -209,15 +219,26 @@ func LoadChainState(ctx context.Context, client controlplane.AuthorityClient, ne
 			if len(resp.MissingIDs) > 0 {
 				return nil, chain.Hash{}, fmt.Errorf("%w: authority missing %d AUMs", ErrChainSyncFailed, len(resp.MissingIDs))
 			}
+			if len(rawAUMs)+len(resp.AUMs) > maxChainAUMs {
+				return nil, chain.Hash{}, fmt.Errorf("%w: sync ops exceeded %d AUMs", ErrChainSyncFailed, maxChainAUMs)
+			}
 			for _, raw := range resp.AUMs {
 				rawAUMs = append(rawAUMs, bytes.Clone(raw))
 			}
 			if len(resp.NextCursor) == 0 {
 				break
 			}
+			nextKey := string(resp.NextCursor)
 			if bytes.Equal(opsCursor, resp.NextCursor) {
 				return nil, chain.Hash{}, fmt.Errorf("%w: stalled sync ops cursor", ErrChainSyncFailed)
 			}
+			if _, dup := seenOpsCursors[nextKey]; dup {
+				return nil, chain.Hash{}, fmt.Errorf("%w: cyclic sync ops cursor", ErrChainSyncFailed)
+			}
+			if len(seenOpsCursors) >= maxChainAUMs {
+				return nil, chain.Hash{}, fmt.Errorf("%w: sync ops pagination exceeded limit", ErrChainSyncFailed)
+			}
+			seenOpsCursors[nextKey] = struct{}{}
 			opsCursor = bytes.Clone(resp.NextCursor)
 		}
 	}

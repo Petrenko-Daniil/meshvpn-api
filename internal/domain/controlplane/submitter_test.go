@@ -387,3 +387,79 @@ func TestSubmitterReservesBeforeSubmitAndRetriesIdenticalBytes(t *testing.T) {
 		t.Fatalf("expected pending cleared and seq unchanged at 2, got seq=%d pending=%v", st.LastSeq, st.PendingOp)
 	}
 }
+
+func TestSubmitterRejectsNilResponseAndOpHashMismatchAsAmbiguous(t *testing.T) {
+	f := newFixture(t)
+	del, err := signing.NewDelegatedSigner(f.state, f.netID, f.head, f.service, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kid := del.KeyID()
+	ctx := context.Background()
+	netHex := hex.EncodeToString(f.netID[:])
+	resID := bytes.Repeat([]byte{0x11}, 16)
+	nodeID := bytes.Repeat([]byte{0x22}, 32)
+	clk := fixedDomainClock{t: time.Unix(1_700_000_000, 0).UTC()}
+
+	cases := []struct {
+		name string
+		resp *sync.SubmitOpResponse
+	}{
+		{
+			name: "nil response",
+			resp: nil,
+		},
+		{
+			name: "mismatched op_hash",
+			resp: &sync.SubmitOpResponse{
+				Version: sync.ProtocolVersion,
+				Status:  sync.SubmitAccepted,
+				OpHash:  bytes.Repeat([]byte{0xff}, 32),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newMemSignerStore(controlplane.SignerState{
+				NetworkID:   netHex,
+				KeyID:       hex.EncodeToString(kid[:]),
+				KeyRole:     "service",
+				Incarnation: 1,
+			})
+			client := &fakeAuthorityClient{
+				submitFn: func(*sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
+					return tc.resp, nil
+				},
+			}
+			signer, err := controlplane.NewSigner(del, 0, oplog.Hash{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sub, err := controlplane.NewSubmitter(signer, store, client, clk)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_, _, err = sub.SubmitSeatLeasePut(ctx, controlplane.SeatLeasePut{
+				ResourceID: resID,
+				SeatIdx:    0,
+				Epoch:      1,
+				HolderKind: oplog.HolderNode,
+				HolderID:   nodeID,
+				State:      oplog.SeatActive,
+				Time:       f.now.Uint64() + 1,
+			})
+			if !errors.Is(err, controlplane.ErrAmbiguousSubmit) {
+				t.Fatalf("got err=%v, want ErrAmbiguousSubmit", err)
+			}
+			st, err := store.GetSigner(ctx, netHex)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.PendingOp == nil || st.LastSeq != 0 {
+				t.Fatalf("expected PendingOp retained and LastSeq=0, got seq=%d pending=%v", st.LastSeq, st.PendingOp)
+			}
+		})
+	}
+}

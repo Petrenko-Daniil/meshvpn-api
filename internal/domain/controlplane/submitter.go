@@ -154,10 +154,16 @@ func (s *Submitter) submitAndReconcile(ctx context.Context, netID [32]byte, netH
 		// Keep the reserved slot intact on any transport, timeout, or ambiguous error.
 		return nil, h, err
 	}
+	if resp == nil {
+		return nil, h, fmt.Errorf("%w: empty submit response", ErrAmbiguousSubmit)
+	}
 
 	now := s.clock.NowUTC(ctx)
 	switch resp.Status {
 	case sync.SubmitAccepted, sync.SubmitDuplicate, sync.SubmitStored:
+		if len(resp.OpHash) > 0 && !bytes.Equal(resp.OpHash, h[:]) {
+			return nil, h, fmt.Errorf("%w: response op_hash mismatch", ErrAmbiguousSubmit)
+		}
 		if err := s.store.CommitPendingOp(ctx, netHex, pending.Incarnation, pending.Seq, pending.OpHash, now); err != nil {
 			// The authority already accepted/stored the op; keep PendingOp so a
 			// subsequent RetryPending receives SubmitDuplicate and commits cleanly.

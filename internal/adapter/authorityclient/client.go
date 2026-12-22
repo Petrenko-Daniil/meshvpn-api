@@ -373,7 +373,7 @@ func postCBOR(
 	ct := resp.Header.Get("Content-Type")
 	mediaType, _, err := mime.ParseMediaType(ct)
 	if err != nil || mediaType != cborMediaType {
-		return 0, nil, 0, fmt.Errorf("%w: %q", ErrUnexpectedContentType, ct)
+		return 0, nil, 0, fmt.Errorf("%w: %q", ErrUnexpectedContentType, truncateForError(ct, 64))
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxRespBytes)+1))
@@ -417,10 +417,16 @@ func decodeErrorResponse(status int, body []byte, retryAfter int) error {
 func compilePeer(raw Peer, clientCert tls.Certificate) (pinnedPeer, error) {
 	u, err := url.Parse(strings.TrimSpace(raw.URL))
 	if err != nil || u.Host == "" {
-		return pinnedPeer{}, fmt.Errorf("%w: %q", ErrInsecureScheme, raw.URL)
+		return pinnedPeer{}, fmt.Errorf("%w: invalid authority peer URL", ErrInsecureScheme)
 	}
 	if u.Scheme != "https" {
 		return pinnedPeer{}, fmt.Errorf("%w: got %q", ErrInsecureScheme, u.Scheme)
+	}
+	if u.User != nil {
+		return pinnedPeer{}, fmt.Errorf("%w: authority peer URL must not include userinfo", ErrInsecureScheme)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return pinnedPeer{}, fmt.Errorf("%w: authority peer URL must not include query or fragment", ErrInsecureScheme)
 	}
 	if raw.NodeID == "" && raw.SignKey == "" {
 		return pinnedPeer{}, ErrMissingPin
@@ -489,6 +495,13 @@ func verifyServerPin(cs tls.ConnectionState, peer pinnedPeer) error {
 		}
 	}
 	return nil
+}
+
+func truncateForError(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen] + "..."
 }
 
 func decodePin32(s string) ([32]byte, error) {

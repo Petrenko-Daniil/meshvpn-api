@@ -31,16 +31,18 @@ func NewLoginLimiter(accountPerMinute, ipPerMinute int) *LoginLimiter {
 }
 
 func (l *LoginLimiter) AllowLogin(ctx context.Context, accountKey, ipKey string) error {
-	if accountKey != "" {
-		if _, err := rate.Attempt(ctx, "login:account:"+accountKey, l.accountLimit); err != nil {
+	// Enforce the per-IP limit first so a single exhausted IP cannot probe or
+	// lock out arbitrary operator accounts without consuming its own quota.
+	if ipKey != "" {
+		if _, err := rate.Attempt(ctx, "login:ip:"+ipKey, l.ipLimit); err != nil {
 			if tooMany, ok := errors.AsType[*rate.TooManyAttemptsError](err); ok {
 				return &domain.RateLimitedError{RetryAfter: tooMany.RetryAfter}
 			}
 			return err
 		}
 	}
-	if ipKey != "" {
-		if _, err := rate.Attempt(ctx, "login:ip:"+ipKey, l.ipLimit); err != nil {
+	if accountKey != "" {
+		if _, err := rate.Attempt(ctx, "login:account:"+accountKey, l.accountLimit); err != nil {
 			if tooMany, ok := errors.AsType[*rate.TooManyAttemptsError](err); ok {
 				return &domain.RateLimitedError{RetryAfter: tooMany.RetryAfter}
 			}

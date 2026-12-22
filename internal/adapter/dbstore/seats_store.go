@@ -221,7 +221,7 @@ func (s SeatsStore) ReserveSeat(ctx context.Context, networkID, resourceID strin
 		if err != nil {
 			return err
 		}
-		if res.CapacityMode == "fixed" && res.Capacity != nil && in.SeatIdx >= uint64(*res.Capacity) {
+		if res.CapacityMode == "fixed" && res.Capacity != nil && (*res.Capacity <= 0 || in.SeatIdx >= uint64(*res.Capacity)) {
 			return &domain.ValidationError{Field: "seatIdx", Message: "seatIdx exceeds fixed resource capacity"}
 		}
 
@@ -317,6 +317,68 @@ func (s SeatsStore) CommitSeatReservation(ctx context.Context, networkID string,
 	})
 }
 
+func (s SeatsStore) ReserveSeatRevoke(ctx context.Context, networkID, resourceID, seatID string, reservedAt int64) (seats.SeatLease, error) {
+	var out seats.SeatLease
+	err := db.Transaction(ctx, func(txCtx context.Context) error {
+		if _, err := getResourceForUpdate(txCtx, networkID, resourceID); err != nil {
+			return err
+		}
+		seat, err := s.GetSeat(txCtx, networkID, resourceID, seatID)
+		if err != nil {
+			return err
+		}
+		if seat.State == seats.SeatStateReleased {
+			return domain.ErrConflict
+		}
+		// seat_lease_reservations requires lease_epoch >= 1.
+		resvEpoch := seat.LeaseEpoch
+		if resvEpoch < 1 {
+			resvEpoch = 1
+		}
+		now := time.UnixMilli(reservedAt).UTC()
+		if _, err := db.Table("seat_lease_reservations").InsertGetID(txCtx, db.Values{
+			"network_id":  networkID,
+			"resource_id": resourceID,
+			"seat_idx":    int64(seat.SeatIdx),
+			"lease_epoch": int64(resvEpoch),
+			"seat_id":     seat.ID,
+			"created_at":  now,
+			"updated_at":  now,
+		}); err != nil {
+			return mapDBError(err)
+		}
+		out = seat
+		return nil
+	})
+	if err != nil {
+		return seats.SeatLease{}, err
+	}
+	return out, nil
+}
+
+func (s SeatsStore) CommitSeatRevoke(ctx context.Context, networkID, resourceID, seatID string, updatedAt int64) error {
+	return db.Transaction(ctx, func(txCtx context.Context) error {
+		if _, err := getResourceForUpdate(txCtx, networkID, resourceID); err != nil {
+			return err
+		}
+		res, err := db.Exec(txCtx,
+			"delete from seat_lease_reservations where network_id = ? and resource_id = ? and seat_id = ?",
+			networkID, resourceID, seatID,
+		)
+		if err != nil {
+			return mapDBError(err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return domain.ErrConflict
+		}
+		return s.MarkSeatReleased(txCtx, networkID, resourceID, seatID, updatedAt)
+	})
+}
+
 func (SeatsStore) ReleaseSeatReservation(ctx context.Context, networkID, resourceID, seatID string) error {
 	_, err := db.Exec(ctx,
 		"delete from seat_lease_reservations where network_id = ? and resource_id = ? and seat_id = ?",
@@ -355,17 +417,24 @@ func (SeatsStore) SaveSeat(ctx context.Context, networkID string, seat seats.Sea
 	return mapDBError(err)
 }
 
-func (SeatsStore) MarkSeatReleased(ctx context.Context, networkID, resourceID, seatID string, updatedAt int64) error {
+func (s SeatsStore) MarkSeatReleased(ctx context.Context, networkID, resourceID, seatID string, updatedAt int64) error {
 	now := time.UnixMilli(updatedAt).UTC()
 	res, err := db.Exec(ctx,
-		"update seat_leases set state = ?, updated_at_ms = ?, updated_at = ? where network_id = ? and resource_id = ? and seat_id = ?",
-		seats.SeatStateReleased, updatedAt, now, networkID, resourceID, seatID,
+		"update seat_leases set state = ?, updated_at_ms = ?, updated_at = ? where network_id = ? and resource_id = ? and seat_id = ? and state <> ?",
+		seats.SeatStateReleased, updatedAt, now, networkID, resourceID, seatID, seats.SeatStateReleased,
 	)
 	if err != nil {
 		return mapDBError(err)
 	}
-	if n, err := res.RowsAffected(); err == nil && n == 0 {
-		return mapDBError(&db.NotFoundError{})
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		if _, getErr := s.GetSeat(ctx, networkID, resourceID, seatID); getErr != nil {
+			return getErr
+		}
+		return domain.ErrConflict
 	}
 	return nil
 }

@@ -142,6 +142,55 @@ func (m *memSeatsStore) CommitSeatReservation(_ context.Context, networkID strin
 	return nil
 }
 
+func (m *memSeatsStore) ReserveSeatRevoke(_ context.Context, networkID, resourceID, seatID string, reservedAt int64) (seats.SeatLease, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.resources[m.key(networkID, resourceID)]
+	if !ok {
+		return seats.SeatLease{}, domain.ErrNotFound
+	}
+	k := m.key(networkID, seatID)
+	s, ok := m.leases[k]
+	if !ok || s.ResourceID != resourceID {
+		return seats.SeatLease{}, domain.ErrNotFound
+	}
+	if s.State == seats.SeatStateReleased {
+		return seats.SeatLease{}, domain.ErrConflict
+	}
+	if _, reserved := m.reservations[k]; reserved {
+		return seats.SeatLease{}, domain.ErrConflict
+	}
+	m.reservations[k] = seats.SeatReservation{
+		SeatID:     s.ID,
+		Resource:   r,
+		SeatIdx:    s.SeatIdx,
+		LeaseEpoch: s.LeaseEpoch,
+		ReservedAt: reservedAt,
+	}
+	return s, nil
+}
+
+func (m *memSeatsStore) CommitSeatRevoke(_ context.Context, networkID, resourceID, seatID string, updatedAt int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := m.key(networkID, seatID)
+	if _, ok := m.reservations[k]; !ok {
+		return domain.ErrConflict
+	}
+	delete(m.reservations, k)
+	s, ok := m.leases[k]
+	if !ok || s.ResourceID != resourceID {
+		return domain.ErrNotFound
+	}
+	if s.State == seats.SeatStateReleased {
+		return domain.ErrConflict
+	}
+	s.State = seats.SeatStateReleased
+	s.UpdatedAt = updatedAt
+	m.leases[k] = s
+	return nil
+}
+
 func (m *memSeatsStore) ReleaseSeatReservation(_ context.Context, networkID, resourceID, seatID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -159,6 +208,9 @@ func (m *memSeatsStore) MarkSeatReleased(_ context.Context, networkID, resourceI
 	s, ok := m.leases[k]
 	if !ok || s.ResourceID != resourceID {
 		return domain.ErrNotFound
+	}
+	if s.State == seats.SeatStateReleased {
+		return domain.ErrConflict
 	}
 	s.State = seats.SeatStateReleased
 	s.UpdatedAt = updatedAt

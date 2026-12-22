@@ -565,3 +565,146 @@ func TestSeatReservationDoesNotBreakPendingOpRetry(t *testing.T) {
 		t.Fatalf("seat 0 after RetryPending: got %v, want ErrConflict", err)
 	}
 }
+
+type blockingRevokeSubmitter struct {
+	mu      gosync.Mutex
+	calls   []controlplane.SeatLeaseTombstone
+	entered chan struct{}
+	release chan struct{}
+	once    gosync.Once
+}
+
+func (b *blockingRevokeSubmitter) SubmitSeatLeasePut(context.Context, controlplane.SeatLeasePut) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	h := oplog.Hash(bytes.Repeat([]byte{0x11}, 32))
+	return &sync.SubmitOpResponse{Version: sync.ProtocolVersion, Status: sync.SubmitAccepted, OpHash: h[:]}, h, nil
+}
+
+func (b *blockingRevokeSubmitter) SubmitSeatLeaseTombstone(_ context.Context, in controlplane.SeatLeaseTombstone) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	b.mu.Lock()
+	b.calls = append(b.calls, in)
+	b.mu.Unlock()
+	if b.entered != nil {
+		b.once.Do(func() { close(b.entered) })
+	}
+	if b.release != nil {
+		<-b.release
+	}
+	h := oplog.Hash(bytes.Repeat([]byte{0xee}, 32))
+	return &sync.SubmitOpResponse{Version: sync.ProtocolVersion, Status: sync.SubmitAccepted, OpHash: h[:]}, h, nil
+}
+
+func TestSeatsStoreConcurrentRevokeAndNegativeCapacity(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "revoke.sqlite")
+	ctxA, _ := openSharedSQLiteInstance(t, dbPath, true)
+	ctxB, _ := openSharedSQLiteInstance(t, dbPath, false)
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	netID := strings.Repeat("33", 32)
+	resID := strings.Repeat("44", 16)
+	negResID := strings.Repeat("55", 16)
+	holder := strings.Repeat("aa", 32)
+
+	if _, err := db.Table("networks").InsertGetID(ctxA, db.Values{
+		"id":             netID,
+		"name":           "revoke-net",
+		"authority_node": "192.0.2.10:8443",
+		"peers_count":    1,
+		"region":         "eu-central",
+		"created_at":     now,
+		"updated_at":     now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Table("resources").InsertGetID(ctxA, db.Values{
+		"network_id":    netID,
+		"resource_id":   resID,
+		"label":         "pool-revoke",
+		"kind":          "ext_sub",
+		"delivery":      "gateway",
+		"capacity_mode": "fixed",
+		"capacity":      2,
+		"source_gen":    1,
+		"status":        "active",
+		"tags_json":     "[]",
+		"updated_at_ms": now.UnixMilli(),
+		"created_at":    now,
+		"updated_at":    now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Table("resources").InsertGetID(ctxA, db.Values{
+		"network_id":    netID,
+		"resource_id":   negResID,
+		"label":         "pool-neg",
+		"kind":          "ext_sub",
+		"delivery":      "gateway",
+		"capacity_mode": "fixed",
+		"capacity":      -1,
+		"source_gen":    1,
+		"status":        "active",
+		"tags_json":     "[]",
+		"updated_at_ms": now.UnixMilli(),
+		"created_at":    now,
+		"updated_at":    now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sub := &blockingRevokeSubmitter{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	policy := authz.NewDefaultPolicy()
+	owner := &authz.Subject{
+		OperatorID:   1,
+		Handle:       "op-owner",
+		GlobalRole:   authz.RoleOwner,
+		NetworkRoles: map[string]authz.Role{netID: authz.RoleOwner},
+	}
+	resolver := func(context.Context, string) (seats.Submitter, error) { return sub, nil }
+	svcA := seats.NewService(dbstore.SeatsStore{}, nil, resolver, policy, fixedDomainClock(now))
+	svcB := seats.NewService(dbstore.SeatsStore{}, nil, resolver, policy, fixedDomainClock(now))
+
+	// Negative fixed capacity must fail validation instead of wrapping to MaxUint64.
+	if _, err := svcA.IssueSeat(ctxA, owner, netID, negResID, seats.CreateSeatLeaseInput{
+		SeatIdx: 0, HolderKind: seats.HolderKindNode, HolderID: holder,
+	}, "192.0.2.1"); !errors.Is(err, domain.ErrInvalidInput) {
+		t.Fatalf("negative fixed capacity: got err=%v, want ErrInvalidInput", err)
+	}
+
+	lease, err := svcA.IssueSeat(ctxA, owner, netID, resID, seats.CreateSeatLeaseInput{
+		SeatIdx: 0, HolderKind: seats.HolderKindNode, HolderID: holder,
+	}, "192.0.2.1")
+	if err != nil {
+		t.Fatalf("IssueSeat: %v", err)
+	}
+
+	errA := make(chan error, 1)
+	errB := make(chan error, 1)
+	go func() {
+		errA <- svcA.RevokeSeat(ctxA, owner, netID, resID, lease.ID, "192.0.2.1")
+	}()
+	<-sub.entered
+	go func() {
+		errB <- svcB.RevokeSeat(ctxB, owner, netID, resID, lease.ID, "192.0.2.2")
+	}()
+
+	bErr := <-errB
+	if !errors.Is(bErr, domain.ErrConflict) {
+		t.Fatalf("concurrent RevokeSeat B while A in flight: got %v, want ErrConflict", bErr)
+	}
+	close(sub.release)
+	if aErr := <-errA; aErr != nil {
+		t.Fatalf("RevokeSeat A failed: %v", aErr)
+	}
+	sub.mu.Lock()
+	if len(sub.calls) != 1 {
+		t.Fatalf("expected strictly 1 SubmitSeatLeaseTombstone call, got %d", len(sub.calls))
+	}
+	sub.mu.Unlock()
+
+	// Calling MarkSeatReleased directly on an already-released seat must return ErrConflict.
+	if err := (dbstore.SeatsStore{}).MarkSeatReleased(ctxA, netID, resID, lease.ID, now.Add(time.Second).UnixMilli()); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("MarkSeatReleased on released seat: got %v, want ErrConflict", err)
+	}
+}

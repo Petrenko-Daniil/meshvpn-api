@@ -624,3 +624,113 @@ func TestResolverRevalidatesCachedSubmitter(t *testing.T) {
 		t.Fatalf("Resolve after authority shutdown: got %v, want ErrUnavailable", err)
 	}
 }
+
+type cycleDigestClient struct {
+	head      chain.Hash
+	netID     chain.Hash
+	aumHashes [][]byte
+	digCalls  int
+	opsCalls  int
+	mode      string
+}
+
+func (c *cycleDigestClient) SubmitOp(context.Context, *sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
+	return nil, errors.New("unexpected SubmitOp")
+}
+
+func (c *cycleDigestClient) SyncDigest(context.Context, *sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) {
+	c.digCalls++
+	if c.mode == "digest_cycle" {
+		if c.digCalls > 10 {
+			return nil, errors.New("digest cycle did not terminate")
+		}
+		cursor := []byte("cursor-a")
+		if c.digCalls%2 == 0 {
+			cursor = []byte("cursor-b")
+		}
+		return &sync.SyncDigestResponse{
+			Version:    sync.ProtocolVersion,
+			NetworkID:  bytes.Clone(c.netID[:]),
+			ChainHead:  bytes.Clone(c.head[:]),
+			NextCursor: cursor,
+		}, nil
+	}
+	entries := make([]sync.ChainDigestEntry, len(c.aumHashes))
+	for i, h := range c.aumHashes {
+		entries[i] = sync.ChainDigestEntry{AUMHash: bytes.Clone(h)}
+	}
+	return &sync.SyncDigestResponse{
+		Version:      sync.ProtocolVersion,
+		NetworkID:    bytes.Clone(c.netID[:]),
+		ChainHead:    bytes.Clone(c.head[:]),
+		ChainEntries: entries,
+	}, nil
+}
+
+func (c *cycleDigestClient) SyncOps(context.Context, *sync.SyncOpsRequest) (*sync.SyncOpsResponse, error) {
+	c.opsCalls++
+	if c.opsCalls > 10 && c.mode == "ops_cycle" {
+		return nil, errors.New("ops cycle did not terminate")
+	}
+	if c.mode == "ops_cycle" {
+		cursor := []byte("ops-a")
+		if c.opsCalls%2 == 0 {
+			cursor = []byte("ops-b")
+		}
+		return &sync.SyncOpsResponse{
+			Version:    sync.ProtocolVersion,
+			NetworkID:  bytes.Clone(c.netID[:]),
+			NextCursor: cursor,
+		}, nil
+	}
+	if c.mode == "ops_flood" {
+		if c.opsCalls > 12 {
+			return nil, errors.New("ops flood was not bounded")
+		}
+		aums := make([][]byte, 500)
+		for i := range aums {
+			aums[i] = []byte{0x01}
+		}
+		return &sync.SyncOpsResponse{
+			Version:    sync.ProtocolVersion,
+			NetworkID:  bytes.Clone(c.netID[:]),
+			AUMs:       aums,
+			NextCursor: []byte{byte(c.opsCalls)},
+		}, nil
+	}
+	return nil, errors.New("unexpected SyncOps")
+}
+
+func TestLoadChainStateRejectsCursorCyclesAndExcessAUMs(t *testing.T) {
+	var netID, head chain.Hash
+	netID[0] = 1
+	head[0] = 2
+	dummyHash := bytes.Repeat([]byte{3}, 32)
+
+	cases := []struct {
+		name string
+		mode string
+	}{
+		{name: "digest cursor cycle", mode: "digest_cycle"},
+		{name: "ops cursor cycle", mode: "ops_cycle"},
+		{name: "ops flood exceeds maxChainAUMs", mode: "ops_flood"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &cycleDigestClient{
+				head:      head,
+				netID:     netID,
+				aumHashes: [][]byte{dummyHash},
+				mode:      tc.mode,
+			}
+			_, _, err := signerresolver.LoadChainState(context.Background(), client, netID)
+			if !errors.Is(err, signerresolver.ErrChainSyncFailed) {
+				t.Fatalf("got err=%v, want ErrChainSyncFailed", err)
+			}
+			if client.digCalls > 5 || client.opsCalls > 10 {
+				t.Fatalf("LoadChainState did not abort promptly: digCalls=%d opsCalls=%d err=%v", client.digCalls, client.opsCalls, err)
+			}
+		})
+	}
+}

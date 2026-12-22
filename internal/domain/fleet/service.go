@@ -65,13 +65,15 @@ func (s *Service) ListServers(ctx context.Context, sub *authz.Subject, networkID
 	}, nil
 }
 
+const maxServerIDLen = 128
+
 // GetServer returns one server in networkID if sub is granted access to networkID.
 // An ungranted networkID or unknown serverID returns domain.ErrNotFound (404).
 func (s *Service) GetServer(ctx context.Context, sub *authz.Subject, networkID, serverID string) (ServerNode, error) {
 	if err := s.policy.AuthorizeNetwork(sub, networkID, authz.PermServersRead); err != nil {
 		return ServerNode{}, err
 	}
-	if serverID == "" {
+	if serverID == "" || len(serverID) > maxServerIDLen {
 		return ServerNode{}, domain.ErrNotFound
 	}
 	return s.store.GetServer(ctx, networkID, serverID)

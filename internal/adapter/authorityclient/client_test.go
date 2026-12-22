@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -277,12 +278,31 @@ func TestNewValidationFailsClosed(t *testing.T) {
 			cfg:  authorityclient.Config{ClientKey: key, Peers: []authorityclient.Peer{{URL: "https://192.0.2.1:8443", NodeID: "zzzz"}}},
 			want: authorityclient.ErrInvalidPin,
 		},
+		{
+			name: "userinfo in url rejected",
+			cfg:  authorityclient.Config{ClientKey: key, Peers: []authorityclient.Peer{{URL: "https://admin:topsecret@192.0.2.1:8443", SignKey: goodPin}}},
+			want: authorityclient.ErrInsecureScheme,
+		},
+		{
+			name: "query string in url rejected",
+			cfg:  authorityclient.Config{ClientKey: key, Peers: []authorityclient.Peer{{URL: "https://192.0.2.1:8443?token=topsecret", SignKey: goodPin}}},
+			want: authorityclient.ErrInsecureScheme,
+		},
+		{
+			name: "fragment in url rejected",
+			cfg:  authorityclient.Config{ClientKey: key, Peers: []authorityclient.Peer{{URL: "https://192.0.2.1:8443#topsecret", SignKey: goodPin}}},
+			want: authorityclient.ErrInsecureScheme,
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := authorityclient.New(tc.cfg); !errors.Is(err, tc.want) {
+			_, err := authorityclient.New(tc.cfg)
+			if !errors.Is(err, tc.want) {
 				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			if strings.Contains(err.Error(), "topsecret") {
+				t.Fatalf("error leaked URL secret: %v", err)
 			}
 		})
 	}

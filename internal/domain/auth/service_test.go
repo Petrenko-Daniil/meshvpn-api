@@ -3,6 +3,7 @@ package auth_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,7 +26,7 @@ func (f *fakeTx) InTx(ctx context.Context, fn func(ctx context.Context) error) e
 }
 
 type fakeHasher struct {
-	checkCalls int
+	checkCalls  int
 	needsRehash bool
 }
 
@@ -287,5 +288,65 @@ func TestLoginTokenHashedOnlyExpiryAndRevocation(t *testing.T) {
 	clk.now = clk.now.Add(2 * time.Hour)
 	if _, err := svc.AuthenticateToken(context.Background(), res2.Token); !errors.Is(err, domain.ErrUnauthorized) {
 		t.Fatalf("expected expired token to fail with ErrUnauthorized, got %v", err)
+	}
+}
+
+func TestLoginRejectsOversizedInputsBeforeHasherLimiterOrAudit(t *testing.T) {
+	store := newMemStore()
+	tx := &fakeTx{}
+	hasher := &fakeHasher{}
+	limiter := newFakeLimiter(5, 20)
+	clk := &fixedClock{now: time.Date(2026, 12, 20, 5, 0, 0, 0, time.UTC)}
+	svc := auth.NewService(tx, store, hasher, limiter, authz.NewDefaultPolicy(), clk, time.Hour)
+
+	cases := []struct {
+		name string
+		in   auth.LoginInput
+	}{
+		{
+			name: "oversized networkId",
+			in: auth.LoginInput{
+				NetworkID:  strings.Repeat("n", 129),
+				Handle:     "op-admin",
+				Credential: "valid-pass",
+				RemoteIP:   "192.0.2.10",
+			},
+		},
+		{
+			name: "oversized handle",
+			in: auth.LoginInput{
+				NetworkID:  "net-eu-01",
+				Handle:     strings.Repeat("h", 129),
+				Credential: "valid-pass",
+				RemoteIP:   "192.0.2.10",
+			},
+		},
+		{
+			name: "oversized credential",
+			in: auth.LoginInput{
+				NetworkID:  "net-eu-01",
+				Handle:     "op-admin",
+				Credential: strings.Repeat("p", auth.MaxPasswordBytes+1),
+				RemoteIP:   "192.0.2.10",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := svc.Login(context.Background(), tc.in)
+			if !errors.Is(err, domain.ErrInvalidInput) {
+				t.Fatalf("got %v, want ErrInvalidInput", err)
+			}
+			if hasher.checkCalls != 0 {
+				t.Fatalf("hasher.Check called %d times, want 0", hasher.checkCalls)
+			}
+			if len(limiter.accountCounts) != 0 || len(limiter.ipCounts) != 0 {
+				t.Fatalf("limiter mutated for oversized input: account=%v ip=%v", limiter.accountCounts, limiter.ipCounts)
+			}
+			if len(store.audits) != 0 {
+				t.Fatalf("audit written for oversized input: %+v", store.audits)
+			}
+		})
 	}
 }

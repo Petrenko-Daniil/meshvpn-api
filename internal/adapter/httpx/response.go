@@ -1,6 +1,7 @@
 package httpx
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -47,10 +48,22 @@ func ClientIP(r *web.Request) string {
 	return r.IP()
 }
 
+const maxJSONBodyBytes = 64 << 10
+
 // DecodeJSON decodes a single JSON object from the request body into dst.
 func DecodeJSON(r *web.Request, dst any) error {
+	if r == nil || r.Body == nil {
+		return &domain.ValidationError{Message: "invalid JSON request body"}
+	}
 	defer r.Body.Close()
-	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes+1))
+	if err != nil {
+		return &domain.ValidationError{Message: "invalid JSON request body"}
+	}
+	if len(raw) > maxJSONBodyBytes {
+		return &domain.ValidationError{Message: "request body too large"}
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return &domain.ValidationError{Message: "invalid JSON request body"}
@@ -74,7 +87,7 @@ func Error(r *web.Request, err error) *web.Response {
 		seconds := max(int(math.Ceil(rlErr.RetryAfter.Seconds())), 1)
 		return JSON(http.StatusTooManyRequests, APIError{
 			Code:    "rate_limited",
-			Message: "Too many login attempts. Please try again later.",
+			Message: "Too many requests. Please try again later.",
 		}).WithHeader("Retry-After", strconv.Itoa(seconds))
 	}
 

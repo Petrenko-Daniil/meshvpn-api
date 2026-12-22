@@ -48,13 +48,15 @@ func RegisterAPI(declared *[]httpx.RouteAccess) func(route *routing.Router, cfg 
 		r.NetworkProtected(http.MethodGet, "/networks/{networkId}/servers/{serverId}", "networkId", authz.PermServersRead, servers.Show).Name("servers.show")
 
 		// Resources listing and delegated res:lease seat management.
+		seatMutateLimit := httpx.NewRateLimit("seats:mutate", 60)
 		r.NetworkProtected(http.MethodGet, "/networks/{networkId}/resources", "networkId", authz.PermResourcesRead, seats.ResourcesIndex).Name("resources.index")
 		r.NetworkProtected(http.MethodGet, "/networks/{networkId}/resources/{resourceId}/seats", "networkId", authz.PermSeatsRead, seats.Index).Name("seats.index")
-		r.NetworkProtected(http.MethodPost, "/networks/{networkId}/resources/{resourceId}/seats", "networkId", authz.PermSeatsCreate, seats.Create).Name("seats.create")
-		r.NetworkProtected(http.MethodDelete, "/networks/{networkId}/resources/{resourceId}/seats/{seatId}", "networkId", authz.PermSeatsRevoke, seats.Revoke).Name("seats.revoke")
+		r.NetworkProtected(http.MethodPost, "/networks/{networkId}/resources/{resourceId}/seats", "networkId", authz.PermSeatsCreate, seats.Create, seatMutateLimit).Name("seats.create")
+		r.NetworkProtected(http.MethodDelete, "/networks/{networkId}/resources/{resourceId}/seats/{seatId}", "networkId", authz.PermSeatsRevoke, seats.Revoke, seatMutateLimit).Name("seats.revoke")
 
 		// Private broadcast channel authorization (Bearer auth + policy check).
-		r.Protected(http.MethodPost, "/broadcasting/auth", authz.PermRealtimeSubscribe, channels.Authorize).Name("broadcasting.auth")
+		broadcastAuthLimit := httpx.NewRateLimit("broadcasting:auth", 60)
+		r.Protected(http.MethodPost, "/broadcasting/auth", authz.PermRealtimeSubscribe, channels.Authorize, broadcastAuthLimit).Name("broadcasting.auth")
 
 		if declared != nil {
 			*declared = append(*declared, r.Declared()...)
