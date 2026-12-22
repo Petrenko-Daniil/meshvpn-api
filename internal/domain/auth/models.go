@@ -36,6 +36,27 @@ type Session struct {
 	CreatedAt  time.Time
 }
 
+// Device is a known browser of an operator, proven by a long-lived random
+// cookie. Only the hash of the cookie value is stored.
+type Device struct {
+	ID         int64
+	OperatorID int64
+	TokenHash  string
+	ExpiresAt  time.Time
+	RevokedAt  *time.Time
+	LastUsedAt *time.Time
+	CreatedIP  *string
+	CreatedAt  time.Time
+}
+
+// ChangePasswordInput carries the parameters of Service.ChangePassword.
+type ChangePasswordInput struct {
+	OperatorID int64
+	Current    string
+	New        string
+	RemoteIP   string
+}
+
 // Principal is the authenticated operator and active session attached to a request.
 type Principal struct {
 	SessionID int64
@@ -56,6 +77,8 @@ type LoginInput struct {
 	Handle     string
 	Credential string
 	RemoteIP   string
+	// DeviceToken is the raw device cookie value presented by the browser, if any.
+	DeviceToken string
 }
 
 // LoginResult matches AuthSession returned once on POST /auth/login.
@@ -64,6 +87,11 @@ type LoginResult struct {
 	ExpiresAt int64           `json:"expiresAt"`
 	Operator  OperatorSummary `json:"operator"`
 	Network   fleet.Network   `json:"network"`
+
+	// DeviceToken is set only when a new device cookie must be issued. It is
+	// never serialized into the JSON body; the transport layer sets a cookie.
+	DeviceToken     string    `json:"-"`
+	DeviceExpiresAt time.Time `json:"-"`
 }
 
 // SessionView is returned by GET /auth/session. It intentionally omits the

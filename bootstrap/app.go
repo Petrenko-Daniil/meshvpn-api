@@ -16,6 +16,10 @@ import (
 	"meshvpn.local/admin-api/services"
 )
 
+// PathPrefixEnv names the optional environment variable holding a secret URL
+// path prefix. When set, every request outside it is answered with a plain 404.
+const PathPrefixEnv = "ACCESS_PATH_PREFIX"
+
 // Options returns the Laravel for Go application configuration.
 func Options() laravel.Options {
 	opts, _ := BuildOptions()
@@ -27,9 +31,18 @@ func Options() laravel.Options {
 // route authorization coverage tests.
 func BuildOptions() (laravel.Options, func() []httpx.RouteAccess) {
 	var declared []httpx.RouteAccess
+	var pathPrefix string
 
 	opts := laravel.Options{
-		Configure: func(cfg *config.Config, _ *config.Env) {
+		Configure: func(cfg *config.Config, env *config.Env) {
+			// Optional secret path prefix; empty leaves the application as is.
+			pathPrefix = env.String(PathPrefixEnv, "")
+			if httpx.NormalizeSecretPrefix(pathPrefix) != "" {
+				// The framework answers debug endpoints before any middleware,
+				// which would reveal the application outside the prefix.
+				cfg.App.Debug = false
+			}
+
 			// This service is a JSON API only; do not expose local filesystem
 			// storage routes (/storage/...) automatically mounted by the framework.
 			for name, disk := range cfg.Filesystems.Disks {
@@ -37,6 +50,13 @@ func BuildOptions() (laravel.Options, func() []httpx.RouteAccess) {
 					local.Mount = ""
 					cfg.Filesystems.Disks[name] = local
 				}
+			}
+		},
+		Middleware: func(m *laravel.Middleware, _ *config.Config) {
+			if prefix := httpx.NewSecretPrefix(pathPrefix); prefix != nil {
+				// First, so that nothing else (security headers, host checks,
+				// CORS) runs or answers for a request outside the prefix.
+				m.Global.Prepend(prefix)
 			}
 		},
 		Routes: laravel.Routes{

@@ -18,6 +18,7 @@ type LoginLimiter struct {
 	accountLimit rate.Limit
 	ipLimit      rate.Limit
 	pairLimit    rate.Limit
+	deviceLimit  rate.Limit
 	blocked      []netip.Prefix
 }
 
@@ -33,6 +34,7 @@ func NewLoginLimiter(accountPerMinute, ipPerMinute int) *LoginLimiter {
 		accountLimit: rate.PerMinute(accountPerMinute),
 		ipLimit:      rate.PerMinute(ipPerMinute),
 		pairLimit:    rate.PerMinute(5),
+		deviceLimit:  rate.PerMinute(5),
 	}
 }
 
@@ -53,18 +55,23 @@ func (l *LoginLimiter) SetBlocked(entries []string) {
 	}
 }
 
-// AllowLogin enforces the per-IP and per-account login rate limits.
-func (l *LoginLimiter) AllowLogin(ctx context.Context, accountKey, ipKey string) error {
-	addr, parseErr := netip.ParseAddr(strings.Trim(ipKey, "[]"))
-	if parseErr == nil {
+// parseSource parses a client address, reducing IPv4-mapped IPv6 to IPv4.
+func parseSource(ipKey string) (netip.Addr, error) {
+	addr, err := netip.ParseAddr(strings.Trim(ipKey, "[]"))
+	return addr.Unmap(), err
+}
+
+// checkSource rejects blocked addresses and enforces the per-IP limit. It runs
+// first so a single exhausted IP cannot probe or lock out arbitrary operator
+// accounts without consuming its own quota.
+func (l *LoginLimiter) checkSource(ctx context.Context, ipKey string) error {
+	if addr, err := parseSource(ipKey); err == nil {
 		for _, prefix := range l.blocked {
 			if prefix.Contains(addr) {
 				return &domain.RateLimitedError{}
 			}
 		}
 	}
-	// Enforce the per-IP limit first so a single exhausted IP cannot probe or
-	// lock out arbitrary operator accounts without consuming its own quota.
 	if ipKey != "" {
 		if _, err := rate.Attempt(ctx, "login:ip:"+ipKey, l.ipLimit); err != nil {
 			if tooMany, ok := errors.AsType[*rate.TooManyAttemptsError](err); ok {
@@ -73,6 +80,35 @@ func (l *LoginLimiter) AllowLogin(ctx context.Context, accountKey, ipKey string)
 			return err
 		}
 	}
+	return nil
+}
+
+// AllowDeviceLogin is the limit for a login that presents a valid device
+// cookie of the handle. Blocked addresses and the per-IP limit still apply,
+// but the shared handle buckets do not, so strangers cannot lock the operator
+// out of a known browser. The handle's device bucket is strict and separate.
+func (l *LoginLimiter) AllowDeviceLogin(ctx context.Context, accountKey, ipKey string) error {
+	if err := l.checkSource(ctx, ipKey); err != nil {
+		return err
+	}
+	if accountKey == "" {
+		return nil
+	}
+	if _, err := rate.Attempt(ctx, "login:device:"+accountKey, l.deviceLimit); err != nil {
+		if tooMany, ok := errors.AsType[*rate.TooManyAttemptsError](err); ok {
+			return &domain.RateLimitedError{RetryAfter: tooMany.RetryAfter}
+		}
+		return err
+	}
+	return nil
+}
+
+// AllowLogin enforces the per-IP and per-account login rate limits.
+func (l *LoginLimiter) AllowLogin(ctx context.Context, accountKey, ipKey string) error {
+	if err := l.checkSource(ctx, ipKey); err != nil {
+		return err
+	}
+	addr, parseErr := parseSource(ipKey)
 	if accountKey != "" {
 		if parseErr == nil {
 			prefix := netip.PrefixFrom(addr, 128)

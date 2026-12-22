@@ -2,7 +2,9 @@
 package auth
 
 import (
+	"net/http"
 	"strconv"
+	"time"
 
 	"go.laravel.com/web"
 
@@ -11,6 +13,12 @@ import (
 	domainauth "meshvpn.local/admin-api/internal/domain/auth"
 	"meshvpn.local/admin-api/services"
 )
+
+// DeviceCookieName is the name of the known-browser cookie. It is deliberately
+// neutral: it says nothing about the application or its purpose.
+const DeviceCookieName = "pref"
+
+const deviceCookiePath = "/api/v1/auth"
 
 type loginRequest struct {
 	NetworkID  string `json:"networkId"`
@@ -25,15 +33,32 @@ func Login(r *web.Request) *web.Response {
 		return httpx.Error(r, err)
 	}
 	res, err := services.From(r).Auth.Login(r, domainauth.LoginInput{
-		NetworkID:  body.NetworkID,
-		Handle:     body.Handle,
-		Credential: body.Credential,
-		RemoteIP:   httpx.ClientIP(r),
+		NetworkID:   body.NetworkID,
+		Handle:      body.Handle,
+		Credential:  body.Credential,
+		RemoteIP:    httpx.ClientIP(r),
+		DeviceToken: r.CookieValue(DeviceCookieName),
 	})
 	if err != nil {
 		return httpx.Error(r, err)
 	}
-	return httpx.OK(res).WithHeader("Cache-Control", "no-store")
+	out := httpx.OK(res).WithHeader("Cache-Control", "no-store")
+	if res.DeviceToken != "" {
+		// Limited to the auth endpoints so nothing else served on the same
+		// host receives it. The secret path prefix, if any, is prepended by
+		// its middleware.
+		out = out.WithCookie(&http.Cookie{
+			Name:     DeviceCookieName,
+			Value:    res.DeviceToken,
+			Path:     deviceCookiePath,
+			Expires:  res.DeviceExpiresAt,
+			MaxAge:   int(time.Until(res.DeviceExpiresAt).Seconds()),
+			HttpOnly: true,
+			Secure:   true,
+			SameSite: http.SameSiteStrictMode,
+		})
+	}
+	return out
 }
 
 // Logout implements POST /api/v1/auth/logout.

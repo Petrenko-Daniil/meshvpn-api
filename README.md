@@ -16,6 +16,22 @@ description each and will grow with the API.
    directives to your local MeshVPN `core` and `spec` checkouts.
 3. Run `go build ./...` and the tests of the packages you touched.
 
+## Access hardening
+
+**Known browsers.** A successful login sets a long-lived, HttpOnly cookie; only
+its hash is stored, at most 10 per operator. A browser that presents it has its
+own login rate limit, so strangers guessing a handle cannot lock the operator
+out. It never replaces the password, and the block list and per-address limit
+still apply.
+
+**Secret path prefix (optional).** `ACCESS_PATH_PREFIX=/q7f3k9` serves the whole
+API, including `/up`, only under that prefix; every other request gets a plain
+404. Point health checks and clients at the prefixed URL (for the web UI, set
+`VITE_API_BASE_URL` to end in `/q7f3k9/api/v1`). Leave it empty to disable.
+The prefix only hides the service and is not a substitute for authentication.
+It does not cover a separate `reverb:start` server, and reverse proxies must not
+strip it. Proxy access logs will contain it.
+
 ## Importing a delegated signer key
 
 Seat-lease issuance and revocation (`POST/DELETE /api/v1/networks/{networkId}/resources/{resourceId}/seats`)

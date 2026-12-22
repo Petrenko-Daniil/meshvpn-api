@@ -1,0 +1,262 @@
+package routes_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"go.laravel.com/db"
+	"go.laravel.com/laraveltest"
+
+	"meshvpn.local/admin-api/bootstrap"
+	authhandler "meshvpn.local/admin-api/handlers/auth"
+	"meshvpn.local/admin-api/internal/adapter/dbstore"
+	"meshvpn.local/admin-api/internal/domain/auth"
+	"meshvpn.local/admin-api/internal/domain/authz"
+	"meshvpn.local/admin-api/services"
+)
+
+const (
+	devNetwork  = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+	devHandle   = "device-owner"
+	devPassword = "fake-test-password-123"
+)
+
+func newDeviceClient(t *testing.T, extraEnv map[string]string) *laraveltest.Client {
+	t.Helper()
+	opts, _ := bootstrap.BuildOptions()
+	env := map[string]string{
+		"APP_ENV":              "testing",
+		"DATABASE_URL":         "sqlite::memory:",
+		"CACHE_STORE":          "memory",
+		"QUEUE_CONNECTION":     "sync",
+		"BROADCAST_CONNECTION": "discard",
+		"OTEL_SDK_DISABLED":    "true",
+	}
+	for k, v := range extraEnv {
+		env[k] = v
+	}
+	client := laraveltest.New(t, opts, laraveltest.Env(env), laraveltest.RefreshDatabase)
+	ctx := client.Context()
+	now := time.Now().UTC()
+	if _, err := db.Table("networks").InsertGetID(ctx, db.Values{
+		"id": devNetwork, "name": "dev-net", "authority_node": "192.0.2.10:8443",
+		"peers_count": 1, "region": "eu-central", "created_at": now, "updated_at": now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := services.From(ctx).Auth.CreateOperator(ctx, auth.CreateOperatorInput{
+		Handle: devHandle, Password: devPassword, Role: authz.RoleOwner, GrantNetworkID: devNetwork,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func loginBody(password string) map[string]string {
+	return map[string]string{"networkId": devNetwork, "handle": devHandle, "credential": password}
+}
+
+func setCookie(h http.Header, name string) *http.Cookie {
+	for _, c := range (&http.Response{Header: h}).Cookies() {
+		if c.Name == name {
+			return c
+		}
+	}
+	return nil
+}
+
+func TestLoginIssuesHardenedDeviceCookieStoredOnlyAsHash(t *testing.T) {
+	client := newDeviceClient(t, nil)
+	res := client.NewBrowser().WithIP("192.0.2.20").PostJSON("/api/v1/auth/login", loginBody(devPassword)).AssertStatus(200)
+
+	c := setCookie(res.Header, authhandler.DeviceCookieName)
+	if c == nil {
+		t.Fatalf("no device cookie; Set-Cookie=%v", res.Header["Set-Cookie"])
+	}
+	if !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteStrictMode || c.Path != "/api/v1/auth" || c.Domain != "" || c.MaxAge < 24*3600 {
+		t.Fatalf("cookie not hardened/long-lived: %+v", c)
+	}
+	if len(c.Value) < 32 {
+		t.Fatalf("cookie value too short: %q", c.Value)
+	}
+	if strings.Contains(res.Body, c.Value) {
+		t.Fatal("device cookie value leaked into the response body")
+	}
+	client.AssertDatabaseMissing("operator_devices", db.Values{"token_hash": c.Value})
+	client.AssertDatabaseHas("operator_devices", db.Values{"token_hash": auth.HashToken(c.Value)})
+	client.AssertDatabaseCount("operator_devices", 1)
+
+	// A known browser is not issued another cookie.
+	again := client.NewBrowser().WithIP("192.0.2.20").WithCookie(c.Name, c.Value).
+		PostJSON("/api/v1/auth/login", loginBody(devPassword)).AssertStatus(200)
+	if setCookie(again.Header, c.Name) != nil {
+		t.Fatal("known device was issued a second cookie")
+	}
+	client.AssertDatabaseCount("operator_devices", 1)
+
+	// A failed login issues nothing.
+	client.NewBrowser().WithIP("192.0.2.21").PostJSON("/api/v1/auth/login", loginBody("wrong-password-xx")).AssertStatus(401)
+	client.AssertDatabaseCount("operator_devices", 1)
+}
+
+func TestDeviceCookieSurvivesStrangerLockoutButNeverReplacesPassword(t *testing.T) {
+	client := newDeviceClient(t, nil)
+	first := client.NewBrowser().WithIP("192.0.2.30").PostJSON("/api/v1/auth/login", loginBody(devPassword)).AssertStatus(200)
+	c := setCookie(first.Header, authhandler.DeviceCookieName)
+
+	// Strangers from the same source burn the shared handle/source bucket.
+	stranger := client.NewBrowser().WithIP("192.0.2.30")
+	locked := false
+	for i := 0; i < 10 && !locked; i++ {
+		locked = stranger.PostJSON("/api/v1/auth/login", loginBody("guess-guess-guess")).Status == 429
+	}
+	if !locked {
+		t.Fatal("stranger was never rate limited")
+	}
+	client.NewBrowser().WithIP("192.0.2.30").PostJSON("/api/v1/auth/login", loginBody(devPassword)).AssertStatus(429)
+
+	known := client.NewBrowser().WithIP("192.0.2.30").WithCookie(c.Name, c.Value)
+	known.PostJSON("/api/v1/auth/login", loginBody(devPassword)).AssertStatus(200)
+	known.PostJSON("/api/v1/auth/login", loginBody("wrong-password-xx")).AssertStatus(401)
+	known.PostJSON("/api/v1/auth/login", loginBody("")).AssertStatus(422)
+}
+
+func TestBlockedAddressStaysBlockedWithDeviceCookie(t *testing.T) {
+	client := newDeviceClient(t, map[string]string{"LOGIN_BLOCKED_ADDRESSES": "203.0.113.0/24"})
+	first := client.NewBrowser().WithIP("192.0.2.40").PostJSON("/api/v1/auth/login", loginBody(devPassword)).AssertStatus(200)
+	c := setCookie(first.Header, authhandler.DeviceCookieName)
+
+	client.NewBrowser().WithIP("203.0.113.9").WithCookie(c.Name, c.Value).
+		PostJSON("/api/v1/auth/login", loginBody(devPassword)).AssertStatus(429)
+	client.NewBrowser().WithIP("203.0.113.9").
+		PostJSON("/api/v1/auth/login", loginBody(devPassword)).AssertStatus(429)
+}
+
+func TestPasswordChangeRevokesDeviceCookieEndToEnd(t *testing.T) {
+	client := newDeviceClient(t, nil)
+	ctx := client.Context()
+	first := client.NewBrowser().WithIP("192.0.2.50").PostJSON("/api/v1/auth/login", loginBody(devPassword)).AssertStatus(200)
+	c := setCookie(first.Header, authhandler.DeviceCookieName)
+
+	op, err := dbstore.AuthStore{}.FindOperatorByHandle(ctx, devHandle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := services.From(ctx).Auth.ChangePassword(ctx, auth.ChangePasswordInput{
+		OperatorID: op.ID, Current: devPassword, New: "another-fake-password-456", RemoteIP: "192.0.2.50",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dev, err := dbstore.AuthStore{}.FindDeviceByTokenHash(ctx, auth.HashToken(c.Value))
+	if err != nil || dev.RevokedAt == nil {
+		t.Fatalf("device not revoked by password change: %+v, %v", dev, err)
+	}
+	// The old cookie no longer counts: login with the new password issues a fresh one.
+	res := client.NewBrowser().WithIP("192.0.2.50").WithCookie(c.Name, c.Value).
+		PostJSON("/api/v1/auth/login", loginBody("another-fake-password-456")).AssertStatus(200)
+	if setCookie(res.Header, c.Name) == nil {
+		t.Fatal("revoked device was treated as known")
+	}
+}
+
+func TestSecretPrefixHidesEverythingOutsideWithPlain404(t *testing.T) {
+	client := newDeviceClient(t, map[string]string{bootstrap.PathPrefixEnv: "/s3cret-x7"})
+	methods := []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"}
+	paths := []string{"/", "/up", "/api/v1/auth/login", "/api/v1/networks", "/s3cret", "/s3cret-x7x", "/favicon.ico", "/storage/x", "/s3cret-x7/../up"}
+	for _, m := range methods {
+		for _, p := range paths {
+			if p == "/s3cret" {
+				continue
+			}
+			req, _ := http.NewRequest(m, p, nil)
+			res := client.NewBrowser().Do(req)
+			if res.Status != 404 {
+				t.Errorf("%s %s: status %d, want 404", m, p, res.Status)
+			}
+			if m != "HEAD" && res.Body != "404 page not found\n" {
+				t.Errorf("%s %s: body %q", m, p, res.Body)
+			}
+			for k := range res.Header {
+				if k != "Content-Type" && k != "Content-Length" {
+					t.Errorf("%s %s: extra header %q", m, p, k)
+				}
+			}
+		}
+	}
+
+	// Inside the prefix the API works unchanged and leaks no project name.
+	res := client.NewBrowser().WithIP("192.0.2.60").PostJSON("/s3cret-x7/api/v1/auth/login", loginBody(devPassword)).AssertStatus(200)
+	assertNoProjectName(t, res.Header, res.Body)
+	if c := setCookie(res.Header, authhandler.DeviceCookieName); c == nil || c.Path != "/s3cret-x7/api/v1/auth" {
+		t.Fatalf("device cookie missing or not scoped to the prefix: %v", res.Header["Set-Cookie"])
+	}
+	client.NewBrowser().Get("/s3cret-x7/up").AssertStatus(200)
+	bad := client.NewBrowser().PostJSON("/s3cret-x7/api/v1/auth/login", loginBody("wrong-password-xx")).AssertStatus(401)
+	assertNoProjectName(t, bad.Header, bad.Body)
+	missing := client.NewBrowser().Get("/s3cret-x7/api/v1/nope").AssertStatus(404)
+	assertNoProjectName(t, missing.Header, missing.Body)
+	var apiErr struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal([]byte(missing.Body), &apiErr); err != nil || apiErr.Code != "not_found" {
+		t.Fatalf("inside-prefix 404 changed: %q", missing.Body)
+	}
+}
+
+func TestWithoutPrefixNothingChanges(t *testing.T) {
+	client := newDeviceClient(t, nil)
+	client.NewBrowser().Get("/up").AssertStatus(200)
+	res := client.NewBrowser().Get("/nope").AssertStatus(404)
+	var apiErr struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal([]byte(res.Body), &apiErr); err != nil || apiErr.Code != "not_found" {
+		t.Fatalf("default 404 changed: %q", res.Body)
+	}
+	assertNoProjectName(t, res.Header, res.Body)
+}
+
+func assertNoProjectName(t *testing.T, h http.Header, body string) {
+	t.Helper()
+	var sb strings.Builder
+	for k, vs := range h {
+		sb.WriteString(k + ": " + strings.Join(vs, ",") + "\n")
+	}
+	sb.WriteString(body)
+	low := strings.ToLower(sb.String())
+	for _, bad := range []string{"meshvpn", "mesh vpn", "meshbox", "mesh-vpn", "admin-api"} {
+		if strings.Contains(low, bad) {
+			t.Errorf("project name %q leaked in:\n%s", bad, sb.String())
+		}
+	}
+}
+
+func TestDeviceRowsPerOperatorAreCapped(t *testing.T) {
+	client := newDeviceClient(t, nil)
+	// Scripts and private windows never send the cookie back.
+	for i := range auth.MaxDevicesPerOperator + 3 {
+		client.NewBrowser().WithIP(fmt.Sprintf("192.0.2.%d", 100+i)).
+			PostJSON("/api/v1/auth/login", loginBody(devPassword)).AssertStatus(200)
+	}
+	client.AssertDatabaseCount("operator_devices", auth.MaxDevicesPerOperator)
+}
+
+func TestSecretPrefixDisablesDebugEndpointsOutsideIt(t *testing.T) {
+	client := newDeviceClient(t, map[string]string{bootstrap.PathPrefixEnv: "/s3cret-x7", "APP_DEBUG": "true"})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	// The framework answers its debug reload stream before any middleware.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "/_laravel/reload", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := client.NewBrowser().Do(req)
+	if res.Status != 404 || res.Body != "404 page not found\n" {
+		t.Fatalf("debug endpoint visible outside the prefix: %d %q", res.Status, res.Body)
+	}
+}

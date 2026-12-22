@@ -49,6 +49,8 @@ type fakeLimiter struct {
 	ipCounts      map[string]int
 	maxAccount    int
 	maxIP         int
+	deviceCounts  map[string]int
+	maxDevice     int
 }
 
 func newFakeLimiter(maxAccount, maxIP int) *fakeLimiter {
@@ -57,7 +59,23 @@ func newFakeLimiter(maxAccount, maxIP int) *fakeLimiter {
 		ipCounts:      map[string]int{},
 		maxAccount:    maxAccount,
 		maxIP:         maxIP,
+		deviceCounts:  map[string]int{},
+		maxDevice:     3,
 	}
+}
+
+// AllowDeviceLogin models the strict bucket of a handle presenting a valid
+// device: it never touches the shared account counters.
+func (l *fakeLimiter) AllowDeviceLogin(_ context.Context, accountKey, ipKey string) error {
+	l.ipCounts[ipKey]++
+	if l.ipCounts[ipKey] > l.maxIP {
+		return &domain.RateLimitedError{RetryAfter: 30 * time.Second}
+	}
+	l.deviceCounts[accountKey]++
+	if l.deviceCounts[accountKey] > l.maxDevice {
+		return &domain.RateLimitedError{RetryAfter: 30 * time.Second}
+	}
+	return nil
 }
 
 func (l *fakeLimiter) AllowLogin(_ context.Context, accountKey, ipKey string) error {
@@ -84,6 +102,7 @@ type memStore struct {
 	networks   map[string]fleet.Network
 	grants     map[int64]map[string]authz.Role
 	sessions   map[string]auth.Session
+	devices    map[string]auth.Device
 	audits     []audit.Entry
 }
 

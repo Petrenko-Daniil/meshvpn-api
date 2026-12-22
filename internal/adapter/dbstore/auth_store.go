@@ -293,3 +293,80 @@ func (AuthStore) AppendAudit(ctx context.Context, entry audit.Entry) error {
 	})
 	return mapDBError(err)
 }
+
+type deviceRow struct {
+	ID         int64      `db:"id"`
+	OperatorID int64      `db:"operator_id"`
+	TokenHash  string     `db:"token_hash"`
+	ExpiresAt  time.Time  `db:"expires_at"`
+	RevokedAt  *time.Time `db:"revoked_at"`
+	LastUsedAt *time.Time `db:"last_used_at"`
+	CreatedIP  *string    `db:"created_ip"`
+	CreatedAt  time.Time  `db:"created_at"`
+}
+
+// CreateDevice inserts a new device (hash only) and populates dev.ID.
+func (AuthStore) CreateDevice(ctx context.Context, dev *auth.Device) error {
+	id, err := db.Table("operator_devices").InsertGetID(ctx, db.Values{
+		"operator_id":  dev.OperatorID,
+		"token_hash":   dev.TokenHash,
+		"expires_at":   dev.ExpiresAt.UTC(),
+		"revoked_at":   dev.RevokedAt,
+		"last_used_at": dev.LastUsedAt,
+		"created_ip":   dev.CreatedIP,
+		"created_at":   dev.CreatedAt.UTC(),
+	})
+	if err != nil {
+		return mapDBError(err)
+	}
+	dev.ID = id
+	return nil
+}
+
+// FindDeviceByTokenHash loads a device by the hash of its cookie value.
+func (AuthStore) FindDeviceByTokenHash(ctx context.Context, tokenHash string) (auth.Device, error) {
+	row, err := db.SelectOne[deviceRow](ctx,
+		"select id, operator_id, token_hash, expires_at, revoked_at, last_used_at, created_ip, created_at from operator_devices where token_hash = ?",
+		tokenHash,
+	)
+	if err != nil {
+		return auth.Device{}, mapDBError(err)
+	}
+	return auth.Device{
+		ID:         row.ID,
+		OperatorID: row.OperatorID,
+		TokenHash:  row.TokenHash,
+		ExpiresAt:  row.ExpiresAt.UTC(),
+		RevokedAt:  row.RevokedAt,
+		LastUsedAt: row.LastUsedAt,
+		CreatedIP:  row.CreatedIP,
+		CreatedAt:  row.CreatedAt.UTC(),
+	}, nil
+}
+
+// TouchDevice records the last use of a device.
+func (AuthStore) TouchDevice(ctx context.Context, deviceID int64, usedAt time.Time) error {
+	_, err := db.Exec(ctx, "update operator_devices set last_used_at = ? where id = ?", usedAt.UTC(), deviceID)
+	return mapDBError(err)
+}
+
+// PruneOperatorDevices deletes the revoked and expired devices of operatorID
+// and all but the keep most recently used live ones.
+func (AuthStore) PruneOperatorDevices(ctx context.Context, operatorID int64, now time.Time, keep int) error {
+	_, err := db.Exec(ctx,
+		"delete from operator_devices where operator_id = ? and id not in ("+
+			"select id from operator_devices where operator_id = ? and revoked_at is null and expires_at > ? "+
+			"order by coalesce(last_used_at, created_at) desc, id desc limit ?)",
+		operatorID, operatorID, now.UTC(), keep,
+	)
+	return mapDBError(err)
+}
+
+// RevokeOperatorDevices revokes every still-active device of operatorID.
+func (AuthStore) RevokeOperatorDevices(ctx context.Context, operatorID int64, revokedAt time.Time) error {
+	_, err := db.Exec(ctx,
+		"update operator_devices set revoked_at = ? where operator_id = ? and revoked_at is null",
+		revokedAt.UTC(), operatorID,
+	)
+	return mapDBError(err)
+}

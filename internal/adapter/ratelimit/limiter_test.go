@@ -1,6 +1,7 @@
 package ratelimit_test
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -58,5 +59,86 @@ func TestLoginLimiterSeparatesHandleAndSourceAndIPv6Prefix(t *testing.T) {
 	}
 	if err := limiter.AllowLogin(ctx, "bob", "2001:db8:1:2::1"); err != nil {
 		t.Fatalf("different handle should have separate strict bucket: %v", err)
+	}
+}
+
+func newDeviceLimiterContext(t *testing.T) (*ratelimit.LoginLimiter, context.Context) {
+	t.Helper()
+	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(map[string]string{"APP_ENV": "testing", "CACHE_STORE": "memory"}))
+	return ratelimit.NewLoginLimiter(60, 100), client.Context()
+}
+
+func TestDeviceLoginUsesItsOwnStrictBucket(t *testing.T) {
+	limiter, ctx := newDeviceLimiterContext(t)
+	// Strangers exhaust the shared handle/source bucket.
+	for i := 0; i < 5; i++ {
+		if err := limiter.AllowLogin(ctx, "alice", "198.51.100.7"); err != nil {
+			t.Fatalf("stranger attempt %d: %v", i, err)
+		}
+	}
+	if err := limiter.AllowLogin(ctx, "alice", "198.51.100.7"); err == nil {
+		t.Fatal("stranger bucket should be exhausted")
+	}
+	// The operator's known browser is unaffected, from the same source too.
+	for i := 0; i < 5; i++ {
+		if err := limiter.AllowDeviceLogin(ctx, "alice", "198.51.100.7"); err != nil {
+			t.Fatalf("device attempt %d: %v", i, err)
+		}
+	}
+	// ...but its own bucket is strict.
+	if err := limiter.AllowDeviceLogin(ctx, "alice", "198.51.100.7"); err == nil {
+		t.Fatal("device bucket should be strict")
+	}
+	// Another handle's device bucket is separate.
+	if err := limiter.AllowDeviceLogin(ctx, "bob", "198.51.100.7"); err != nil {
+		t.Fatalf("bob device: %v", err)
+	}
+}
+
+func TestDeviceLoginStaysBlockedForBlockedAddresses(t *testing.T) {
+	limiter, ctx := newDeviceLimiterContext(t)
+	limiter.SetBlocked([]string{"203.0.113.0/24", "2001:db8:bad::/48"})
+	for _, ip := range []string{"203.0.113.9", "2001:db8:bad::5"} {
+		if err := limiter.AllowDeviceLogin(ctx, "alice", ip); err == nil {
+			t.Fatalf("blocked %s was allowed with a device", ip)
+		}
+	}
+	if err := limiter.AllowDeviceLogin(ctx, "alice", "192.0.2.1"); err != nil {
+		t.Fatalf("unblocked address denied: %v", err)
+	}
+}
+
+func TestDeviceLoginKeepsPerIPLimit(t *testing.T) {
+	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(map[string]string{"APP_ENV": "testing", "CACHE_STORE": "memory"}))
+	limiter := ratelimit.NewLoginLimiter(60, 3)
+	ctx := client.Context()
+	for i := 0; i < 3; i++ {
+		if err := limiter.AllowDeviceLogin(ctx, "u"+string(rune('a'+i)), "192.0.2.50"); err != nil {
+			t.Fatalf("attempt %d: %v", i, err)
+		}
+	}
+	if err := limiter.AllowDeviceLogin(ctx, "ud", "192.0.2.50"); err == nil {
+		t.Fatal("per-IP limit must still apply to device logins")
+	}
+}
+
+func TestLoginLimiterTreatsIPv4MappedAsIPv4(t *testing.T) {
+	limiter, ctx := newDeviceLimiterContext(t)
+	limiter.SetBlocked([]string{"203.0.113.0/24"})
+	if err := limiter.AllowLogin(ctx, "alice", "::ffff:203.0.113.9"); err == nil {
+		t.Fatal("IPv4-mapped form bypassed the block list")
+	}
+	if err := limiter.AllowDeviceLogin(ctx, "alice", "::ffff:203.0.113.9"); err == nil {
+		t.Fatal("IPv4-mapped form bypassed the block list with a device")
+	}
+	// Mapped addresses must not all share one IPv6 /64 bucket.
+	for i := range 5 {
+		if err := limiter.AllowLogin(ctx, "bob", "::ffff:192.0.2.1"); err != nil {
+			t.Fatalf("attempt %d: %v", i, err)
+		}
+	}
+	limiter2 := ratelimit.NewLoginLimiter(60, 100)
+	if err := limiter2.AllowLogin(ctx, "bob", "::ffff:192.0.2.2"); err != nil {
+		t.Fatalf("another mapped address shared the bucket: %v", err)
 	}
 }

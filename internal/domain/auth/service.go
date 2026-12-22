@@ -44,6 +44,12 @@ type PasswordHasher interface {
 type LoginRateLimiter interface {
 	AllowLogin(ctx context.Context, accountKey, ipKey string) error
 	ClearAccount(ctx context.Context, accountKey string) error
+	// AllowDeviceLogin is used instead of AllowLogin when the request carries a
+	// valid device cookie of the handle. Blocked addresses and the per-IP limit
+	// still apply, but the shared per-handle buckets do not, so strangers
+	// cannot lock the operator out of a known browser; a strict bucket of its
+	// own applies instead.
+	AllowDeviceLogin(ctx context.Context, accountKey, ipKey string) error
 }
 
 // Store persists operators, sessions, grants, and audit log rows.
@@ -63,6 +69,14 @@ type Store interface {
 	// are neither revoked nor expired at now, newest first.
 	ListActiveOperatorSessions(ctx context.Context, operatorID int64, now time.Time, limit int) ([]Session, error)
 	AppendAudit(ctx context.Context, entry audit.Entry) error
+	CreateDevice(ctx context.Context, dev *Device) error
+	FindDeviceByTokenHash(ctx context.Context, tokenHash string) (Device, error)
+	TouchDevice(ctx context.Context, deviceID int64, usedAt time.Time) error
+	// PruneOperatorDevices deletes the revoked and expired devices of
+	// operatorID and all but the keep most recently used live ones.
+	PruneOperatorDevices(ctx context.Context, operatorID int64, now time.Time, keep int) error
+	// RevokeOperatorDevices revokes every active device of operatorID.
+	RevokeOperatorDevices(ctx context.Context, operatorID int64, revokedAt time.Time) error
 }
 
 // Service implements operator authentication, session lifecycle, and creation.
@@ -74,6 +88,7 @@ type Service struct {
 	policy     *authz.Policy
 	clock      domain.Clock
 	sessionTTL time.Duration
+	deviceTTL  time.Duration
 
 	dummyMu   sync.Mutex
 	dummyHash string
@@ -103,6 +118,7 @@ func NewService(
 		policy:     policy,
 		clock:      clock,
 		sessionTTL: sessionTTL,
+		deviceTTL:  DefaultDeviceTTL,
 	}
 }
 
@@ -136,12 +152,23 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 	now := s.clock.NowUTC(ctx)
 	accountKey := strings.ToLower(handle)
 
+	known, err := s.knownDevice(ctx, handle, in.DeviceToken, now)
+	if err != nil {
+		return LoginResult{}, err
+	}
+
 	if s.limiter != nil {
 		// Rejected attempts are answered with 429 and deliberately write no audit
 		// row: an unauthenticated client must not be able to grow audit_logs by
 		// sending requests. The limiter itself still enforces the ceiling.
-		if err := s.limiter.AllowLogin(ctx, accountKey, remoteIP); err != nil {
-			return LoginResult{}, err
+		var limitErr error
+		if known != nil {
+			limitErr = s.limiter.AllowDeviceLogin(ctx, accountKey, remoteIP)
+		} else {
+			limitErr = s.limiter.AllowLogin(ctx, accountKey, remoteIP)
+		}
+		if limitErr != nil {
+			return LoginResult{}, limitErr
 		}
 	}
 
@@ -233,7 +260,36 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 		CreatedAt:  now,
 	}
 
+	var newDevice Device
+	var rawDevice string
+	if known == nil {
+		rawDevice, err = GenerateOpaqueToken()
+		if err != nil {
+			return LoginResult{}, fmt.Errorf("generate device token: %w", err)
+		}
+		newDevice = Device{
+			OperatorID: op.ID,
+			TokenHash:  HashToken(rawDevice),
+			ExpiresAt:  now.Add(s.deviceTTL).UTC(),
+			CreatedIP:  optStrPtr(remoteIP),
+			CreatedAt:  now,
+		}
+	}
+
 	err = s.tx.InTx(ctx, func(txCtx context.Context) error {
+		if known != nil {
+			if err := s.store.TouchDevice(txCtx, known.ID, now); err != nil {
+				return err
+			}
+		} else {
+			if err := s.store.CreateDevice(txCtx, &newDevice); err != nil {
+				return err
+			}
+			// Clients that drop cookies get a new row on every login.
+			if err := s.store.PruneOperatorDevices(txCtx, op.ID, now, MaxDevicesPerOperator); err != nil {
+				return err
+			}
+		}
 		if rehashed != "" {
 			if err := s.store.UpdateOperatorPasswordHash(txCtx, op.ID, rehashed, now); err != nil {
 				return err
@@ -261,7 +317,9 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 		return LoginResult{}, err
 	}
 
-	if s.limiter != nil {
+	// A known browser never spent the shared bucket, so it must not refill it
+	// for whoever else is guessing.
+	if s.limiter != nil && known == nil {
 		_ = s.limiter.ClearAccount(ctx, accountKey)
 	}
 
@@ -272,7 +330,9 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 			Handle: op.Handle,
 			Role:   op.Role,
 		},
-		Network: boundNetwork,
+		Network:         boundNetwork,
+		DeviceToken:     rawDevice,
+		DeviceExpiresAt: newDevice.ExpiresAt,
 	}, nil
 }
 
