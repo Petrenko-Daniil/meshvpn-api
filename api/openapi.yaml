@@ -1,0 +1,86 @@
+openapi: 3.1.0
+info:
+  title: MeshVPN Control API
+  version: 0.1.0
+  description: General-purpose MeshVPN control API; the admin UI is one of its clients.
+servers:
+  - url: http://127.0.0.1:18200
+    description: Local development server (example)
+paths:
+  /api/v1/auth/login:
+    post:
+      operationId: authLogin
+      summary: Log in as an operator and receive a session token.
+      security: []
+      responses:
+        "200":
+          description: Session created.
+        "429":
+          description: Rate limit exceeded.
+  /api/v1/auth/logout:
+    post:
+      operationId: authLogout
+      summary: Revoke the current operator session.
+      responses:
+        "204":
+          description: Session revoked.
+  /api/v1/auth/session:
+    get:
+      operationId: authSession
+      summary: Return the current operator session.
+      responses:
+        "200":
+          description: Current session.
+  /api/v1/networks:
+    get:
+      operationId: networksIndex
+      summary: List networks the operator may see.
+      responses:
+        "200":
+          description: Network list.
+  /api/v1/networks/{networkId}/servers:
+    get:
+      operationId: serversIndex
+      summary: List servers in a network.
+      parameters:
+        - $ref: "#/components/parameters/NetworkId"
+      responses:
+        "200":
+          description: Server list.
+  /api/v1/networks/{networkId}/servers/{serverId}:
+    get:
+      operationId: serversShow
+      summary: Show one server in a network.
+      parameters:
+        - $ref: "#/components/parameters/NetworkId"
+        - $ref: "#/components/parameters/ServerId"
+      responses:
+        "200":
+          description: Server details.
+  /api/v1/broadcasting/auth:
+    post:
+      operationId: broadcastingAuth
+      summary: Authorize a private realtime channel subscription.
+      responses:
+        "200":
+          description: Subscription authorized.
+components:
+  parameters:
+    NetworkId:
+      name: networkId
+      in: path
+      required: true
+      schema:
+        type: string
+    ServerId:
+      name: serverId
+      in: path
+      required: true
+      schema:
+        type: string
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+security:
+  - bearerAuth: []
