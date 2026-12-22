@@ -20,6 +20,6 @@ description each and will grow with the API.
 
 - `routes/` — route registry (`/api/v1` and bare utility routes).
 - `handlers/` — HTTP handlers.
-- `internal/domain/` — plain-Go auth, authz, audit, fleet and realtime logic.
+- `internal/domain/` — plain-Go auth, authz, audit, fleet, realtime and signing logic.
 - `internal/adapter/` — framework adapters (database, HTTP, broadcasting).
 - `database/migrations/` — portable migrations.
