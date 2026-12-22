@@ -84,6 +84,42 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+  /api/v1/auth/sessions/{sessionId}:
+    delete:
+      operationId: authSessionsRevoke
+      summary: Revoke an operator session (bearer token) by id.
+      description: >-
+        Requires permission `session:revoke`. Operators may always revoke their
+        own sessions. Revoking another operator's session additionally requires
+        permission `session:revoke-any`, which the owner role holds; without it
+        a foreign or unknown session id answers 404 so ids cannot be enumerated.
+        Rate-limited per operator on the `auth:sessions:revoke` bucket (30
+        requests/min). The revoked token is rejected immediately; revoking an
+        already revoked session answers 409.
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          description: Numeric id of the operator session to revoke.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "204":
+          description: Session revoked.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
   /api/v1/networks:
     get:
       operationId: networksIndex

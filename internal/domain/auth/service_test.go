@@ -350,3 +350,12 @@ func TestLoginRejectsOversizedInputsBeforeHasherLimiterOrAudit(t *testing.T) {
 		})
 	}
 }
+
+func (m *memStore) FindSessionByID(_ context.Context, sessionID int64) (auth.Session, error) {
+	for _, sess := range m.sessions {
+		if sess.ID == sessionID {
+			return sess, nil
+		}
+	}
+	return auth.Session{}, domain.ErrNotFound
+}

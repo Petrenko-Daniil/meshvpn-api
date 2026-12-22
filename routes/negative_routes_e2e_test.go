@@ -90,6 +90,7 @@ func newNegFixture(t *testing.T, o negOptions) *negFixture {
 			pol = o.policy
 			svcs.Policy = pol
 			svcs.Fleet = fleet.NewService(dbstore.FleetStore{}, pol)
+			svcs.Auth = newAuthServiceWithPolicy(pol)
 		}
 		resolver := func(context.Context, string) (seats.Submitter, error) {
 			if o.signerDown {

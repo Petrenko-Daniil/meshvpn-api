@@ -17,6 +17,7 @@ type Permission string
 const (
 	PermSessionRead       Permission = "session:read"
 	PermSessionRevoke     Permission = "session:revoke"
+	PermSessionRevokeAny  Permission = "session:revoke-any"
 	PermNetworksList      Permission = "networks:list"
 	PermUsersRead         Permission = "users:read"
 	PermUsersCreate       Permission = "users:create"
@@ -56,6 +57,7 @@ func NewDefaultPolicy() *Policy {
 		RoleOwner: {
 			PermSessionRead,
 			PermSessionRevoke,
+			PermSessionRevokeAny,
 			PermNetworksList,
 			PermUsersRead,
 			PermUsersCreate,

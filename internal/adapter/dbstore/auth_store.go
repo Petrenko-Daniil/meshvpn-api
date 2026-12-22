@@ -155,14 +155,14 @@ func (AuthStore) GrantNetworkAccess(ctx context.Context, operatorID int64, netwo
 
 func (AuthStore) CreateSession(ctx context.Context, sess *auth.Session) error {
 	id, err := db.Table("operator_sessions").InsertGetID(ctx, db.Values{
-		"operator_id": sess.OperatorID,
-		"network_id":  sess.NetworkID,
-		"token_hash":  sess.TokenHash,
-		"expires_at":  sess.ExpiresAt.UTC(),
-		"revoked_at":  sess.RevokedAt,
+		"operator_id":  sess.OperatorID,
+		"network_id":   sess.NetworkID,
+		"token_hash":   sess.TokenHash,
+		"expires_at":   sess.ExpiresAt.UTC(),
+		"revoked_at":   sess.RevokedAt,
 		"last_used_at": sess.LastUsedAt,
-		"created_ip":  sess.CreatedIP,
-		"created_at":  sess.CreatedAt.UTC(),
+		"created_ip":   sess.CreatedIP,
+		"created_at":   sess.CreatedAt.UTC(),
 	})
 	if err != nil {
 		return mapDBError(err)
@@ -183,15 +183,32 @@ type sessionRow struct {
 	CreatedAt  time.Time  `db:"created_at"`
 }
 
+const sessionColumns = `id, operator_id, network_id, token_hash, expires_at, revoked_at, last_used_at, created_ip, created_at`
+
 func (AuthStore) FindSessionByTokenHash(ctx context.Context, tokenHash string) (auth.Session, error) {
-	row, err := db.SelectOne[sessionRow](ctx, `
-		select id, operator_id, network_id, token_hash, expires_at, revoked_at, last_used_at, created_ip, created_at
-		from operator_sessions
-		where token_hash = ?
-	`, tokenHash)
+	row, err := db.SelectOne[sessionRow](ctx,
+		"select "+sessionColumns+" from operator_sessions where token_hash = ?",
+		tokenHash,
+	)
 	if err != nil {
 		return auth.Session{}, mapDBError(err)
 	}
+	return toDomainSession(row), nil
+}
+
+// FindSessionByID loads a session by its primary key; the token hash is not used.
+func (AuthStore) FindSessionByID(ctx context.Context, sessionID int64) (auth.Session, error) {
+	row, err := db.SelectOne[sessionRow](ctx,
+		"select "+sessionColumns+" from operator_sessions where id = ?",
+		sessionID,
+	)
+	if err != nil {
+		return auth.Session{}, mapDBError(err)
+	}
+	return toDomainSession(row), nil
+}
+
+func toDomainSession(row sessionRow) auth.Session {
 	var revokedAt, lastUsedAt *time.Time
 	if row.RevokedAt != nil {
 		t := row.RevokedAt.UTC()
@@ -211,7 +228,7 @@ func (AuthStore) FindSessionByTokenHash(ctx context.Context, tokenHash string) (
 		LastUsedAt: lastUsedAt,
 		CreatedIP:  row.CreatedIP,
 		CreatedAt:  row.CreatedAt.UTC(),
-	}, nil
+	}
 }
 
 func (AuthStore) RevokeSession(ctx context.Context, sessionID int64, revokedAt time.Time) error {

@@ -56,6 +56,7 @@ type Store interface {
 	GrantNetworkAccess(ctx context.Context, operatorID int64, networkID string, role authz.Role, createdAt time.Time) error
 	CreateSession(ctx context.Context, sess *Session) error
 	FindSessionByTokenHash(ctx context.Context, tokenHash string) (Session, error)
+	FindSessionByID(ctx context.Context, sessionID int64) (Session, error)
 	RevokeSession(ctx context.Context, sessionID int64, revokedAt time.Time) error
 	AppendAudit(ctx context.Context, entry audit.Entry) error
 }
@@ -386,6 +387,67 @@ func (s *Service) Logout(ctx context.Context, principal *Principal, remoteIP str
 			TargetID:        &targetID,
 			RemoteIP:        optStrPtr(remoteIP),
 			Details:         map[string]any{"session_id": principal.SessionID},
+		})
+	})
+}
+
+// RevokeOperatorSession revokes the session sessionID on behalf of principal.
+// An operator may always revoke its own sessions with session:revoke. Revoking
+// another operator's session additionally requires session:revoke-any; callers
+// without it get domain.ErrNotFound so session IDs cannot be enumerated. A
+// session that is already revoked yields domain.ErrConflict.
+func (s *Service) RevokeOperatorSession(ctx context.Context, principal *Principal, sessionID int64, remoteIP string) error {
+	if principal == nil {
+		return domain.ErrUnauthorized
+	}
+	if err := s.policy.Authorize(&principal.Subject, authz.PermSessionRevoke); err != nil {
+		return err
+	}
+	if sessionID <= 0 {
+		return &domain.ValidationError{Field: "sessionId", Message: "sessionId must be a positive integer"}
+	}
+	target, err := s.store.FindSessionByID(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	own := target.OperatorID == principal.Subject.OperatorID
+	if !own {
+		if err := s.policy.Authorize(&principal.Subject, authz.PermSessionRevokeAny); err != nil {
+			return domain.ErrNotFound
+		}
+	}
+	if target.RevokedAt != nil {
+		return domain.ErrConflict
+	}
+
+	now := s.clock.NowUTC(ctx)
+	actorID := principal.Subject.OperatorID
+	targetType := "operator_session"
+	targetID := strconv.FormatInt(target.ID, 10)
+
+	return s.tx.InTx(ctx, func(txCtx context.Context) error {
+		if err := s.store.RevokeSession(txCtx, target.ID, now); err != nil {
+			if errors.Is(err, domain.ErrUnauthorized) {
+				// Lost a race with a concurrent revoke of the same session.
+				return domain.ErrConflict
+			}
+			return err
+		}
+		return s.store.AppendAudit(txCtx, audit.Entry{
+			OccurredAt:      now,
+			ActorOperatorID: &actorID,
+			ActorHandle:     principal.Subject.Handle,
+			Action:          "auth.session.revoked",
+			Outcome:         audit.OutcomeSuccess,
+			NetworkID:       strPtr(target.NetworkID),
+			TargetType:      &targetType,
+			TargetID:        &targetID,
+			RemoteIP:        optStrPtr(remoteIP),
+			Details: map[string]any{
+				"session_id":         target.ID,
+				"target_operator_id": target.OperatorID,
+				"admin_override":     !own,
+			},
 		})
 	})
 }
