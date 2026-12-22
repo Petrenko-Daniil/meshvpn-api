@@ -137,21 +137,10 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 	accountKey := strings.ToLower(handle)
 
 	if s.limiter != nil {
+		// Rejected attempts are answered with 429 and deliberately write no audit
+		// row: an unauthenticated client must not be able to grow audit_logs by
+		// sending requests. The limiter itself still enforces the ceiling.
 		if err := s.limiter.AllowLogin(ctx, accountKey, remoteIP); err != nil {
-			var rlErr *domain.RateLimitedError
-			if errors.As(err, &rlErr) {
-				if auditErr := s.recordAuditInTx(ctx, audit.Entry{
-					OccurredAt:  now,
-					ActorHandle: handle,
-					Action:      "auth.login.rate_limited",
-					Outcome:     audit.OutcomeDenied,
-					NetworkID:   strPtr(networkID),
-					RemoteIP:    optStrPtr(remoteIP),
-					Details:     map[string]any{"retry_after_sec": int(rlErr.RetryAfter.Seconds())},
-				}); auditErr != nil {
-					return LoginResult{}, auditErr
-				}
-			}
 			return LoginResult{}, err
 		}
 	}

@@ -375,3 +375,29 @@ func (m *memStore) ListActiveOperatorSessions(_ context.Context, operatorID int6
 	}
 	return out, nil
 }
+
+// A flood of rate-limited login attempts must not grow audit_logs: each
+// rejected request is answered with 429 and writes no audit row.
+func TestRateLimitedLoginWritesNoAuditRow(t *testing.T) {
+	store := newMemStore()
+	tx := &fakeTx{}
+	hasher := &fakeHasher{}
+	limiter := newFakeLimiter(1, 20)
+	clk := &fixedClock{now: time.Date(2026, 12, 20, 5, 0, 0, 0, time.UTC)}
+	svc := auth.NewService(tx, store, hasher, limiter, authz.NewDefaultPolicy(), clk, time.Hour)
+
+	in := auth.LoginInput{NetworkID: "net-1", Handle: "owner", Credential: "wrong-password", RemoteIP: "192.0.2.10"}
+	_, _ = svc.Login(context.Background(), in) // consumes the single allowed attempt
+	store.audits = nil
+
+	for i := 0; i < 50; i++ {
+		_, err := svc.Login(context.Background(), in)
+		var rlErr *domain.RateLimitedError
+		if !errors.As(err, &rlErr) {
+			t.Fatalf("attempt %d: got %v, want RateLimitedError", i, err)
+		}
+	}
+	if len(store.audits) != 0 {
+		t.Fatalf("rate-limited attempts wrote %d audit rows, want 0", len(store.audits))
+	}
+}
