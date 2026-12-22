@@ -169,9 +169,13 @@ func (c *Client) Close() {
 	}
 }
 
-// SubmitOp calls POST /v1/ops with failover across pinned peers.
+// SubmitOp calls POST /v1/ops with failover across pinned peers using the
+// exact same encoded request bytes on every attempt.
 // A protocol-level SubmitRejected (HTTP 422 with a valid SubmitOpResponse) is
-// returned as (resp, nil) and does not trigger failover.
+// returned as (resp, nil) and does not trigger failover when no earlier peer
+// may have already received the request. If any request may have been sent
+// without a definitive response, the returned error wraps
+// controlplane.ErrAmbiguousSubmit.
 func (c *Client) SubmitOp(ctx context.Context, req *sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
 	if req == nil {
 		return nil, sync.ErrBadOp
@@ -185,26 +189,38 @@ func (c *Client) SubmitOp(ctx context.Context, req *sync.SubmitOpRequest) (*sync
 	}
 
 	var out *sync.SubmitOpResponse
-	err = c.callWithFailover(ctx, sync.PathSubmitOp, payload, maxSubmitOpResponseSize, c.requestTimeout, func(status int, body []byte) error {
+	var maybeSent bool
+	err = c.callWithFailover(ctx, sync.PathSubmitOp, payload, maxSubmitOpResponseSize, c.requestTimeout, func(status int, body []byte, priorAmbiguous bool) error {
 		switch status {
 		case sync.HTTPStatusOK:
 			resp, err := sync.DecodeSubmitOpResponse(body)
 			if err != nil {
+				maybeSent = true
 				return err
 			}
 			out = resp
 			return nil
 		case sync.HTTPStatusUnprocessableEntity:
 			if resp, err := sync.DecodeSubmitOpResponse(body); err == nil && resp.Status == sync.SubmitRejected {
+				if priorAmbiguous {
+					maybeSent = true
+					return fmt.Errorf("peer rejected op after an earlier peer attempt failed (%s)", resp.Reason)
+				}
 				out = resp
 				return nil
 			}
 			return decodeErrorResponse(status, body, 0)
 		default:
+			if priorAmbiguous {
+				maybeSent = true
+			}
 			return decodeErrorResponse(status, body, 0)
 		}
-	})
+	}, &maybeSent)
 	if err != nil {
+		if maybeSent {
+			return nil, fmt.Errorf("%w: %w", controlplane.ErrAmbiguousSubmit, err)
+		}
 		return nil, err
 	}
 	return out, nil
@@ -224,7 +240,7 @@ func (c *Client) SyncDigest(ctx context.Context, req *sync.SyncDigestRequest) (*
 	}
 
 	var out *sync.SyncDigestResponse
-	err = c.callWithFailover(ctx, sync.PathSyncDigest, payload, sync.MaxSyncDigestResponseBytes, c.requestTimeout, func(status int, body []byte) error {
+	err = c.callWithFailover(ctx, sync.PathSyncDigest, payload, sync.MaxSyncDigestResponseBytes, c.requestTimeout, func(status int, body []byte, _ bool) error {
 		if status != sync.HTTPStatusOK {
 			return decodeErrorResponse(status, body, 0)
 		}
@@ -237,7 +253,7 @@ func (c *Client) SyncDigest(ctx context.Context, req *sync.SyncDigestRequest) (*
 		}
 		out = resp
 		return nil
-	})
+	}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -258,7 +274,7 @@ func (c *Client) SyncOps(ctx context.Context, req *sync.SyncOpsRequest) (*sync.S
 	}
 
 	var out *sync.SyncOpsResponse
-	err = c.callWithFailover(ctx, sync.PathSyncOps, payload, sync.MaxSyncOpsResponseBytes, c.syncOpsTimeout, func(status int, body []byte) error {
+	err = c.callWithFailover(ctx, sync.PathSyncOps, payload, sync.MaxSyncOpsResponseBytes, c.syncOpsTimeout, func(status int, body []byte, _ bool) error {
 		if status != sync.HTTPStatusOK {
 			return decodeErrorResponse(status, body, 0)
 		}
@@ -271,7 +287,7 @@ func (c *Client) SyncOps(ctx context.Context, req *sync.SyncOpsRequest) (*sync.S
 		}
 		out = resp
 		return nil
-	})
+	}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -284,15 +300,26 @@ func (c *Client) callWithFailover(
 	payload []byte,
 	maxRespBytes int,
 	timeout time.Duration,
-	handle func(status int, body []byte) error,
+	handle func(status int, body []byte, priorAmbiguous bool) error,
+	maybeSent *bool,
 ) error {
 	var errs []error
+	priorAmbiguous := false
 	for _, peer := range c.peers {
 		if err := ctx.Err(); err != nil {
+			if maybeSent != nil && priorAmbiguous {
+				*maybeSent = true
+			}
 			return err
 		}
 		status, body, retryAfter, err := postCBOR(ctx, peer, path, payload, maxRespBytes, timeout)
 		if err != nil {
+			if !errors.Is(err, ErrPinMismatch) {
+				priorAmbiguous = true
+				if maybeSent != nil {
+					*maybeSent = true
+				}
+			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -300,10 +327,14 @@ func (c *Client) callWithFailover(
 			continue
 		}
 		if isRetryableStatus(status) {
+			priorAmbiguous = true
+			if maybeSent != nil {
+				*maybeSent = true
+			}
 			errs = append(errs, fmt.Errorf("%s: %w", peer.baseURL, decodeErrorResponse(status, body, retryAfter)))
 			continue
 		}
-		if err := handle(status, body); err != nil {
+		if err := handle(status, body, priorAmbiguous); err != nil {
 			return err
 		}
 		return nil

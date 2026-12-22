@@ -500,3 +500,144 @@ func TestFailoverAcrossPeersAndNoFailoverOn4xx(t *testing.T) {
 		t.Fatal("must not fail over on deterministic SubmitRejected")
 	}
 }
+
+func TestSubmitOpFailoverSendsIdenticalBytesAndMarksAmbiguous(t *testing.T) {
+	netID, aums, svcKey, opRaw, _ := newChainAndSignedOp(t)
+	authKey1 := testKey(t, 30)
+	authKey2 := testKey(t, 31)
+
+	var body1, body2 []byte
+	peer1 := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body1, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/cbor")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write(mustErrCBOR(sync.CodeUnavailable))
+	}))
+	peer1.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+		ClientAuth:   tls.RequireAnyClientCert,
+		Certificates: []tls.Certificate{selfSignedServerCert(t, authKey1)},
+	}
+	peer1.StartTLS()
+	t.Cleanup(peer1.Close)
+
+	peer2 := newTestAuthority(t, netID, aums, authKey2, svcKey.Public())
+	origHandler := peer2.server.Config.Handler
+	peer2.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		body2 = bytes.Clone(b)
+		r.Body = io.NopCloser(bytes.NewReader(b))
+		origHandler.ServeHTTP(w, r)
+	})
+
+	client, err := authorityclient.New(authorityclient.Config{
+		ClientKey: svcKey,
+		Peers: []authorityclient.Peer{
+			{URL: peer1.URL, SignKey: authKey1.Public().String(), Priority: 1},
+			{URL: peer2.server.URL, SignKey: peer2.signPub.String(), Priority: 2},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	resp, err := client.SubmitOp(context.Background(), &sync.SubmitOpRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: netID[:],
+		Op:        opRaw,
+	})
+	if err != nil {
+		t.Fatalf("SubmitOp failover: %v", err)
+	}
+	if resp.Status != sync.SubmitAccepted {
+		t.Fatalf("status=%d, want SubmitAccepted", resp.Status)
+	}
+	if len(body1) == 0 || !bytes.Equal(body1, body2) {
+		t.Fatalf("failover did not send identical bytes (len1=%d len2=%d)", len(body1), len(body2))
+	}
+
+	// All peers returning 503 after request dispatch must wrap ErrAmbiguousSubmit.
+	down2 := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/cbor")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write(mustErrCBOR(sync.CodeUnavailable))
+	}))
+	down2.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+		ClientAuth:   tls.RequireAnyClientCert,
+		Certificates: []tls.Certificate{selfSignedServerCert(t, authKey2)},
+	}
+	down2.StartTLS()
+	t.Cleanup(down2.Close)
+
+	ambClient, err := authorityclient.New(authorityclient.Config{
+		ClientKey: svcKey,
+		Peers: []authorityclient.Peer{
+			{URL: peer1.URL, SignKey: authKey1.Public().String(), Priority: 1},
+			{URL: down2.URL, SignKey: authKey2.Public().String(), Priority: 2},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ambClient.Close()
+
+	if _, err := ambClient.SubmitOp(context.Background(), &sync.SubmitOpRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: netID[:],
+		Op:        opRaw,
+	}); !errors.Is(err, controlplane.ErrAmbiguousSubmit) {
+		t.Fatalf("all 503 error = %v, want ErrAmbiguousSubmit", err)
+	}
+
+	// If peer1 returned 503 (ambiguous) and peer2 returned 422 SubmitRejected,
+	// the outcome must still be treated as ambiguous.
+	badOp := bytes.Clone(opRaw)
+	badOp[len(badOp)-1] ^= 0xff
+	ambRejClient, err := authorityclient.New(authorityclient.Config{
+		ClientKey: svcKey,
+		Peers: []authorityclient.Peer{
+			{URL: peer1.URL, SignKey: authKey1.Public().String(), Priority: 1},
+			{URL: peer2.server.URL, SignKey: peer2.signPub.String(), Priority: 2},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ambRejClient.Close()
+
+	if _, err := ambRejClient.SubmitOp(context.Background(), &sync.SubmitOpRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: netID[:],
+		Op:        badOp,
+	}); !errors.Is(err, controlplane.ErrAmbiguousSubmit) {
+		t.Fatalf("503 then 422 error = %v, want ErrAmbiguousSubmit", err)
+	}
+
+	// Pin mismatch aborts TLS before sending HTTP payload, so it is not ambiguous.
+	badPinClient, err := authorityclient.New(authorityclient.Config{
+		ClientKey: svcKey,
+		Peers: []authorityclient.Peer{
+			{URL: peer2.server.URL, SignKey: authKey1.Public().String(), Priority: 1},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer badPinClient.Close()
+
+	_, err = badPinClient.SubmitOp(context.Background(), &sync.SubmitOpRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: netID[:],
+		Op:        opRaw,
+	})
+	if !errors.Is(err, authorityclient.ErrPinMismatch) {
+		t.Fatalf("pin mismatch error = %v, want ErrPinMismatch", err)
+	}
+	if errors.Is(err, controlplane.ErrAmbiguousSubmit) {
+		t.Fatalf("pin mismatch should not be marked ambiguous: %v", err)
+	}
+}

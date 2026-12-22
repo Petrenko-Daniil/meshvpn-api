@@ -137,6 +137,16 @@ func (s *Signer) SignSeatLeasePut(in SeatLeasePut) (*oplog.Op, oplog.Hash, error
 	return s.signAndAdvance(&op)
 }
 
+// SignSeatLeasePutAt builds and signs an EntitySeatLease Put op for chain slot
+// (lastSeq + 1, prevOpHash) without mutating the signer's in-memory cursor.
+func (s *Signer) SignSeatLeasePutAt(in SeatLeasePut, lastSeq uint64, prevOpHash oplog.Hash) (*oplog.Op, oplog.Hash, []byte, error) {
+	op, err := BuildSeatLeasePutOp(in)
+	if err != nil {
+		return nil, oplog.Hash{}, nil, err
+	}
+	return s.signAt(&op, lastSeq, prevOpHash)
+}
+
 // SignSeatLeaseTombstone builds, signs, and chains an EntitySeatLease Tombstone op.
 // On error, the signer's sequence cursor is not advanced.
 func (s *Signer) SignSeatLeaseTombstone(in SeatLeaseTombstone) (*oplog.Op, oplog.Hash, error) {
@@ -145,6 +155,40 @@ func (s *Signer) SignSeatLeaseTombstone(in SeatLeaseTombstone) (*oplog.Op, oplog
 		return nil, oplog.Hash{}, err
 	}
 	return s.signAndAdvance(&op)
+}
+
+// SignSeatLeaseTombstoneAt builds and signs an EntitySeatLease Tombstone op for
+// chain slot (lastSeq + 1, prevOpHash) without mutating the signer's cursor.
+func (s *Signer) SignSeatLeaseTombstoneAt(in SeatLeaseTombstone, lastSeq uint64, prevOpHash oplog.Hash) (*oplog.Op, oplog.Hash, []byte, error) {
+	op, err := BuildSeatLeaseTombstoneOp(in)
+	if err != nil {
+		return nil, oplog.Hash{}, nil, err
+	}
+	return s.signAt(&op, lastSeq, prevOpHash)
+}
+
+func (s *Signer) signAt(op *oplog.Op, lastSeq uint64, prevOpHash oplog.Hash) (*oplog.Op, oplog.Hash, []byte, error) {
+	if (lastSeq == 0) != prevOpHash.IsZero() {
+		return nil, oplog.Hash{}, nil, ErrInvalidChainHead
+	}
+	op.Seq = lastSeq + 1
+	if lastSeq > 0 {
+		op.PrevByAuthor = bytes.Clone(prevOpHash[:])
+	} else {
+		op.PrevByAuthor = nil
+	}
+	if err := s.delegated.SignOp(op); err != nil {
+		return nil, oplog.Hash{}, nil, err
+	}
+	h, err := op.Hash()
+	if err != nil {
+		return nil, oplog.Hash{}, nil, err
+	}
+	raw, err := op.Encode()
+	if err != nil {
+		return nil, oplog.Hash{}, nil, err
+	}
+	return op, h, raw, nil
 }
 
 func (s *Signer) signAndAdvance(op *oplog.Op) (*oplog.Op, oplog.Hash, error) {
