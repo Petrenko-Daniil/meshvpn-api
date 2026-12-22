@@ -23,7 +23,11 @@ its hash is stored, at most 10 per operator. A browser that presents it has its
 own login rate limit, so strangers guessing a handle cannot lock the operator
 out. It never replaces the password, and the block list and per-address limit
 still apply. Changing an operator's password or running
-`operator:disable --handle=<handle>` revokes all of that operator's records.
+`operator:disable --handle=<handle>` revokes all of that operator's known
+browsers and sessions. `operator:password --handle=<handle>` changes the
+password; it reads the current and new passwords from a prompt or from standard
+input (current line, then new line, with `--password-stdin`), never from
+arguments.
 
 The cookie is `SameSite=Strict`, `Secure` and `HttpOnly`, and the API never
 allows credentialed CORS. A web UI on **another origin** (including another

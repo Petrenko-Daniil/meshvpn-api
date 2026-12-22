@@ -3,6 +3,7 @@ package routes_test
 import (
 	"net/http"
 	"testing"
+	"time"
 
 	"go.laravel.com/db"
 
@@ -24,12 +25,22 @@ func TestOperatorDisableCommandRevokesDeviceRecords(t *testing.T) {
 		t.Fatalf("device not revoked by disable: %+v, %v", dev, err)
 	}
 	client.AssertDatabaseHas("audit_logs", db.Values{"action": "operator.disabled"})
+	op, err := dbstore.AuthStore{}.FindOperatorByHandle(ctx, devHandle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sessions, err := (dbstore.AuthStore{}).ListActiveOperatorSessions(ctx, op.ID, time.Now(), 10); err != nil || len(sessions) != 0 {
+		t.Fatalf("disable left active sessions: %+v, %v", sessions, err)
+	}
 	client.NewBrowser().WithIP("192.0.2.70").WithCookie(c.Name, c.Value).
 		PostJSON("/api/v1/auth/login", loginBody(devPassword)).AssertStatus(401)
 
-	// Re-enabling the account must not bring the old browser back.
+	// Re-enabling the account must not bring the old browser or session back.
 	if _, err := db.Exec(ctx, "update operators set disabled_at = null"); err != nil {
 		t.Fatal(err)
+	}
+	if sessions, err := (dbstore.AuthStore{}).ListActiveOperatorSessions(ctx, op.ID, time.Now(), 10); err != nil || len(sessions) != 0 {
+		t.Fatalf("re-enable revived sessions: %+v, %v", sessions, err)
 	}
 	res := client.NewBrowser().WithIP("192.0.2.71").WithCookie(c.Name, c.Value).
 		PostJSON("/api/v1/auth/login", loginBody(devPassword)).AssertStatus(200)

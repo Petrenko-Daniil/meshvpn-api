@@ -371,6 +371,15 @@ func (AuthStore) PruneOperatorDevices(ctx context.Context, operatorID int64, now
 	return mapDBError(err)
 }
 
+// RevokeOperatorSessions revokes every still-active session of operatorID.
+func (AuthStore) RevokeOperatorSessions(ctx context.Context, operatorID int64, revokedAt time.Time) error {
+	_, err := db.Exec(ctx,
+		"update operator_sessions set revoked_at = ? where operator_id = ? and revoked_at is null",
+		revokedAt.UTC(), operatorID,
+	)
+	return mapDBError(err)
+}
+
 // RevokeOperatorDevices revokes every still-active device of operatorID.
 func (AuthStore) RevokeOperatorDevices(ctx context.Context, operatorID int64, revokedAt time.Time) error {
 	_, err := db.Exec(ctx,

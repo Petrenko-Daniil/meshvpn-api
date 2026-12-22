@@ -49,8 +49,9 @@ func (s *Service) knownDevice(ctx context.Context, handle, token string, now tim
 }
 
 // ChangePassword replaces an operator's password after verifying the current
-// one, and revokes every device cookie of that operator in the same
-// transaction so previously trusted browsers must prove the password again.
+// one, and revokes every device cookie and session of that operator in the
+// same transaction so previously trusted browsers and logins must prove the
+// password again.
 func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) error {
 	if len(in.New) < MinPasswordLen {
 		return &domain.ValidationError{Field: "newPassword", Message: fmt.Sprintf("newPassword must be at least %d characters", MinPasswordLen)}
@@ -80,6 +81,9 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 		if err := s.store.RevokeOperatorDevices(txCtx, op.ID, now); err != nil {
 			return err
 		}
+		if err := s.store.RevokeOperatorSessions(txCtx, op.ID, now); err != nil {
+			return err
+		}
 		return s.store.AppendAudit(txCtx, audit.Entry{
 			OccurredAt:      now,
 			ActorOperatorID: &op.ID,
@@ -93,10 +97,15 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 	})
 }
 
+// OperatorByHandle returns the operator named handle, or domain.ErrNotFound.
+func (s *Service) OperatorByHandle(ctx context.Context, handle string) (Operator, error) {
+	return s.store.FindOperatorByHandle(ctx, strings.TrimSpace(handle))
+}
+
 // DisableOperator blocks the operator named handle and revokes every device
-// cookie of that operator in the same transaction, so that re-enabling the
-// account does not bring old trusted browsers back. Disabling an already
-// disabled operator revokes the devices again.
+// cookie and session of that operator in the same transaction, so that
+// re-enabling the account does not bring old trusted browsers or logins back.
+// Disabling an already disabled operator revokes them again.
 func (s *Service) DisableOperator(ctx context.Context, handle string) (Operator, error) {
 	op, err := s.store.FindOperatorByHandle(ctx, strings.TrimSpace(handle))
 	if err != nil {
@@ -110,6 +119,9 @@ func (s *Service) DisableOperator(ctx context.Context, handle string) (Operator,
 			return err
 		}
 		if err := s.store.RevokeOperatorDevices(txCtx, op.ID, now); err != nil {
+			return err
+		}
+		if err := s.store.RevokeOperatorSessions(txCtx, op.ID, now); err != nil {
 			return err
 		}
 		return s.store.AppendAudit(txCtx, audit.Entry{

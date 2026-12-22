@@ -23,7 +23,7 @@ func (*DisableOperator) Name() string { return "operator:disable" }
 
 // Description returns a short description of the command.
 func (*DisableOperator) Description() string {
-	return "Disable an admin operator account and forget its known browsers"
+	return "Disable an admin operator account and revoke its sessions and known browsers"
 }
 
 // Flags registers command-line flags for DisableOperator.

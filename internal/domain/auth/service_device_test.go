@@ -49,6 +49,16 @@ func (m *memStore) RevokeOperatorDevices(_ context.Context, operatorID int64, re
 	return nil
 }
 
+func (m *memStore) RevokeOperatorSessions(_ context.Context, operatorID int64, revokedAt time.Time) error {
+	for h, sess := range m.sessions {
+		if sess.OperatorID == operatorID && sess.RevokedAt == nil {
+			sess.RevokedAt = &revokedAt
+			m.sessions[h] = sess
+		}
+	}
+	return nil
+}
+
 type deviceFixture struct {
 	store   *memStore
 	limiter *fakeLimiter
@@ -296,5 +306,47 @@ func TestDisableOperatorRevokesOnlyItsDevices(t *testing.T) {
 	}
 	if _, err := f.svc.DisableOperator(context.Background(), "nobody"); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("unknown handle: %v", err)
+	}
+}
+
+func TestChangePasswordRevokesSessions(t *testing.T) {
+	f := newDeviceFixture(t)
+	owner, _ := f.login("owner", "correct-horse-battery", "")
+	other, _ := f.login("other", "correct-horse-battery", "")
+	op, _ := f.store.FindOperatorByHandle(context.Background(), "owner")
+
+	if err := f.svc.ChangePassword(context.Background(), auth.ChangePasswordInput{
+		OperatorID: op.ID, Current: "correct-horse-battery", New: "a-brand-new-passphrase",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if f.store.sessions[auth.HashToken(owner.Token)].RevokedAt == nil {
+		t.Fatal("owner session survived password change")
+	}
+	if f.store.sessions[auth.HashToken(other.Token)].RevokedAt != nil {
+		t.Fatal("another operator's session was revoked")
+	}
+}
+
+func TestDisableOperatorSessionsStayRevokedAfterReEnable(t *testing.T) {
+	f := newDeviceFixture(t)
+	owner, _ := f.login("owner", "correct-horse-battery", "")
+	other, _ := f.login("other", "correct-horse-battery", "")
+
+	if _, err := f.svc.DisableOperator(context.Background(), "owner"); err != nil {
+		t.Fatal(err)
+	}
+	if f.store.sessions[auth.HashToken(owner.Token)].RevokedAt == nil {
+		t.Fatal("disabled operator kept a live session")
+	}
+	if f.store.sessions[auth.HashToken(other.Token)].RevokedAt != nil {
+		t.Fatal("another operator's session was revoked")
+	}
+
+	op, _ := f.store.FindOperatorByHandle(context.Background(), "owner")
+	op.DisabledAt = nil
+	f.store.operators[op.ID] = op
+	if _, err := f.svc.AuthenticateToken(context.Background(), owner.Token); !errors.Is(err, domain.ErrUnauthorized) {
+		t.Fatalf("re-enabled operator revived an old session: %v", err)
 	}
 }

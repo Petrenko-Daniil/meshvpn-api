@@ -80,6 +80,9 @@ type Store interface {
 	PruneOperatorDevices(ctx context.Context, operatorID int64, now time.Time, keep int) error
 	// RevokeOperatorDevices revokes every active device of operatorID.
 	RevokeOperatorDevices(ctx context.Context, operatorID int64, revokedAt time.Time) error
+	// RevokeOperatorSessions revokes every session of operatorID that is not
+	// revoked yet, so a later re-enable cannot revive them.
+	RevokeOperatorSessions(ctx context.Context, operatorID int64, revokedAt time.Time) error
 }
 
 // Service implements operator authentication, session lifecycle, and creation.
