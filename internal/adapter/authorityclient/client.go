@@ -1,0 +1,504 @@
+// Package authorityclient implements the MeshVPN v1 HTTPS/TLS 1.3 mTLS
+// canonical CBOR client for authority endpoints SubmitOp, SyncDigest, and
+// SyncOps (ADR-0031, spec/proto/authority/README.md).
+//
+// Every configured peer must carry a pinned Ed25519 SignKey and/or NodeID.
+// Server certificate verification fails closed on any missing pin, wrong TLS
+// version, non-Ed25519 leaf key, or pin mismatch.
+package authorityclient
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"mime"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"meshvpn.local/admin-api/internal/domain/controlplane"
+	"meshvpn.local/core/creds"
+	meshcrypto "meshvpn.local/core/crypto"
+	"meshvpn.local/core/sync"
+)
+
+const (
+	cborMediaType           = "application/cbor"
+	defaultRequestTimeout   = 15 * time.Second
+	defaultSyncOpsTimeout   = 30 * time.Second
+	maxSubmitOpResponseSize = 64 << 10
+)
+
+var (
+	// ErrNoPeers indicates no enabled authority peers were configured.
+	ErrNoPeers = errors.New("authorityclient: at least one authority peer is required")
+	// ErrInvalidClientKey indicates a zero or malformed Ed25519 client key.
+	ErrInvalidClientKey = errors.New("authorityclient: valid Ed25519 client key is required")
+	// ErrInsecureScheme indicates a peer URL does not use https://.
+	ErrInsecureScheme = errors.New("authorityclient: authority peer URL must use https")
+	// ErrMissingPin indicates a peer has neither SignKey nor NodeID pinned.
+	ErrMissingPin = errors.New("authorityclient: authority peer must pin sign_key or node_id")
+	// ErrInvalidPin indicates a malformed hex SignKey or NodeID pin.
+	ErrInvalidPin = errors.New("authorityclient: invalid authority peer pin")
+	// ErrPinMismatch indicates the server TLS leaf key failed pin verification.
+	ErrPinMismatch = errors.New("authorityclient: authority TLS pin mismatch")
+	// ErrResponseTooLarge indicates an authority response exceeded the spec cap.
+	ErrResponseTooLarge = errors.New("authorityclient: response exceeds maximum size")
+	// ErrUnexpectedContentType indicates a non-CBOR authority response.
+	ErrUnexpectedContentType = errors.New("authorityclient: expected application/cbor response")
+	// ErrWrongNetwork indicates the authority returned a response for a different network.
+	ErrWrongNetwork = errors.New("authorityclient: response network_id mismatch")
+)
+
+// Peer configures one pinned authority endpoint.
+type Peer struct {
+	URL      string
+	NodeID   string // 64 lowercase/uppercase hex chars of 32-byte node_id
+	SignKey  string // 64 lowercase/uppercase hex chars of 32-byte Ed25519 public key
+	Priority int    // lower values are tried first
+}
+
+// Config configures a Client.
+type Config struct {
+	ClientKey      meshcrypto.PrivateKey
+	Peers          []Peer
+	RequestTimeout time.Duration
+	SyncOpsTimeout time.Duration
+	Now            func() time.Time
+	Rand           io.Reader
+}
+
+type pinnedPeer struct {
+	baseURL    string
+	hasNodeID  bool
+	nodeID     [32]byte
+	hasSignKey bool
+	signKey    [32]byte
+	priority   int
+	httpClient *http.Client
+}
+
+// Client calls authority control-plane endpoints over TLS 1.3 mTLS with
+// canonical CBOR payloads, pinned server verification, and ordered failover.
+type Client struct {
+	peers          []pinnedPeer
+	requestTimeout time.Duration
+	syncOpsTimeout time.Duration
+}
+
+var _ controlplane.AuthorityClient = (*Client)(nil)
+
+// New creates a new Client after validating the mTLS key and all peer pins.
+func New(cfg Config) (*Client, error) {
+	if len(cfg.Peers) == 0 {
+		return nil, ErrNoPeers
+	}
+	seed := cfg.ClientKey.Seed()
+	if len(seed) != meshcrypto.SeedSize {
+		return nil, ErrInvalidClientKey
+	}
+	defer clear(seed)
+
+	rng := cfg.Rand
+	if rng == nil {
+		rng = rand.Reader
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	cert, err := buildEd25519LeafCert(seed, rng, nowFn().UTC())
+	if err != nil {
+		return nil, err
+	}
+
+	reqTimeout := cfg.RequestTimeout
+	if reqTimeout <= 0 {
+		reqTimeout = defaultRequestTimeout
+	}
+	opsTimeout := cfg.SyncOpsTimeout
+	if opsTimeout <= 0 {
+		opsTimeout = defaultSyncOpsTimeout
+	}
+
+	peers := make([]pinnedPeer, 0, len(cfg.Peers))
+	for i, raw := range cfg.Peers {
+		pp, err := compilePeer(raw, cert)
+		if err != nil {
+			return nil, fmt.Errorf("peer[%d]: %w", i, err)
+		}
+		peers = append(peers, pp)
+	}
+	slices.SortStableFunc(peers, func(a, b pinnedPeer) int {
+		if a.priority < b.priority {
+			return -1
+		}
+		if a.priority > b.priority {
+			return 1
+		}
+		return 0
+	})
+
+	return &Client{
+		peers:          peers,
+		requestTimeout: reqTimeout,
+		syncOpsTimeout: opsTimeout,
+	}, nil
+}
+
+// Close closes idle connections across all peer transports.
+func (c *Client) Close() {
+	if c == nil {
+		return
+	}
+	for _, p := range c.peers {
+		p.httpClient.CloseIdleConnections()
+	}
+}
+
+// SubmitOp calls POST /v1/ops with failover across pinned peers.
+// A protocol-level SubmitRejected (HTTP 422 with a valid SubmitOpResponse) is
+// returned as (resp, nil) and does not trigger failover.
+func (c *Client) SubmitOp(ctx context.Context, req *sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
+	if req == nil {
+		return nil, sync.ErrBadOp
+	}
+	payload, err := req.Encode()
+	if err != nil {
+		return nil, err
+	}
+	if len(payload) > sync.MaxSubmitOpRequestBytes {
+		return nil, sync.ErrPayloadTooLarge
+	}
+
+	var out *sync.SubmitOpResponse
+	err = c.callWithFailover(ctx, sync.PathSubmitOp, payload, maxSubmitOpResponseSize, c.requestTimeout, func(status int, body []byte) error {
+		switch status {
+		case sync.HTTPStatusOK:
+			resp, err := sync.DecodeSubmitOpResponse(body)
+			if err != nil {
+				return err
+			}
+			out = resp
+			return nil
+		case sync.HTTPStatusUnprocessableEntity:
+			if resp, err := sync.DecodeSubmitOpResponse(body); err == nil && resp.Status == sync.SubmitRejected {
+				out = resp
+				return nil
+			}
+			return decodeErrorResponse(status, body, 0)
+		default:
+			return decodeErrorResponse(status, body, 0)
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// SyncDigest calls POST /v1/sync/digest with failover across pinned peers.
+func (c *Client) SyncDigest(ctx context.Context, req *sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) {
+	if req == nil {
+		return nil, sync.ErrBadValue
+	}
+	payload, err := req.Encode()
+	if err != nil {
+		return nil, err
+	}
+	if len(payload) > sync.MaxSyncDigestRequestBytes {
+		return nil, sync.ErrPayloadTooLarge
+	}
+
+	var out *sync.SyncDigestResponse
+	err = c.callWithFailover(ctx, sync.PathSyncDigest, payload, sync.MaxSyncDigestResponseBytes, c.requestTimeout, func(status int, body []byte) error {
+		if status != sync.HTTPStatusOK {
+			return decodeErrorResponse(status, body, 0)
+		}
+		resp, err := sync.DecodeSyncDigestResponse(body)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(resp.NetworkID, req.NetworkID) {
+			return ErrWrongNetwork
+		}
+		out = resp
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// SyncOps calls POST /v1/sync/ops with failover across pinned peers.
+func (c *Client) SyncOps(ctx context.Context, req *sync.SyncOpsRequest) (*sync.SyncOpsResponse, error) {
+	if req == nil {
+		return nil, sync.ErrBadValue
+	}
+	payload, err := req.Encode()
+	if err != nil {
+		return nil, err
+	}
+	if len(payload) > sync.MaxSyncOpsRequestBytes {
+		return nil, sync.ErrPayloadTooLarge
+	}
+
+	var out *sync.SyncOpsResponse
+	err = c.callWithFailover(ctx, sync.PathSyncOps, payload, sync.MaxSyncOpsResponseBytes, c.syncOpsTimeout, func(status int, body []byte) error {
+		if status != sync.HTTPStatusOK {
+			return decodeErrorResponse(status, body, 0)
+		}
+		resp, err := sync.DecodeSyncOpsResponse(body)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(resp.NetworkID, req.NetworkID) {
+			return ErrWrongNetwork
+		}
+		out = resp
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *Client) callWithFailover(
+	ctx context.Context,
+	path string,
+	payload []byte,
+	maxRespBytes int,
+	timeout time.Duration,
+	handle func(status int, body []byte) error,
+) error {
+	var errs []error
+	for _, peer := range c.peers {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		status, body, retryAfter, err := postCBOR(ctx, peer, path, payload, maxRespBytes, timeout)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			errs = append(errs, fmt.Errorf("%s: %w", peer.baseURL, err))
+			continue
+		}
+		if isRetryableStatus(status) {
+			errs = append(errs, fmt.Errorf("%s: %w", peer.baseURL, decodeErrorResponse(status, body, retryAfter)))
+			continue
+		}
+		if err := handle(status, body); err != nil {
+			return err
+		}
+		return nil
+	}
+	return errors.Join(errs...)
+}
+
+func isRetryableStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status >= 500
+}
+
+func postCBOR(
+	ctx context.Context,
+	peer pinnedPeer,
+	path string,
+	payload []byte,
+	maxRespBytes int,
+	timeout time.Duration,
+) (int, []byte, int, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, peer.baseURL+path, bytes.NewReader(payload))
+	if err != nil {
+		return 0, nil, 0, err
+	}
+	req.Header.Set("Content-Type", cborMediaType)
+	req.Header.Set("Accept", cborMediaType)
+
+	resp, err := peer.httpClient.Do(req)
+	if err != nil {
+		return 0, nil, 0, err
+	}
+	defer resp.Body.Close()
+
+	ct := resp.Header.Get("Content-Type")
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil || mediaType != cborMediaType {
+		return 0, nil, 0, fmt.Errorf("%w: %q", ErrUnexpectedContentType, ct)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxRespBytes)+1))
+	if err != nil {
+		return 0, nil, 0, err
+	}
+	if len(body) > maxRespBytes {
+		return 0, nil, 0, ErrResponseTooLarge
+	}
+
+	var retryAfter int
+	if raw := strings.TrimSpace(resp.Header.Get("Retry-After")); raw != "" {
+		if n, parseErr := strconv.Atoi(raw); parseErr == nil && n > 0 {
+			retryAfter = n
+		}
+	}
+	return resp.StatusCode, body, retryAfter, nil
+}
+
+func decodeErrorResponse(status int, body []byte, retryAfter int) error {
+	if er, err := sync.DecodeErrorResponse(body); err == nil {
+		detail := er.Detail
+		if detail == "" {
+			detail = er.Message
+		}
+		return &sync.Error{
+			Code:       er.Code,
+			Detail:     detail,
+			HTTPStatus: status,
+			RetryAfter: retryAfter,
+		}
+	}
+	return &sync.Error{
+		Code:       sync.CodeUnavailable,
+		Detail:     fmt.Sprintf("http %d", status),
+		HTTPStatus: status,
+		RetryAfter: retryAfter,
+	}
+}
+
+func compilePeer(raw Peer, clientCert tls.Certificate) (pinnedPeer, error) {
+	u, err := url.Parse(strings.TrimSpace(raw.URL))
+	if err != nil || u.Host == "" {
+		return pinnedPeer{}, fmt.Errorf("%w: %q", ErrInsecureScheme, raw.URL)
+	}
+	if u.Scheme != "https" {
+		return pinnedPeer{}, fmt.Errorf("%w: got %q", ErrInsecureScheme, u.Scheme)
+	}
+	if raw.NodeID == "" && raw.SignKey == "" {
+		return pinnedPeer{}, ErrMissingPin
+	}
+
+	pp := pinnedPeer{
+		baseURL:  strings.TrimRight(u.String(), "/"),
+		priority: raw.Priority,
+	}
+	if raw.SignKey != "" {
+		b, err := decodePin32(raw.SignKey)
+		if err != nil {
+			return pinnedPeer{}, fmt.Errorf("%w: sign_key: %v", ErrInvalidPin, err)
+		}
+		pp.hasSignKey = true
+		pp.signKey = b
+	}
+	if raw.NodeID != "" {
+		b, err := decodePin32(raw.NodeID)
+		if err != nil {
+			return pinnedPeer{}, fmt.Errorf("%w: node_id: %v", ErrInvalidPin, err)
+		}
+		pp.hasNodeID = true
+		pp.nodeID = b
+	}
+
+	pinCopy := pp
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			MaxVersion:         tls.VersionTLS13,
+			Certificates:       []tls.Certificate{clientCert},
+			InsecureSkipVerify: true, //nolint:gosec // self-signed authority certs; verified fail-closed in VerifyConnection
+			VerifyConnection: func(cs tls.ConnectionState) error {
+				return verifyServerPin(cs, pinCopy)
+			},
+		},
+	}
+	pp.httpClient = &http.Client{
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	return pp, nil
+}
+
+func verifyServerPin(cs tls.ConnectionState, peer pinnedPeer) error {
+	if cs.Version != tls.VersionTLS13 || len(cs.PeerCertificates) == 0 {
+		return fmt.Errorf("%w: server must negotiate TLS 1.3 and present a leaf certificate", ErrPinMismatch)
+	}
+	if !peer.hasSignKey && !peer.hasNodeID {
+		return ErrMissingPin
+	}
+	edPub, ok := cs.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
+	if !ok || len(edPub) != ed25519.PublicKeySize {
+		return fmt.Errorf("%w: server certificate key must be Ed25519", ErrPinMismatch)
+	}
+	if peer.hasSignKey && subtle.ConstantTimeCompare(edPub, peer.signKey[:]) != 1 {
+		return fmt.Errorf("%w: sign_key mismatch", ErrPinMismatch)
+	}
+	if peer.hasNodeID {
+		nid, err := creds.NodeID(edPub)
+		if err != nil || subtle.ConstantTimeCompare(nid, peer.nodeID[:]) != 1 {
+			return fmt.Errorf("%w: node_id mismatch", ErrPinMismatch)
+		}
+	}
+	return nil
+}
+
+func decodePin32(s string) ([32]byte, error) {
+	var out [32]byte
+	b, err := hex.DecodeString(strings.TrimSpace(s))
+	if err != nil {
+		return out, err
+	}
+	if len(b) != len(out) {
+		return out, fmt.Errorf("got %d bytes, want 32", len(b))
+	}
+	copy(out[:], b)
+	return out, nil
+}
+
+func buildEd25519LeafCert(seed []byte, rng io.Reader, now time.Time) (tls.Certificate, error) {
+	stdPriv := ed25519.NewKeyFromSeed(seed)
+	var serialBuf [16]byte
+	if _, err := io.ReadFull(rng, serialBuf[:]); err != nil {
+		clear(stdPriv)
+		return tls.Certificate{}, fmt.Errorf("authorityclient: cert serial: %w", err)
+	}
+	serialBuf[0] &= 0x7f
+	if serialBuf[0] == 0 {
+		serialBuf[0] = 1
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: new(big.Int).SetBytes(serialBuf[:]),
+		Subject:      pkix.Name{CommonName: "meshvpn-admin"},
+		NotBefore:    now.Add(-1 * time.Hour),
+		NotAfter:     now.Add(365 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rng, tmpl, tmpl, stdPriv.Public(), stdPriv)
+	if err != nil {
+		clear(stdPriv)
+		return tls.Certificate{}, fmt.Errorf("authorityclient: self-signed cert: %w", err)
+	}
+	return tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  stdPriv,
+	}, nil
+}

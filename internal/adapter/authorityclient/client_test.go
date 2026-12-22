@@ -1,0 +1,502 @@
+package authorityclient_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"errors"
+	"io"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"meshvpn.local/admin-api/internal/adapter/authorityclient"
+	"meshvpn.local/admin-api/internal/domain/controlplane"
+	"meshvpn.local/admin-api/internal/domain/signing"
+	"meshvpn.local/core/chain"
+	"meshvpn.local/core/creds"
+	meshcrypto "meshvpn.local/core/crypto"
+	"meshvpn.local/core/env"
+	"meshvpn.local/core/hlc"
+	"meshvpn.local/core/oplog"
+	"meshvpn.local/core/sync"
+)
+
+type fixedClock int64
+
+func (c fixedClock) Now() int64                        { return int64(c) }
+func (c fixedClock) AfterFunc(int64, func()) env.Timer { return noopTimer{} }
+
+type noopTimer struct{}
+
+func (noopTimer) Stop() bool { return false }
+
+type testAuthServer struct {
+	server    *httptest.Server
+	auth      *sync.Authority
+	store     *sync.MemStore
+	signKey   meshcrypto.PrivateKey
+	signPub   meshcrypto.PublicKey
+	nodeIDHex string
+}
+
+func testKey(t *testing.T, tag byte) meshcrypto.PrivateKey {
+	t.Helper()
+	k, err := meshcrypto.NewKeyFromSeed(bytes.Repeat([]byte{tag}, meshcrypto.SeedSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func selfSignedServerCert(t *testing.T, priv meshcrypto.PrivateKey) tls.Certificate {
+	t.Helper()
+	stdPriv := ed25519.NewKeyFromSeed(priv.Seed())
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "meshvpn-authority"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, stdPriv.Public(), stdPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: stdPriv}
+}
+
+func newTestAuthority(t *testing.T, netID chain.Hash, aums [][]byte, serverKey meshcrypto.PrivateKey, allowedClient meshcrypto.PublicKey) *testAuthServer {
+	t.Helper()
+	store := sync.NewMemStore()
+	if _, err := store.AddAUMsAtomic(aums); err != nil {
+		t.Fatalf("seed store: %v", err)
+	}
+	pub := serverKey.Public()
+	nidBytes, err := creds.NodeID(pub[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var aid [32]byte
+	copy(aid[:], nidBytes)
+	auth := sync.NewAuthority(sync.AuthorityConfig{
+		NetworkID:   netID,
+		AuthorityID: aid,
+		Store:       store,
+		Clock:       fixedClock(1_700_000_000_000),
+	})
+
+	callerFromTLS := func(r *http.Request) (sync.Caller, bool) {
+		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+			return sync.Caller{}, false
+		}
+		edPub, ok := r.TLS.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
+		if !ok || !bytes.Equal(edPub, allowedClient[:]) {
+			return sync.Caller{}, false
+		}
+		kid := chain.KeyIDOf(chain.KeyTypeEd25519, edPub)
+		return sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(kid[:])}, true
+	}
+
+	writeResult := func(w http.ResponseWriter, r sync.RawResult) {
+		w.Header().Set("Content-Type", "application/cbor")
+		w.WriteHeader(r.Status)
+		_, _ = w.Write(r.Body)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc(sync.PathSubmitOp, func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := callerFromTLS(r)
+		if !ok {
+			writeResult(w, sync.RawResult{Status: http.StatusUnauthorized, Body: mustErrCBOR(sync.CodeUnauthorized)})
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		writeResult(w, auth.HandleSubmitOpRawResult(caller, body))
+	})
+	mux.HandleFunc(sync.PathSyncDigest, func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := callerFromTLS(r)
+		if !ok {
+			writeResult(w, sync.RawResult{Status: http.StatusUnauthorized, Body: mustErrCBOR(sync.CodeUnauthorized)})
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		writeResult(w, auth.HandleSyncDigestRawResult(caller, body))
+	})
+	mux.HandleFunc(sync.PathSyncOps, func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := callerFromTLS(r)
+		if !ok {
+			writeResult(w, sync.RawResult{Status: http.StatusUnauthorized, Body: mustErrCBOR(sync.CodeUnauthorized)})
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		writeResult(w, auth.HandleSyncOpsRawResult(caller, body))
+	})
+
+	srv := httptest.NewUnstartedServer(mux)
+	srv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+		ClientAuth:   tls.RequireAnyClientCert,
+		Certificates: []tls.Certificate{selfSignedServerCert(t, serverKey)},
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	return &testAuthServer{
+		server:    srv,
+		auth:      auth,
+		store:     store,
+		signKey:   serverKey,
+		signPub:   pub,
+		nodeIDHex: hex.EncodeToString(nidBytes),
+	}
+}
+
+func mustErrCBOR(code string) []byte {
+	b, _ := (&sync.ErrorResponse{Version: sync.ProtocolVersion, Code: code}).Encode()
+	return b
+}
+
+func newChainAndSignedOp(t *testing.T) (netID chain.Hash, aums [][]byte, svcKey meshcrypto.PrivateKey, opRaw []byte, opHash oplog.Hash) {
+	t.Helper()
+	root := testKey(t, 1)
+	svcKey = testKey(t, 2)
+	c := chain.New()
+	makeDef := func(k meshcrypto.PrivateKey, role uint8, weight uint16, scopes ...string) *chain.KeyDef {
+		pub := k.Public()
+		return &chain.KeyDef{Type: chain.KeyTypeEd25519, Public: pub[:], Role: role, Weight: weight, Scopes: scopes}
+	}
+	add := func(a *chain.AUM) chain.Hash {
+		if err := a.Sign(root); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := a.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Add(raw); err != nil {
+			t.Fatal(err)
+		}
+		aums = append(aums, raw)
+		h, err := a.Hash()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	netID = add(&chain.AUM{
+		Version: 1,
+		Kind:    chain.KindGenesis,
+		Key:     makeDef(root, chain.RoleRoot, 100, chain.ScopeChain),
+		Params:  &chain.Params{NetworkName: "test-net", ChainThreshold: 100},
+		Created: 1,
+	})
+	head := add(&chain.AUM{
+		Version: 1,
+		Kind:    chain.KindAddKey,
+		Prev:    netID[:],
+		Key:     makeDef(svcKey, chain.RoleService, 0, "res:lease"),
+		Created: 2,
+	})
+	st, ok := c.State(head)
+	if !ok {
+		t.Fatal("missing chain state")
+	}
+	del, err := signing.NewDelegatedSigner(st, netID, head, svcKey, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := controlplane.NewSigner(del, 0, oplog.Hash{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, h, err := signer.SignSeatLeasePut(controlplane.SeatLeasePut{
+		ResourceID: bytes.Repeat([]byte{0x22}, 16),
+		SeatIdx:    0,
+		Epoch:      1,
+		HolderKind: oplog.HolderNode,
+		HolderID:   bytes.Repeat([]byte{0x33}, 32),
+		State:      oplog.SeatActive,
+		Time:       hlc.New(1_700_000_000_000, 0).Uint64(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opRaw, err = op.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return netID, aums, svcKey, opRaw, h
+}
+
+func TestNewValidationFailsClosed(t *testing.T) {
+	key := testKey(t, 2)
+	goodPin := hex.EncodeToString(bytes.Repeat([]byte{0xaa}, 32))
+
+	cases := []struct {
+		name string
+		cfg  authorityclient.Config
+		want error
+	}{
+		{
+			name: "no peers",
+			cfg:  authorityclient.Config{ClientKey: key},
+			want: authorityclient.ErrNoPeers,
+		},
+		{
+			name: "zero client key",
+			cfg:  authorityclient.Config{Peers: []authorityclient.Peer{{URL: "https://192.0.2.1:8443", SignKey: goodPin}}},
+			want: authorityclient.ErrInvalidClientKey,
+		},
+		{
+			name: "http scheme rejected",
+			cfg:  authorityclient.Config{ClientKey: key, Peers: []authorityclient.Peer{{URL: "http://192.0.2.1:8443", SignKey: goodPin}}},
+			want: authorityclient.ErrInsecureScheme,
+		},
+		{
+			name: "missing pin rejected",
+			cfg:  authorityclient.Config{ClientKey: key, Peers: []authorityclient.Peer{{URL: "https://192.0.2.1:8443"}}},
+			want: authorityclient.ErrMissingPin,
+		},
+		{
+			name: "short sign_key pin rejected",
+			cfg:  authorityclient.Config{ClientKey: key, Peers: []authorityclient.Peer{{URL: "https://192.0.2.1:8443", SignKey: "abcd"}}},
+			want: authorityclient.ErrInvalidPin,
+		},
+		{
+			name: "invalid node_id hex rejected",
+			cfg:  authorityclient.Config{ClientKey: key, Peers: []authorityclient.Peer{{URL: "https://192.0.2.1:8443", NodeID: "zzzz"}}},
+			want: authorityclient.ErrInvalidPin,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := authorityclient.New(tc.cfg); !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestSubmitOpSyncDigestAndSyncOpsRoundTrip(t *testing.T) {
+	netID, aums, svcKey, opRaw, opHash := newChainAndSignedOp(t)
+	authKey := testKey(t, 10)
+	srv := newTestAuthority(t, netID, aums, authKey, svcKey.Public())
+
+	client, err := authorityclient.New(authorityclient.Config{
+		ClientKey: svcKey,
+		Peers: []authorityclient.Peer{{
+			URL:     srv.server.URL,
+			SignKey: srv.signPub.String(),
+			NodeID:  srv.nodeIDHex,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	defer client.Close()
+
+	ctx := context.Background()
+	subResp, err := client.SubmitOp(ctx, &sync.SubmitOpRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: netID[:],
+		Op:        opRaw,
+	})
+	if err != nil {
+		t.Fatalf("SubmitOp: %v", err)
+	}
+	if subResp.Status != sync.SubmitAccepted || !bytes.Equal(subResp.OpHash, opHash[:]) {
+		t.Fatalf("unexpected SubmitOp response: status=%d reason=%q hash=%x", subResp.Status, subResp.Reason, subResp.OpHash)
+	}
+
+	dupResp, err := client.SubmitOp(ctx, &sync.SubmitOpRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: netID[:],
+		Op:        opRaw,
+	})
+	if err != nil {
+		t.Fatalf("duplicate SubmitOp: %v", err)
+	}
+	if dupResp.Status != sync.SubmitDuplicate {
+		t.Fatalf("duplicate status=%d, want %d", dupResp.Status, sync.SubmitDuplicate)
+	}
+
+	digResp, err := client.SyncDigest(ctx, &sync.SyncDigestRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: netID[:],
+		Mode:      sync.DigestSummary,
+	})
+	if err != nil {
+		t.Fatalf("SyncDigest: %v", err)
+	}
+	if digResp.OpCount != 1 {
+		t.Fatalf("SyncDigest op_count=%d, want 1", digResp.OpCount)
+	}
+
+	opsResp, err := client.SyncOps(ctx, &sync.SyncOpsRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: netID[:],
+		OpIDs:     [][]byte{opHash[:]},
+	})
+	if err != nil {
+		t.Fatalf("SyncOps: %v", err)
+	}
+	if len(opsResp.Ops) != 1 || !bytes.Equal(opsResp.Ops[0], opRaw) {
+		t.Fatalf("unexpected SyncOps ops count=%d", len(opsResp.Ops))
+	}
+}
+
+func TestWrongPinFailsClosed(t *testing.T) {
+	netID, aums, svcKey, _, _ := newChainAndSignedOp(t)
+	authKey := testKey(t, 10)
+	wrongKey := testKey(t, 11)
+	srv := newTestAuthority(t, netID, aums, authKey, svcKey.Public())
+
+	client, err := authorityclient.New(authorityclient.Config{
+		ClientKey: svcKey,
+		Peers: []authorityclient.Peer{{
+			URL:     srv.server.URL,
+			SignKey: wrongKey.Public().String(),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	_, err = client.SyncDigest(context.Background(), &sync.SyncDigestRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: netID[:],
+		Mode:      sync.DigestSummary,
+	})
+	if !errors.Is(err, authorityclient.ErrPinMismatch) {
+		t.Fatalf("wrong sign_key pin: got %v, want ErrPinMismatch", err)
+	}
+
+	// Wrong node_id with matching sign_key must still fail closed.
+	client2, err := authorityclient.New(authorityclient.Config{
+		ClientKey: svcKey,
+		Peers: []authorityclient.Peer{{
+			URL:     srv.server.URL,
+			SignKey: srv.signPub.String(),
+			NodeID:  hex.EncodeToString(bytes.Repeat([]byte{0x99}, 32)),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client2.Close()
+
+	_, err = client2.SyncDigest(context.Background(), &sync.SyncDigestRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: netID[:],
+		Mode:      sync.DigestSummary,
+	})
+	if !errors.Is(err, authorityclient.ErrPinMismatch) {
+		t.Fatalf("wrong node_id pin: got %v, want ErrPinMismatch", err)
+	}
+}
+
+func TestFailoverAcrossPeersAndNoFailoverOn4xx(t *testing.T) {
+	netID, aums, svcKey, opRaw, _ := newChainAndSignedOp(t)
+	authKey1 := testKey(t, 20)
+	authKey2 := testKey(t, 21)
+	authKey3 := testKey(t, 22)
+
+	// Primary fails with 503.
+	downSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/cbor")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write(mustErrCBOR(sync.CodeUnavailable))
+	}))
+	downSrv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+		ClientAuth:   tls.RequireAnyClientCert,
+		Certificates: []tls.Certificate{selfSignedServerCert(t, authKey1)},
+	}
+	downSrv.StartTLS()
+	t.Cleanup(downSrv.Close)
+
+	// Secondary is healthy.
+	healthy := newTestAuthority(t, netID, aums, authKey2, svcKey.Public())
+
+	client, err := authorityclient.New(authorityclient.Config{
+		ClientKey: svcKey,
+		Peers: []authorityclient.Peer{
+			{URL: healthy.server.URL, SignKey: healthy.signPub.String(), Priority: 20},
+			{URL: downSrv.URL, SignKey: authKey1.Public().String(), Priority: 10},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	resp, err := client.SubmitOp(context.Background(), &sync.SubmitOpRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: netID[:],
+		Op:        opRaw,
+	})
+	if err != nil {
+		t.Fatalf("expected failover to healthy authority, got %v", err)
+	}
+	if resp.Status != sync.SubmitAccepted {
+		t.Fatalf("status=%d, want accepted", resp.Status)
+	}
+
+	// Deterministic 422 SubmitRejected must NOT fail over to secondary.
+	badOp := bytes.Clone(opRaw)
+	badOp[len(badOp)-1] ^= 0xff // corrupt signature
+	secondaryCalled := false
+	watchSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		secondaryCalled = true
+		w.Header().Set("Content-Type", "application/cbor")
+		w.WriteHeader(http.StatusOK)
+	}))
+	watchSrv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+		ClientAuth:   tls.RequireAnyClientCert,
+		Certificates: []tls.Certificate{selfSignedServerCert(t, authKey3)},
+	}
+	watchSrv.StartTLS()
+	t.Cleanup(watchSrv.Close)
+
+	rejClient, err := authorityclient.New(authorityclient.Config{
+		ClientKey: svcKey,
+		Peers: []authorityclient.Peer{
+			{URL: healthy.server.URL, SignKey: healthy.signPub.String(), Priority: 1},
+			{URL: watchSrv.URL, SignKey: authKey3.Public().String(), Priority: 2},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rejClient.Close()
+
+	rejResp, err := rejClient.SubmitOp(context.Background(), &sync.SubmitOpRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: netID[:],
+		Op:        badOp,
+	})
+	if err != nil {
+		t.Fatalf("expected SubmitRejected response without transport error, got %v", err)
+	}
+	if rejResp.Status != sync.SubmitRejected {
+		t.Fatalf("status=%d, want SubmitRejected", rejResp.Status)
+	}
+	if secondaryCalled {
+		t.Fatal("must not fail over on deterministic SubmitRejected")
+	}
+}
