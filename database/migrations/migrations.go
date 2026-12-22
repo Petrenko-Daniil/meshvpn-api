@@ -16,4 +16,5 @@ var All = []db.Migration{
 	{Name: "0001_01_01_000005_create_operator_network_grants_table", Run: createOperatorNetworkGrantsTable},
 	{Name: "0001_01_01_000006_create_servers_table", Run: createServersTable},
 	{Name: "0001_01_01_000007_create_audit_logs_table", Run: createAuditLogsTable},
+	{Name: "0001_01_01_000008_create_network_signers_table", Run: createNetworkSignersTable},
 }
