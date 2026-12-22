@@ -61,16 +61,24 @@ func parseSource(ipKey string) (netip.Addr, error) {
 	return addr.Unmap(), err
 }
 
-// checkSource rejects blocked addresses and enforces the per-IP limit. It runs
-// first so a single exhausted IP cannot probe or lock out arbitrary operator
-// accounts without consuming its own quota.
-func (l *LoginLimiter) checkSource(ctx context.Context, ipKey string) error {
+// checkBlocked rejects operator-blocked addresses.
+func (l *LoginLimiter) checkBlocked(ipKey string) error {
 	if addr, err := parseSource(ipKey); err == nil {
 		for _, prefix := range l.blocked {
 			if prefix.Contains(addr) {
 				return &domain.RateLimitedError{}
 			}
 		}
+	}
+	return nil
+}
+
+// checkSource rejects blocked addresses and enforces the per-IP limit. It runs
+// first so a single exhausted IP cannot probe or lock out arbitrary operator
+// accounts without consuming its own quota.
+func (l *LoginLimiter) checkSource(ctx context.Context, ipKey string) error {
+	if err := l.checkBlocked(ipKey); err != nil {
+		return err
 	}
 	if ipKey != "" {
 		if _, err := rate.Attempt(ctx, "login:ip:"+ipKey, l.ipLimit); err != nil {
@@ -84,11 +92,13 @@ func (l *LoginLimiter) checkSource(ctx context.Context, ipKey string) error {
 }
 
 // AllowDeviceLogin is the limit for a login that presents a valid device
-// cookie of the handle. Blocked addresses and the per-IP limit still apply,
-// but the shared handle buckets do not, so strangers cannot lock the operator
-// out of a known browser. The handle's device bucket is strict and separate.
+// cookie of the handle. Blocked addresses still apply, but the per-IP and
+// shared handle buckets do not: strangers, including ones behind the same
+// address, cannot lock the operator out of a known browser. The handle's device
+// bucket is strict and independent of the address, which bounds the guesses a
+// stolen cookie allows.
 func (l *LoginLimiter) AllowDeviceLogin(ctx context.Context, accountKey, ipKey string) error {
-	if err := l.checkSource(ctx, ipKey); err != nil {
+	if err := l.checkBlocked(ipKey); err != nil {
 		return err
 	}
 	if accountKey == "" {

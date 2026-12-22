@@ -45,10 +45,10 @@ type LoginRateLimiter interface {
 	AllowLogin(ctx context.Context, accountKey, ipKey string) error
 	ClearAccount(ctx context.Context, accountKey string) error
 	// AllowDeviceLogin is used instead of AllowLogin when the request carries a
-	// valid device cookie of the handle. Blocked addresses and the per-IP limit
-	// still apply, but the shared per-handle buckets do not, so strangers
-	// cannot lock the operator out of a known browser; a strict bucket of its
-	// own applies instead.
+	// valid device cookie of the handle. Blocked addresses still apply, but the
+	// per-IP and shared per-handle buckets do not, so strangers (even behind
+	// the same address) cannot lock the operator out of a known browser; a
+	// strict bucket of its own applies instead.
 	AllowDeviceLogin(ctx context.Context, accountKey, ipKey string) error
 }
 

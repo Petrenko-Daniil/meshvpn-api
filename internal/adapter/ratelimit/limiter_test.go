@@ -108,17 +108,26 @@ func TestDeviceLoginStaysBlockedForBlockedAddresses(t *testing.T) {
 	}
 }
 
-func TestDeviceLoginKeepsPerIPLimit(t *testing.T) {
+func TestDeviceLoginIgnoresStrangersPerIPLimit(t *testing.T) {
 	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(map[string]string{"APP_ENV": "testing", "CACHE_STORE": "memory"}))
 	limiter := ratelimit.NewLoginLimiter(60, 3)
 	ctx := client.Context()
-	for i := 0; i < 3; i++ {
-		if err := limiter.AllowDeviceLogin(ctx, "u"+string(rune('a'+i)), "192.0.2.50"); err != nil {
-			t.Fatalf("attempt %d: %v", i, err)
+	for i := range 3 {
+		if err := limiter.AllowLogin(ctx, "u"+string(rune('a'+i)), "192.0.2.50"); err != nil {
+			t.Fatalf("stranger attempt %d: %v", i, err)
 		}
 	}
-	if err := limiter.AllowDeviceLogin(ctx, "ud", "192.0.2.50"); err == nil {
-		t.Fatal("per-IP limit must still apply to device logins")
+	if err := limiter.AllowLogin(ctx, "alice", "192.0.2.50"); err == nil {
+		t.Fatal("source should be exhausted for strangers")
+	}
+	for i := range 5 {
+		if err := limiter.AllowDeviceLogin(ctx, "alice", "192.0.2.50"); err != nil {
+			t.Fatalf("device attempt %d: %v", i, err)
+		}
+	}
+	// A stolen cookie gains nothing by changing address.
+	if err := limiter.AllowDeviceLogin(ctx, "alice", "198.51.100.1"); err == nil {
+		t.Fatal("device bucket must bound guesses across addresses")
 	}
 }
 
