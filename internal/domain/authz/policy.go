@@ -18,7 +18,20 @@ const (
 	PermSessionRead       Permission = "session:read"
 	PermSessionRevoke     Permission = "session:revoke"
 	PermNetworksList      Permission = "networks:list"
+	PermUsersRead         Permission = "users:read"
+	PermUsersCreate       Permission = "users:create"
+	PermUsersUpdate       Permission = "users:update"
+	PermUsersRevoke       Permission = "users:revoke"
+	PermDevicesRead       Permission = "devices:read"
+	PermDevicesCreate     Permission = "devices:create"
+	PermDevicesRevoke     Permission = "devices:revoke"
 	PermServersRead       Permission = "servers:read"
+	PermServersCreate     Permission = "servers:create"
+	PermServersRevoke     Permission = "servers:revoke"
+	PermResourcesRead     Permission = "resources:read"
+	PermSeatsRead         Permission = "seats:read"
+	PermSeatsCreate       Permission = "seats:create"
+	PermSeatsRevoke       Permission = "seats:revoke"
 	PermRealtimeSubscribe Permission = "realtime:subscribe"
 )
 
@@ -44,7 +57,20 @@ func NewDefaultPolicy() *Policy {
 			PermSessionRead,
 			PermSessionRevoke,
 			PermNetworksList,
+			PermUsersRead,
+			PermUsersCreate,
+			PermUsersUpdate,
+			PermUsersRevoke,
+			PermDevicesRead,
+			PermDevicesCreate,
+			PermDevicesRevoke,
 			PermServersRead,
+			PermServersCreate,
+			PermServersRevoke,
+			PermResourcesRead,
+			PermSeatsRead,
+			PermSeatsCreate,
+			PermSeatsRevoke,
 			PermRealtimeSubscribe,
 		},
 	})

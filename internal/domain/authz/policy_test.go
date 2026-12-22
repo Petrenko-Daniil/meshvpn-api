@@ -83,3 +83,90 @@ func TestPolicySupportsAdditionalRoles(t *testing.T) {
 		t.Fatalf("expected viewer to be forbidden from session:revoke, got %v", err)
 	}
 }
+
+func TestDefaultPolicyMVPPermissions(t *testing.T) {
+	p := authz.NewDefaultPolicy()
+	owner := &authz.Subject{
+		OperatorID:   1,
+		Handle:       "op-owner",
+		GlobalRole:   authz.RoleOwner,
+		NetworkRoles: map[string]authz.Role{"net-eu-01": authz.RoleOwner},
+	}
+
+	networkPerms := []authz.Permission{
+		authz.PermUsersRead,
+		authz.PermUsersCreate,
+		authz.PermUsersUpdate,
+		authz.PermUsersRevoke,
+		authz.PermDevicesRead,
+		authz.PermDevicesCreate,
+		authz.PermDevicesRevoke,
+		authz.PermServersRead,
+		authz.PermServersCreate,
+		authz.PermServersRevoke,
+		authz.PermResourcesRead,
+		authz.PermSeatsRead,
+		authz.PermSeatsCreate,
+		authz.PermSeatsRevoke,
+	}
+
+	for _, perm := range networkPerms {
+		if !p.IsKnownPermission(perm) {
+			t.Errorf("expected %q to be registered in default policy", perm)
+		}
+		if err := p.AuthorizeNetwork(owner, "net-eu-01", perm); err != nil {
+			t.Errorf("expected owner to have %q on granted network, got %v", perm, err)
+		}
+		if err := p.AuthorizeNetwork(owner, "net-us-02", perm); !errors.Is(err, domain.ErrNotFound) {
+			t.Errorf("expected ungranted network to return ErrNotFound for %q, got %v", perm, err)
+		}
+	}
+
+	// A restricted role granted only read permissions must be denied mutations.
+	roleAuditor := authz.Role("auditor")
+	restricted := authz.NewPolicy(map[authz.Role][]authz.Permission{
+		roleAuditor: {
+			authz.PermUsersRead,
+			authz.PermDevicesRead,
+			authz.PermServersRead,
+			authz.PermResourcesRead,
+			authz.PermSeatsRead,
+		},
+	})
+	auditor := &authz.Subject{
+		OperatorID:   4,
+		Handle:       "op-auditor",
+		GlobalRole:   roleAuditor,
+		NetworkRoles: map[string]authz.Role{"net-eu-01": roleAuditor},
+	}
+
+	readPerms := []authz.Permission{
+		authz.PermUsersRead,
+		authz.PermDevicesRead,
+		authz.PermServersRead,
+		authz.PermResourcesRead,
+		authz.PermSeatsRead,
+	}
+	for _, perm := range readPerms {
+		if err := restricted.AuthorizeNetwork(auditor, "net-eu-01", perm); err != nil {
+			t.Errorf("expected auditor to have %q, got %v", perm, err)
+		}
+	}
+
+	writePerms := []authz.Permission{
+		authz.PermUsersCreate,
+		authz.PermUsersUpdate,
+		authz.PermUsersRevoke,
+		authz.PermDevicesCreate,
+		authz.PermDevicesRevoke,
+		authz.PermServersCreate,
+		authz.PermServersRevoke,
+		authz.PermSeatsCreate,
+		authz.PermSeatsRevoke,
+	}
+	for _, perm := range writePerms {
+		if err := restricted.AuthorizeNetwork(auditor, "net-eu-01", perm); !errors.Is(err, domain.ErrForbidden) {
+			t.Errorf("expected auditor to be denied %q with ErrForbidden, got %v", perm, err)
+		}
+	}
+}

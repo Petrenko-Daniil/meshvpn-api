@@ -1,8 +1,12 @@
 openapi: 3.1.0
 info:
   title: MeshVPN Control API
-  version: 0.1.0
-  description: General-purpose MeshVPN control API; the admin UI is one of its clients.
+  version: 0.2.0
+  description: >-
+    General-purpose MeshVPN control API; the admin UI is one of its clients.
+    Operations requiring a users:write oplog signature (users, devices, and
+    groups writes) are BLOCKED pending the delegation ADR because ADR-0034
+    section 4 and ADR-0037 reserve those signatures for people using root keys.
 servers:
   - url: http://127.0.0.1:18200
     description: Local development server (example)
@@ -12,58 +16,504 @@ paths:
       operationId: authLogin
       summary: Log in as an operator and receive a session token.
       security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
       responses:
         "200":
           description: Session created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthSession"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          $ref: "#/components/responses/ValidationError"
         "429":
-          description: Rate limit exceeded.
+          $ref: "#/components/responses/RateLimited"
   /api/v1/auth/logout:
     post:
       operationId: authLogout
       summary: Revoke the current operator session.
+      description: Requires permission `session:revoke`.
       responses:
         "204":
           description: Session revoked.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
   /api/v1/auth/session:
     get:
       operationId: authSession
       summary: Return the current operator session.
+      description: Requires permission `session:read`.
       responses:
         "200":
           description: Current session.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
   /api/v1/networks:
     get:
       operationId: networksIndex
       summary: List networks the operator may see.
+      description: Requires permission `networks:list`.
       responses:
         "200":
           description: Network list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /api/v1/networks/{networkId}/users:
+    get:
+      operationId: usersIndex
+      summary: List users in a network.
+      description: >-
+        Requires permission `users:read`. Read-only; does not require a
+        users:write oplog signature.
+      parameters:
+        - $ref: "#/components/parameters/NetworkId"
+        - $ref: "#/components/parameters/UserStatusFilter"
+      responses:
+        "200":
+          description: User list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      operationId: usersCreate
+      summary: Create a user in a network.
+      description: >-
+        Requires permission `users:create`. BLOCKED pending the delegation ADR:
+        this operation requires a `users:write` oplog signature (EntityUser
+        Put), which ADR-0034 section 4 and ADR-0037 reserve for people signing
+        with root keys. Delegated backend keys reject `users:write`.
+      parameters:
+        - $ref: "#/components/parameters/NetworkId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateUserRequest"
+      responses:
+        "201":
+          description: User created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /api/v1/networks/{networkId}/users/{userId}:
+    get:
+      operationId: usersShow
+      summary: Show one user in a network.
+      description: >-
+        Requires permission `users:read`. Read-only; does not require a
+        users:write oplog signature.
+      parameters:
+        - $ref: "#/components/parameters/NetworkId"
+        - $ref: "#/components/parameters/UserId"
+      responses:
+        "200":
+          description: User details.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      operationId: usersUpdate
+      summary: Update, suspend (block), or activate a user in a network.
+      description: >-
+        Requires permission `users:update`. BLOCKED pending the delegation ADR:
+        this operation requires a `users:write` oplog signature (EntityUser
+        Put), which ADR-0034 section 4 and ADR-0037 reserve for people signing
+        with root keys. Delegated backend keys reject `users:write`.
+      parameters:
+        - $ref: "#/components/parameters/NetworkId"
+        - $ref: "#/components/parameters/UserId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateUserRequest"
+      responses:
+        "200":
+          description: User updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+    delete:
+      operationId: usersRevoke
+      summary: Revoke (tombstone) a user in a network.
+      description: >-
+        Requires permission `users:revoke`. BLOCKED pending the delegation ADR:
+        this operation requires a `users:write` oplog signature (EntityUser
+        Tombstone), which ADR-0034 section 4 and ADR-0037 reserve for people
+        signing with root keys. Delegated backend keys reject `users:write`.
+      parameters:
+        - $ref: "#/components/parameters/NetworkId"
+        - $ref: "#/components/parameters/UserId"
+      responses:
+        "204":
+          description: User revoked.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /api/v1/networks/{networkId}/users/{userId}/devices:
+    get:
+      operationId: devicesIndex
+      summary: List devices registered to a user.
+      description: >-
+        Requires permission `devices:read`. Read-only; does not require a
+        users:write oplog signature.
+      parameters:
+        - $ref: "#/components/parameters/NetworkId"
+        - $ref: "#/components/parameters/UserId"
+      responses:
+        "200":
+          description: Device list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      operationId: devicesCreate
+      summary: Register a device for a user and issue invite payload data.
+      description: >-
+        Requires permission `devices:create`. BLOCKED pending the delegation
+        ADR: this operation requires a `users:write` oplog signature
+        (EntityDevice Put), which ADR-0034 section 4 and ADR-0037 reserve for
+        people signing with root keys. Delegated backend keys reject
+        `users:write`.
+      parameters:
+        - $ref: "#/components/parameters/NetworkId"
+        - $ref: "#/components/parameters/UserId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateDeviceRequest"
+      responses:
+        "201":
+          description: Device created with one-time invite payload.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceCreateResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /api/v1/networks/{networkId}/devices/{deviceId}:
+    delete:
+      operationId: devicesRevoke
+      summary: Revoke or tombstone a device in a network.
+      description: >-
+        Requires permission `devices:revoke`. BLOCKED pending the delegation
+        ADR: this operation requires a `users:write` oplog signature
+        (EntityDevice Tombstone or Revoke), which ADR-0034 section 4 and
+        ADR-0037 reserve for people signing with root keys. Delegated backend
+        keys reject `users:write`.
+      parameters:
+        - $ref: "#/components/parameters/NetworkId"
+        - $ref: "#/components/parameters/DeviceId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevokeDeviceRequest"
+      responses:
+        "204":
+          description: Device revoked.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
   /api/v1/networks/{networkId}/servers:
     get:
       operationId: serversIndex
       summary: List servers in a network.
+      description: Requires permission `servers:read`.
       parameters:
         - $ref: "#/components/parameters/NetworkId"
       responses:
         "200":
           description: Server list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServerListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      operationId: serversCreate
+      summary: Register a server node in a network.
+      description: >-
+        Requires permission `servers:create`. Corresponds to an EntityNode Put
+        operation (`nodes:write` oplog scope).
+      parameters:
+        - $ref: "#/components/parameters/NetworkId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateServerRequest"
+      responses:
+        "201":
+          description: Server registered.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServerNode"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
   /api/v1/networks/{networkId}/servers/{serverId}:
     get:
       operationId: serversShow
       summary: Show one server in a network.
+      description: Requires permission `servers:read`.
       parameters:
         - $ref: "#/components/parameters/NetworkId"
         - $ref: "#/components/parameters/ServerId"
       responses:
         "200":
           description: Server details.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServerNode"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      operationId: serversRevoke
+      summary: Revoke or remove a server node from a network.
+      description: >-
+        Requires permission `servers:revoke`. Corresponds to an EntityNode
+        Revoke (`nodes:revoke` oplog scope) or Tombstone (`nodes:write` oplog
+        scope) operation.
+      parameters:
+        - $ref: "#/components/parameters/NetworkId"
+        - $ref: "#/components/parameters/ServerId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevokeServerRequest"
+      responses:
+        "204":
+          description: Server revoked.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /api/v1/networks/{networkId}/resources:
+    get:
+      operationId: resourcesIndex
+      summary: List resources (external subscriptions and pools) in a network.
+      description: Requires permission `resources:read`.
+      parameters:
+        - $ref: "#/components/parameters/NetworkId"
+      responses:
+        "200":
+          description: Resource list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResourceListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/networks/{networkId}/resources/{resourceId}/seats:
+    get:
+      operationId: seatsIndex
+      summary: List seat leases for a resource.
+      description: Requires permission `seats:read`.
+      parameters:
+        - $ref: "#/components/parameters/NetworkId"
+        - $ref: "#/components/parameters/ResourceId"
+      responses:
+        "200":
+          description: Seat lease list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SeatLeaseListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      operationId: seatsCreate
+      summary: Assign (lease) a seat on a resource to a device or node.
+      description: >-
+        Requires permission `seats:create`. Corresponds to an EntitySeatLease
+        Put operation (`res:lease` oplog scope, permitted for delegated keys
+        under ADR-0034 section 4 and ADR-0037).
+      parameters:
+        - $ref: "#/components/parameters/NetworkId"
+        - $ref: "#/components/parameters/ResourceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSeatLeaseRequest"
+      responses:
+        "201":
+          description: Seat lease created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SeatLease"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /api/v1/networks/{networkId}/resources/{resourceId}/seats/{seatId}:
+    delete:
+      operationId: seatsRevoke
+      summary: Release (tombstone) a seat lease on a resource.
+      description: >-
+        Requires permission `seats:revoke`. Corresponds to an EntitySeatLease
+        Tombstone operation (`res:lease` oplog scope, permitted for delegated
+        keys under ADR-0034 section 4 and ADR-0037).
+      parameters:
+        - $ref: "#/components/parameters/NetworkId"
+        - $ref: "#/components/parameters/ResourceId"
+        - $ref: "#/components/parameters/SeatId"
+      responses:
+        "204":
+          description: Seat lease released.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
   /api/v1/broadcasting/auth:
     post:
       operationId: broadcastingAuth
       summary: Authorize a private realtime channel subscription.
+      description: Requires permission `realtime:subscribe`.
       responses:
         "200":
           description: Subscription authorized.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
 components:
   parameters:
     NetworkId:
@@ -72,12 +522,1060 @@ components:
       required: true
       schema:
         type: string
+        minLength: 1
+        maxLength: 128
+    UserId:
+      name: userId
+      in: path
+      required: true
+      description: Hex-encoded EntityUser ID (1..32 bytes).
+      schema:
+        type: string
+        minLength: 2
+        maxLength: 64
+        pattern: "^[0-9a-f]+$"
+    DeviceId:
+      name: deviceId
+      in: path
+      required: true
+      description: Hex-encoded EntityDevice ID (1..32 bytes).
+      schema:
+        type: string
+        minLength: 2
+        maxLength: 64
+        pattern: "^[0-9a-f]+$"
     ServerId:
       name: serverId
       in: path
       required: true
       schema:
         type: string
+        minLength: 1
+        maxLength: 128
+    ResourceId:
+      name: resourceId
+      in: path
+      required: true
+      description: Hex-encoded 16-byte EntityResource ID.
+      schema:
+        type: string
+        pattern: "^[0-9a-f]{32}$"
+    SeatId:
+      name: seatId
+      in: path
+      required: true
+      description: Hex-encoded 32-byte EntitySeatLease ID.
+      schema:
+        type: string
+        pattern: "^[0-9a-f]{64}$"
+    UserStatusFilter:
+      name: status
+      in: query
+      required: false
+      description: Optional filter by user status.
+      schema:
+        $ref: "#/components/schemas/UserStatus"
+  responses:
+    Unauthorized:
+      description: Missing, expired, or invalid bearer token.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    Forbidden:
+      description: Caller lacks the required permission.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    NotFound:
+      description: Resource does not exist or network is not granted to the caller.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    Conflict:
+      description: Uniqueness or state conflict.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    ValidationError:
+      description: Request payload failed validation.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    RateLimited:
+      description: Rate limit exceeded.
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying.
+          schema:
+            type: integer
+            minimum: 1
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+  schemas:
+    ApiError:
+      type: object
+      additionalProperties: false
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: string
+          examples:
+            - validation_error
+            - unauthorized
+            - forbidden
+            - not_found
+            - conflict
+            - rate_limited
+        message:
+          type: string
+        errors:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: string
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - networkId
+        - handle
+        - credential
+      properties:
+        networkId:
+          type: string
+        handle:
+          type: string
+        credential:
+          type: string
+          format: password
+    OperatorSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - handle
+        - role
+      properties:
+        handle:
+          type: string
+        role:
+          type: string
+    Network:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - authorityNode
+        - role
+        - peersCount
+        - region
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        authorityNode:
+          type: string
+        role:
+          type: string
+        peersCount:
+          type: integer
+          minimum: 0
+        region:
+          type: string
+    NetworkListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Network"
+    AuthSession:
+      type: object
+      additionalProperties: false
+      required:
+        - token
+        - expiresAt
+        - operator
+        - network
+      properties:
+        token:
+          type: string
+        expiresAt:
+          type: integer
+          format: int64
+        operator:
+          $ref: "#/components/schemas/OperatorSummary"
+        network:
+          $ref: "#/components/schemas/Network"
+    SessionView:
+      type: object
+      additionalProperties: false
+      required:
+        - expiresAt
+        - operator
+        - network
+      properties:
+        expiresAt:
+          type: integer
+          format: int64
+        operator:
+          $ref: "#/components/schemas/OperatorSummary"
+        network:
+          $ref: "#/components/schemas/Network"
+    UserStatus:
+      type: string
+      description: Maps to EntityUser field `status` (`1` active, `2` suspended).
+      enum:
+        - active
+        - suspended
+    User:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - displayName
+        - status
+        - credGen
+        - groups
+        - tags
+        - updatedAt
+      properties:
+        id:
+          type: string
+          description: Hex-encoded EntityUser ID (1..32 bytes).
+          examples:
+            - "00112233445566778899aabbccddeeff"
+        displayName:
+          type: string
+          maxLength: 255
+          examples:
+            - alice
+        status:
+          $ref: "#/components/schemas/UserStatus"
+        credGen:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Global user credential generation counter (`cred_gen`).
+        credGraceSec:
+          type:
+            - integer
+            - "null"
+          format: int64
+          minimum: 0
+          description: Optional grace window in seconds for the latest `cred_gen` bump.
+        groups:
+          type: array
+          description: Sorted hex-encoded 16-byte Group IDs of kind `user`.
+          items:
+            type: string
+            pattern: "^[0-9a-f]{32}$"
+        tags:
+          type: array
+          description: Sorted user tags.
+          items:
+            type: string
+        revoked:
+          type: boolean
+          description: Whether the user has been tombstoned in the oplog.
+        updatedAt:
+          type: integer
+          format: int64
+    UserListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - updatedAt
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/User"
+        updatedAt:
+          type: integer
+          format: int64
+    CreateUserRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - displayName
+      properties:
+        displayName:
+          type: string
+          minLength: 1
+          maxLength: 255
+        status:
+          $ref: "#/components/schemas/UserStatus"
+          default: active
+        groups:
+          type: array
+          items:
+            type: string
+            pattern: "^[0-9a-f]{32}$"
+        tags:
+          type: array
+          items:
+            type: string
+    UpdateUserRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        displayName:
+          type: string
+          minLength: 1
+          maxLength: 255
+        status:
+          $ref: "#/components/schemas/UserStatus"
+        bumpCredGen:
+          type: boolean
+          description: When true, increments `cred_gen` to rotate user credentials.
+        credGraceSec:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Optional grace window in seconds; valid only with `bumpCredGen=true`.
+        groups:
+          type: array
+          items:
+            type: string
+            pattern: "^[0-9a-f]{32}$"
+        tags:
+          type: array
+          items:
+            type: string
+    DeviceKind:
+      type: string
+      description: Maps to EntityDevice field `kind` (`1` android, `2` windows, `3` linux, `4` openwrt).
+      enum:
+        - android
+        - windows
+        - linux
+        - openwrt
+    Device:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - userId
+        - kind
+        - label
+        - slot
+        - slotGen
+        - manual
+        - revoked
+        - updatedAt
+      properties:
+        id:
+          type: string
+          description: Hex-encoded EntityDevice ID (1..32 bytes).
+        userId:
+          type: string
+          description: Hex-encoded owning EntityUser ID.
+        kind:
+          $ref: "#/components/schemas/DeviceKind"
+        label:
+          type: string
+          maxLength: 255
+        boxKey:
+          type:
+            - string
+            - "null"
+          description: Hex-encoded 32-byte X25519 public box key (omitted for `manual=true`).
+          pattern: "^[0-9a-f]{64}$"
+        slot:
+          type: integer
+          format: int64
+          minimum: 0
+        slotGen:
+          type: integer
+          format: int64
+          minimum: 0
+        slotGraceSec:
+          type:
+            - integer
+            - "null"
+          format: int64
+          minimum: 0
+        manual:
+          type: boolean
+          description: True for third-party client / raw-config slots.
+        revoked:
+          type: boolean
+        updatedAt:
+          type: integer
+          format: int64
+    DeviceListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - updatedAt
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Device"
+        updatedAt:
+          type: integer
+          format: int64
+    CreateDeviceRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - kind
+        - label
+      properties:
+        kind:
+          $ref: "#/components/schemas/DeviceKind"
+        label:
+          type: string
+          minLength: 1
+          maxLength: 255
+        boxKey:
+          type: string
+          description: Hex-encoded 32-byte X25519 public box key; omitted when `manual=true`.
+          pattern: "^[0-9a-f]{64}$"
+        manual:
+          type: boolean
+          default: false
+        inviteTtlSec:
+          type: integer
+          format: int64
+          minimum: 60
+          maximum: 604800
+          default: 86400
+          description: Lifetime of the returned invite payload in seconds.
+    InvitePayload:
+      type: object
+      additionalProperties: false
+      required:
+        - token
+        - expiresAt
+        - networkId
+        - deviceId
+        - authorityEndpoints
+      properties:
+        token:
+          type: string
+          description: One-time enrollment invite token (never stored in plaintext).
+        uri:
+          type: string
+          description: Deep-link enrollment URI using the invite token.
+          examples:
+            - "meshvpn://enroll?network=example-net&token=FAKE_INVITE_TOKEN"
+        expiresAt:
+          type: integer
+          format: int64
+          description: Unix timestamp (seconds) when the invite expires.
+        networkId:
+          type: string
+        deviceId:
+          type: string
+        authorityEndpoints:
+          type: array
+          items:
+            type: string
+          examples:
+            - - "https://192.0.2.10:8443"
+    DeviceCreateResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - device
+        - invite
+      properties:
+        device:
+          $ref: "#/components/schemas/Device"
+        invite:
+          $ref: "#/components/schemas/InvitePayload"
+    RevokeDeviceRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        mode:
+          type: string
+          description: >-
+            `tombstone` maps to EntityDevice Tombstone; `revoke` maps to
+            EntityDevice Revoke (permanent).
+          enum:
+            - tombstone
+            - revoke
+          default: revoke
+    ServerEndpoint:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - address
+        - port
+        - protocol
+      properties:
+        id:
+          type: string
+        address:
+          type: string
+          description: IPv4/IPv6 literal or documentation address.
+          examples:
+            - "198.51.100.20"
+            - "2001:db8::20"
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        protocol:
+          type: string
+          examples:
+            - reality
+            - hysteria2
+            - awg
+    CreateServerRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+        - ip
+        - role
+        - region
+        - countryCode
+        - signKey
+        - boxKey
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 255
+          examples:
+            - edge-example-01
+        ip:
+          type: string
+          description: Server public IP address (documentation range in examples).
+          examples:
+            - "198.51.100.20"
+        role:
+          type: string
+          minLength: 1
+          maxLength: 32
+          examples:
+            - exit
+        region:
+          type: string
+          minLength: 1
+          maxLength: 64
+          examples:
+            - eu-central
+        countryCode:
+          type: string
+          pattern: "^[A-Z]{2}$"
+          examples:
+            - DE
+        signKey:
+          type: string
+          description: Hex-encoded 32-byte Ed25519 node signing public key.
+          pattern: "^[0-9a-f]{64}$"
+        boxKey:
+          type: string
+          description: Hex-encoded 32-byte X25519 node box public key.
+          pattern: "^[0-9a-f]{64}$"
+        endpoints:
+          type: array
+          items:
+            $ref: "#/components/schemas/ServerEndpoint"
+        protocols:
+          type: array
+          items:
+            type: string
+        routingWeight:
+          type: integer
+          minimum: 0
+          default: 100
+        bandwidthCapMbps:
+          type: integer
+          minimum: 0
+          default: 0
+        owner:
+          type: string
+          maxLength: 32
+        ownerLabel:
+          type: string
+          maxLength: 255
+        residential:
+          type: boolean
+          default: false
+    RevokeServerRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        mode:
+          type: string
+          description: >-
+            `tombstone` maps to EntityNode Tombstone (`nodes:write`); `revoke`
+            maps to EntityNode Revoke (`nodes:revoke`, permanent).
+          enum:
+            - tombstone
+            - revoke
+          default: revoke
+    GeoReport:
+      type: object
+      additionalProperties: false
+      required:
+        - claimedRegion
+        - detectedRegion
+        - matched
+        - asn
+        - isp
+        - rttTriangulationMs
+        - checkedAt
+      properties:
+        claimedRegion:
+          type: string
+        detectedRegion:
+          type: string
+        matched:
+          type: boolean
+        asn:
+          type: string
+        isp:
+          type: string
+        rttTriangulationMs:
+          type: number
+        checkedAt:
+          type: integer
+          format: int64
+    ResidentialReport:
+      type: object
+      additionalProperties: false
+      required:
+        - isResidential
+        - classification
+        - ipReputation
+        - proxyDbListed
+        - ptrRecord
+        - checkedAt
+      properties:
+        isResidential:
+          type: boolean
+        classification:
+          type: string
+        ipReputation:
+          type: integer
+        proxyDbListed:
+          type: boolean
+        ptrRecord:
+          type: string
+        checkedAt:
+          type: integer
+          format: int64
+    TrustReport:
+      type: object
+      additionalProperties: false
+      required:
+        - score
+        - uptimeScore
+        - integrityScore
+        - peerConsensus
+        - authoritySigned
+        - penalties
+        - checkedAt
+      properties:
+        score:
+          type: integer
+        uptimeScore:
+          type: number
+        integrityScore:
+          type: number
+        peerConsensus:
+          type: string
+        authoritySigned:
+          type: boolean
+        penalties:
+          type: array
+          items:
+            type: string
+        checkedAt:
+          type: integer
+          format: int64
+    ServerReports:
+      type: object
+      additionalProperties: false
+      required:
+        - geo
+        - residential
+        - trust
+      properties:
+        geo:
+          $ref: "#/components/schemas/GeoReport"
+        residential:
+          $ref: "#/components/schemas/ResidentialReport"
+        trust:
+          $ref: "#/components/schemas/TrustReport"
+    ServerNode:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - ip
+        - role
+        - owner
+        - ownerLabel
+        - region
+        - countryCode
+        - trustLevel
+        - residential
+        - status
+        - cpu
+        - ram
+        - ramTotalGb
+        - disk
+        - rxMbps
+        - txMbps
+        - connections
+        - p95LatencyMs
+        - uptimeSec
+        - version
+        - updatedAt
+        - routingWeight
+        - bandwidthCapMbps
+        - protocols
+        - pubKeyFingerprint
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        ip:
+          type: string
+          examples:
+            - "192.0.2.25"
+        role:
+          type: string
+        owner:
+          type: string
+        ownerLabel:
+          type: string
+        region:
+          type: string
+        countryCode:
+          type: string
+        trustLevel:
+          type: integer
+        residential:
+          type: boolean
+        status:
+          type: string
+        cpu:
+          type: number
+        ram:
+          type: number
+        ramTotalGb:
+          type: integer
+        disk:
+          type: number
+        rxMbps:
+          type: number
+        txMbps:
+          type: number
+        connections:
+          type: integer
+        p95LatencyMs:
+          type: integer
+        uptimeSec:
+          type: integer
+          format: int64
+        version:
+          type: string
+        updatedAt:
+          type: integer
+          format: int64
+        streamFrozen:
+          type: boolean
+        routingWeight:
+          type: integer
+        bandwidthCapMbps:
+          type: integer
+        protocols:
+          type: array
+          items:
+            type: string
+        pubKeyFingerprint:
+          type: string
+        reports:
+          oneOf:
+            - $ref: "#/components/schemas/ServerReports"
+            - type: "null"
+    ServerListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - updatedAt
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ServerNode"
+        updatedAt:
+          type: integer
+          format: int64
+    ResourceKind:
+      type: string
+      description: Maps to EntityResource field `kind` (`1` ext_sub, `2` node_traffic).
+      enum:
+        - ext_sub
+        - node_traffic
+    ResourceDelivery:
+      type: string
+      description: Maps to EntityResource field `delivery` (`1` gateway, `2` direct).
+      enum:
+        - gateway
+        - direct
+    ResourceCapacityMode:
+      type: string
+      description: Maps to EntityResource field `capacity_mode` (`1` fixed, `2` unknown, `3` unlimited).
+      enum:
+        - fixed
+        - unknown
+        - unlimited
+    ResourceStatus:
+      type: string
+      description: Maps to EntityResource field `status` (`1` active, `2` paused, `3` drained).
+      enum:
+        - active
+        - paused
+        - drained
+    Resource:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - label
+        - kind
+        - delivery
+        - capacityMode
+        - status
+        - sourceGen
+        - tags
+        - updatedAt
+      properties:
+        id:
+          type: string
+          description: Hex-encoded 16-byte EntityResource ID.
+          pattern: "^[0-9a-f]{32}$"
+        label:
+          type: string
+          minLength: 1
+          maxLength: 64
+        provider:
+          type:
+            - string
+            - "null"
+          maxLength: 64
+        kind:
+          $ref: "#/components/schemas/ResourceKind"
+        delivery:
+          $ref: "#/components/schemas/ResourceDelivery"
+        capacityMode:
+          $ref: "#/components/schemas/ResourceCapacityMode"
+        capacity:
+          type:
+            - integer
+            - "null"
+          minimum: 1
+          maximum: 65535
+        activeSeats:
+          type: integer
+          minimum: 0
+        sourceGen:
+          type: integer
+          format: int64
+          minimum: 0
+        expireAt:
+          type:
+            - integer
+            - "null"
+          format: int64
+        status:
+          $ref: "#/components/schemas/ResourceStatus"
+        tags:
+          type: array
+          items:
+            type: string
+        updatedAt:
+          type: integer
+          format: int64
+    ResourceListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - updatedAt
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Resource"
+        updatedAt:
+          type: integer
+          format: int64
+    SeatHolderKind:
+      type: string
+      description: Maps to EntitySeatLease field `holder_kind` (`1` device, `2` node).
+      enum:
+        - device
+        - node
+    SeatState:
+      type: string
+      description: Maps to EntitySeatLease field `state` (`1` active, `2` cooldown, `3` released, `4` draining).
+      enum:
+        - active
+        - cooldown
+        - released
+        - draining
+    SeatLease:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - resourceId
+        - seatIdx
+        - leaseEpoch
+        - holderKind
+        - holderId
+        - state
+        - sourceGen
+        - updatedAt
+      properties:
+        id:
+          type: string
+          description: Hex-encoded 32-byte deterministic EntitySeatLease ID.
+          pattern: "^[0-9a-f]{64}$"
+        resourceId:
+          type: string
+          description: Hex-encoded 16-byte EntityResource ID.
+          pattern: "^[0-9a-f]{32}$"
+        seatIdx:
+          type: integer
+          minimum: 0
+          maximum: 65534
+        leaseEpoch:
+          type: integer
+          format: int64
+          minimum: 0
+        holderKind:
+          $ref: "#/components/schemas/SeatHolderKind"
+        holderId:
+          type: string
+          description: Hex-encoded device_id (1..32 bytes) or node_id (32 bytes).
+          pattern: "^[0-9a-f]+$"
+        slot:
+          type:
+            - integer
+            - "null"
+          format: int64
+          minimum: 0
+          description: Device slot index; present when `holderKind=device`.
+        state:
+          $ref: "#/components/schemas/SeatState"
+        cooldownUntil:
+          type:
+            - integer
+            - "null"
+          format: int64
+          minimum: 0
+        beneficiaryUserId:
+          type:
+            - string
+            - "null"
+          description: Hex-encoded 16-byte EntityUser ID; null for network pool.
+          pattern: "^[0-9a-f]{32}$"
+        sourceGen:
+          type: integer
+          format: int64
+          minimum: 0
+        notAfter:
+          type:
+            - integer
+            - "null"
+          format: int64
+          minimum: 0
+        loanOfEpoch:
+          type:
+            - integer
+            - "null"
+          format: int64
+          minimum: 0
+        updatedAt:
+          type: integer
+          format: int64
+    SeatLeaseListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - updatedAt
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/SeatLease"
+        updatedAt:
+          type: integer
+          format: int64
+    CreateSeatLeaseRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - seatIdx
+        - holderKind
+        - holderId
+      properties:
+        seatIdx:
+          type: integer
+          minimum: 0
+          maximum: 65534
+        holderKind:
+          $ref: "#/components/schemas/SeatHolderKind"
+        holderId:
+          type: string
+          description: Hex-encoded device_id (1..32 bytes) or node_id (32 bytes).
+          minLength: 2
+          maxLength: 64
+          pattern: "^[0-9a-f]+$"
+        slot:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Required when `holderKind=device`.
+        beneficiaryUserId:
+          type: string
+          description: Optional hex-encoded 16-byte EntityUser ID.
+          pattern: "^[0-9a-f]{32}$"
+        notAfter:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Optional Unix timestamp (seconds) ending temporary assignment.
+        loanOfEpoch:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Optional owner epoch to return to if this lease is a loan.
   securitySchemes:
     bearerAuth:
       type: http
