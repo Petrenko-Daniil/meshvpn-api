@@ -16,6 +16,31 @@ description each and will grow with the API.
    directives to your local MeshVPN `core` and `spec` checkouts.
 3. Run `go build ./...` and the tests of the packages you touched.
 
+## Importing a delegated signer key
+
+Seat-lease issuance and revocation (`POST/DELETE /api/v1/networks/{networkId}/resources/{resourceId}/seats`)
+require a 32-byte master key in `SIGNER_MASTER_KEY` (64 hex chars or
+`base64:<32-byte key>`) and an encrypted delegated `res:lease` signer key in
+`network_signers`. When either is absent or invalid, seat mutations fail closed
+with HTTP 503.
+
+1. Set `SIGNER_MASTER_KEY` in the runtime environment or `.env` (never commit it).
+2. Pipe the 32-byte Ed25519 seed (64 hex chars) of an active `admin` or `service`
+   key that carries `res:lease` (never a `root` or `recovery` key, and never a key
+   carrying `users:write` or `chain:*`) into `signer:import`:
+
+```sh
+printf '%s\n' "$DELEGATED_KEY_SEED_HEX" | go run . signer:import \
+  --network 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+  --role service \
+  --peers '[{"url":"https://auth.example.invalid:8443","sign_key":"<64-hex-ed25519-pub>","enabled":true,"priority":0}]' \
+  --key-stdin
+```
+
+`signer:import` verifies the key against the pinned authority's trust chain
+before sealing it with AES-256-GCM (bound to `network_id` and `key_id`) and
+storing it in `network_signers`.
+
 ## Layout
 
 - `routes/` — route registry (`/api/v1` and bare utility routes).

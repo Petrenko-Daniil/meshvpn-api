@@ -19,4 +19,5 @@ var All = []db.Migration{
 	{Name: "0001_01_01_000008_create_network_signers_table", Run: createNetworkSignersTable},
 	{Name: "0001_01_01_000009_create_resources_and_seat_leases_tables", Run: createResourcesAndSeatLeasesTables},
 	{Name: "0001_01_01_000010_create_seat_lease_reservations_table", Run: createSeatLeaseReservationsTable},
+	{Name: "0001_01_01_000011_create_network_signer_pending_ops_table", Run: createNetworkSignerPendingOpsTable},
 }

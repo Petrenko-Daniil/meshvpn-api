@@ -12,6 +12,7 @@ import (
 	"meshvpn.local/admin-api/internal/adapter/dbstore"
 	"meshvpn.local/admin-api/internal/adapter/hasher"
 	"meshvpn.local/admin-api/internal/adapter/ratelimit"
+	"meshvpn.local/admin-api/internal/adapter/signerresolver"
 	domainauth "meshvpn.local/admin-api/internal/domain/auth"
 	"meshvpn.local/admin-api/internal/domain/authz"
 	"meshvpn.local/admin-api/internal/domain/fleet"
@@ -25,6 +26,7 @@ type Services struct {
 	Auth     *domainauth.Service
 	Fleet    *fleet.Service
 	Seats    *seats.Service
+	Signers  *signerresolver.Resolver
 	Realtime realtime.Publisher
 }
 
@@ -54,14 +56,16 @@ func New(env *config.Env, _ *laravel.App) Services {
 		sessionTTL,
 	)
 
+	signerResolver := signerresolver.New(env.String(signerresolver.EnvMasterKey, ""), dbstore.SignerStore{}, clk)
 	fleetSvc := fleet.NewService(dbstore.FleetStore{}, policy)
-	seatsSvc := seats.NewService(dbstore.SeatsStore{}, authStore, nil, policy, clk)
+	seatsSvc := seats.NewService(dbstore.SeatsStore{}, authStore, signerResolver.Resolve, policy, clk)
 
 	return Services{
 		Policy:   policy,
 		Auth:     authSvc,
 		Fleet:    fleetSvc,
 		Seats:    seatsSvc,
+		Signers:  signerResolver,
 		Realtime: broadcaster.ReverbPublisher{},
 	}
 }

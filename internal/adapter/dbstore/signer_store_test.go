@@ -1,0 +1,190 @@
+package dbstore_test
+
+import (
+	"bytes"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"meshvpn.local/admin-api/internal/adapter/dbstore"
+	"meshvpn.local/admin-api/internal/domain"
+	"meshvpn.local/admin-api/internal/domain/controlplane"
+)
+
+func TestSignerStoreLifecycle(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "signer.sqlite")
+	ctx, _ := openSharedSQLiteInstance(t, dbPath, true)
+
+	store := dbstore.SignerStore{}
+	now := time.Unix(1_700_000_000, 0).UTC()
+	netID := strings.Repeat("11", 32)
+	keyID := strings.Repeat("22", 32)
+	opHash1 := strings.Repeat("aa", 32)
+	opHash2 := strings.Repeat("bb", 32)
+	sealed := bytes.Repeat([]byte{0x5a}, 61)
+	peers := []controlplane.AuthorityPeer{{
+		URL:     "https://auth.example.invalid:8443",
+		SignKey: strings.Repeat("33", 32),
+		Enabled: true,
+	}}
+
+	// Missing signer returns domain.ErrNotFound.
+	if _, err := store.GetSigner(ctx, netID); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("missing GetSigner: got %v, want ErrNotFound", err)
+	}
+
+	// Root and recovery roles are rejected.
+	for _, badRole := range []string{"root", "recovery", "session"} {
+		err := store.SaveSigner(ctx, controlplane.SignerState{
+			NetworkID:           netID,
+			KeyID:               keyID,
+			KeyRole:             badRole,
+			Incarnation:         1,
+			EncryptedPrivateKey: sealed,
+			AuthorityPeers:      peers,
+			CreatedAt:           now,
+			UpdatedAt:           now,
+		})
+		if !errors.Is(err, controlplane.ErrChainConflict) {
+			t.Fatalf("SaveSigner role %q: got %v, want ErrChainConflict", badRole, err)
+		}
+	}
+
+	// Valid insert and round-trip.
+	if err := store.SaveSigner(ctx, controlplane.SignerState{
+		NetworkID:           netID,
+		KeyID:               keyID,
+		KeyRole:             "service",
+		Incarnation:         1,
+		EncryptedPrivateKey: sealed,
+		AuthorityPeers:      peers,
+		CreatedAt:           now,
+		UpdatedAt:           now,
+	}); err != nil {
+		t.Fatalf("SaveSigner: %v", err)
+	}
+
+	got, err := store.GetSigner(ctx, netID)
+	if err != nil {
+		t.Fatalf("GetSigner: %v", err)
+	}
+	if got.KeyRole != "service" || got.Incarnation != 1 || got.LastSeq != 0 || got.PrevOpHash != "" || got.PendingOp != nil {
+		t.Fatalf("unexpected signer state: %+v", got)
+	}
+	if !bytes.Equal(got.EncryptedPrivateKey, sealed) || len(got.AuthorityPeers) != 1 || got.AuthorityPeers[0].URL != peers[0].URL {
+		t.Fatalf("round-trip mismatch: %+v", got)
+	}
+
+	// ReservePendingOp persists exact bytes and blocks concurrent reservation and SaveSigner overwrite.
+	op1Bytes := []byte{0x01, 0x02, 0x03, 0x04}
+	if err := store.ReservePendingOp(ctx, netID, 1, 0, controlplane.PendingOp{
+		Incarnation: 1,
+		Seq:         1,
+		OpHash:      opHash1,
+		Op:          op1Bytes,
+		CreatedAt:   now,
+	}); err != nil {
+		t.Fatalf("ReservePendingOp: %v", err)
+	}
+
+	got, err = store.GetSigner(ctx, netID)
+	if err != nil {
+		t.Fatalf("GetSigner with pending: %v", err)
+	}
+	if got.PendingOp == nil || got.PendingOp.Seq != 1 || got.PendingOp.OpHash != opHash1 || !bytes.Equal(got.PendingOp.Op, op1Bytes) {
+		t.Fatalf("unexpected pending op: %+v", got.PendingOp)
+	}
+
+	if err := store.ReservePendingOp(ctx, netID, 1, 0, controlplane.PendingOp{
+		Incarnation: 1,
+		Seq:         1,
+		OpHash:      opHash2,
+		Op:          []byte{0x09},
+		CreatedAt:   now,
+	}); !errors.Is(err, controlplane.ErrPendingOpExists) {
+		t.Fatalf("second ReservePendingOp: got %v, want ErrPendingOpExists", err)
+	}
+
+	if err := store.SaveSigner(ctx, controlplane.SignerState{
+		NetworkID:           netID,
+		KeyID:               keyID,
+		KeyRole:             "admin",
+		Incarnation:         1,
+		EncryptedPrivateKey: sealed,
+		AuthorityPeers:      peers,
+		UpdatedAt:           now.Add(time.Second),
+	}); !errors.Is(err, controlplane.ErrPendingOpExists) {
+		t.Fatalf("SaveSigner while pending: got %v, want ErrPendingOpExists", err)
+	}
+
+	// CommitPendingOp rejects mismatched hash, then commits matching op.
+	if err := store.CommitPendingOp(ctx, netID, 1, 1, opHash2, now.Add(time.Second)); !errors.Is(err, controlplane.ErrChainConflict) {
+		t.Fatalf("CommitPendingOp wrong hash: got %v, want ErrChainConflict", err)
+	}
+	if err := store.CommitPendingOp(ctx, netID, 1, 1, opHash1, now.Add(time.Second)); err != nil {
+		t.Fatalf("CommitPendingOp: %v", err)
+	}
+
+	got, err = store.GetSigner(ctx, netID)
+	if err != nil {
+		t.Fatalf("GetSigner after commit: %v", err)
+	}
+	if got.LastSeq != 1 || got.PrevOpHash != opHash1 || got.PendingOp != nil {
+		t.Fatalf("unexpected state after commit: %+v", got)
+	}
+
+	// Reserve and ClearPendingOp leaves chain head untouched.
+	if err := store.ReservePendingOp(ctx, netID, 1, 1, controlplane.PendingOp{
+		Incarnation: 1,
+		Seq:         2,
+		OpHash:      opHash2,
+		Op:          []byte{0x0a},
+		CreatedAt:   now.Add(2 * time.Second),
+	}); err != nil {
+		t.Fatalf("ReservePendingOp seq 2: %v", err)
+	}
+	if err := store.ClearPendingOp(ctx, netID, 1, 2, opHash2, now.Add(3*time.Second)); err != nil {
+		t.Fatalf("ClearPendingOp: %v", err)
+	}
+	got, err = store.GetSigner(ctx, netID)
+	if err != nil {
+		t.Fatalf("GetSigner after clear: %v", err)
+	}
+	if got.LastSeq != 1 || got.PrevOpHash != opHash1 || got.PendingOp != nil {
+		t.Fatalf("unexpected state after clear: %+v", got)
+	}
+
+	// UpdateChainHead advances monotonically with optimistic expectedLastSeq check.
+	if err := store.UpdateChainHead(ctx, netID, 1, 0, 2, opHash2, now.Add(4*time.Second)); !errors.Is(err, controlplane.ErrChainConflict) {
+		t.Fatalf("UpdateChainHead stale seq: got %v, want ErrChainConflict", err)
+	}
+	if err := store.UpdateChainHead(ctx, netID, 1, 1, 2, opHash2, now.Add(4*time.Second)); err != nil {
+		t.Fatalf("UpdateChainHead: %v", err)
+	}
+
+	// StartNewIncarnation rejects non-increasing incarnation, then resets head and clears pending op.
+	if err := store.ReservePendingOp(ctx, netID, 1, 2, controlplane.PendingOp{
+		Incarnation: 1,
+		Seq:         3,
+		OpHash:      strings.Repeat("cc", 32),
+		Op:          []byte{0x0b},
+		CreatedAt:   now.Add(5 * time.Second),
+	}); err != nil {
+		t.Fatalf("ReservePendingOp seq 3: %v", err)
+	}
+	if err := store.StartNewIncarnation(ctx, netID, 1, now.Add(6*time.Second)); !errors.Is(err, controlplane.ErrChainConflict) {
+		t.Fatalf("StartNewIncarnation non-increasing: got %v, want ErrChainConflict", err)
+	}
+	if err := store.StartNewIncarnation(ctx, netID, 2, now.Add(6*time.Second)); err != nil {
+		t.Fatalf("StartNewIncarnation: %v", err)
+	}
+	got, err = store.GetSigner(ctx, netID)
+	if err != nil {
+		t.Fatalf("GetSigner after new incarnation: %v", err)
+	}
+	if got.Incarnation != 2 || got.LastSeq != 0 || got.PrevOpHash != "" || got.PendingOp != nil {
+		t.Fatalf("unexpected state after new incarnation: %+v", got)
+	}
+}

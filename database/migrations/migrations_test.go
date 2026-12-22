@@ -153,4 +153,33 @@ func TestMigrationsRunAndAuditLogsAreAppendOnly(t *testing.T) {
 	); err == nil {
 		t.Fatal("expected second active/draining seat lease for same seat_idx to fail")
 	}
+
+	// network_signer_pending_ops enforces uniqueness, bounds, and hash length.
+	if _, err := db.Exec(ctx,
+		`insert into network_signer_pending_ops (network_id, incarnation, seq, op_hash, op_bytes, created_at)
+		 values (?, ?, ?, ?, ?, ?)`,
+		netID, 1, 2, opHash, []byte{0xa0}, now,
+	); err != nil {
+		t.Fatalf("insert valid network_signer_pending_ops failed: %v", err)
+	}
+	if _, err := db.Exec(ctx,
+		`insert into network_signer_pending_ops (network_id, incarnation, seq, op_hash, op_bytes, created_at)
+		 values (?, ?, ?, ?, ?, ?)`,
+		netID, 1, 3, opHash, []byte{0xa1}, now,
+	); err == nil {
+		t.Fatal("expected duplicate pending op for same network_id to fail")
+	}
+	if _, err := db.Exec(ctx, "delete from network_signers where network_id = ?", netID); err != nil {
+		t.Fatalf("delete network_signers failed: %v", err)
+	}
+	type cntRow struct {
+		Cnt int `db:"cnt"`
+	}
+	remaining, err := db.SelectOne[cntRow](ctx, "select count(*) as cnt from network_signer_pending_ops where network_id = ?", netID)
+	if err != nil {
+		t.Fatalf("count pending ops after cascade delete: %v", err)
+	}
+	if remaining.Cnt != 0 {
+		t.Fatalf("expected cascade delete of pending op, got %d remaining", remaining.Cnt)
+	}
 }
