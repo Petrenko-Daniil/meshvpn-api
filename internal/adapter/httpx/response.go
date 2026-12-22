@@ -116,6 +116,11 @@ func Error(r *web.Request, err error) *web.Response {
 			Code:    "conflict",
 			Message: "Resource conflict.",
 		})
+	case errors.Is(err, domain.ErrUnavailable):
+		return JSON(http.StatusServiceUnavailable, APIError{
+			Code:    "service_unavailable",
+			Message: "Service temporarily unavailable.",
+		})
 	default:
 		return web.Fail(err)
 	}

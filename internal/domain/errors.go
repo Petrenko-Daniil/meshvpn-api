@@ -20,6 +20,8 @@ var (
 	ErrConflict = errors.New("conflict")
 	// ErrInvalidInput indicates invalid caller input.
 	ErrInvalidInput = errors.New("invalid input")
+	// ErrUnavailable indicates a required upstream dependency is unavailable or unconfigured.
+	ErrUnavailable = errors.New("service unavailable")
 )
 
 // ValidationError describes a single invalid input field.

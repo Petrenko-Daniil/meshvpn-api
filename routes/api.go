@@ -10,6 +10,7 @@ import (
 	authhandler "meshvpn.local/admin-api/handlers/auth"
 	"meshvpn.local/admin-api/handlers/health"
 	"meshvpn.local/admin-api/handlers/networks"
+	"meshvpn.local/admin-api/handlers/seats"
 	"meshvpn.local/admin-api/handlers/servers"
 	"meshvpn.local/admin-api/internal/adapter/httpx"
 	"meshvpn.local/admin-api/internal/domain/authz"
@@ -45,6 +46,12 @@ func RegisterAPI(declared *[]httpx.RouteAccess) func(route *routing.Router, cfg 
 		r.Protected(http.MethodGet, "/networks", authz.PermNetworksList, networks.Index).Name("networks.index")
 		r.NetworkProtected(http.MethodGet, "/networks/{networkId}/servers", "networkId", authz.PermServersRead, servers.Index).Name("servers.index")
 		r.NetworkProtected(http.MethodGet, "/networks/{networkId}/servers/{serverId}", "networkId", authz.PermServersRead, servers.Show).Name("servers.show")
+
+		// Resources listing and delegated res:lease seat management.
+		r.NetworkProtected(http.MethodGet, "/networks/{networkId}/resources", "networkId", authz.PermResourcesRead, seats.ResourcesIndex).Name("resources.index")
+		r.NetworkProtected(http.MethodGet, "/networks/{networkId}/resources/{resourceId}/seats", "networkId", authz.PermSeatsRead, seats.Index).Name("seats.index")
+		r.NetworkProtected(http.MethodPost, "/networks/{networkId}/resources/{resourceId}/seats", "networkId", authz.PermSeatsCreate, seats.Create).Name("seats.create")
+		r.NetworkProtected(http.MethodDelete, "/networks/{networkId}/resources/{resourceId}/seats/{seatId}", "networkId", authz.PermSeatsRevoke, seats.Revoke).Name("seats.revoke")
 
 		// Private broadcast channel authorization (Bearer auth + policy check).
 		r.Protected(http.MethodPost, "/broadcasting/auth", authz.PermRealtimeSubscribe, channels.Authorize).Name("broadcasting.auth")

@@ -1,0 +1,237 @@
+package dbstore
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"go.laravel.com/db"
+
+	"meshvpn.local/admin-api/internal/domain/seats"
+)
+
+// SeatsStore implements domain/seats.Store using go.laravel.com/db.
+type SeatsStore struct{}
+
+type resourceRow struct {
+	ResourceID   string  `db:"resource_id"`
+	Label        string  `db:"label"`
+	Provider     *string `db:"provider"`
+	Kind         string  `db:"kind"`
+	Delivery     string  `db:"delivery"`
+	CapacityMode string  `db:"capacity_mode"`
+	Capacity     *int    `db:"capacity"`
+	ActiveSeats  int     `db:"active_seats"`
+	SourceGen    int64   `db:"source_gen"`
+	ExpireAt     *int64  `db:"expire_at"`
+	Status       string  `db:"status"`
+	TagsJSON     string  `db:"tags_json"`
+	UpdatedAtMs  int64   `db:"updated_at_ms"`
+}
+
+func toDomainResource(r resourceRow) (seats.Resource, error) {
+	tags := []string{}
+	if r.TagsJSON != "" {
+		if err := json.Unmarshal([]byte(r.TagsJSON), &tags); err != nil {
+			return seats.Resource{}, fmt.Errorf("decode tags_json for resource %s: %w", r.ResourceID, err)
+		}
+	}
+	return seats.Resource{
+		ID:           r.ResourceID,
+		Label:        r.Label,
+		Provider:     r.Provider,
+		Kind:         r.Kind,
+		Delivery:     r.Delivery,
+		CapacityMode: r.CapacityMode,
+		Capacity:     r.Capacity,
+		ActiveSeats:  r.ActiveSeats,
+		SourceGen:    r.SourceGen,
+		ExpireAt:     r.ExpireAt,
+		Status:       r.Status,
+		Tags:         tags,
+		UpdatedAt:    r.UpdatedAtMs,
+	}, nil
+}
+
+func (SeatsStore) ListResources(ctx context.Context, networkID string) ([]seats.Resource, error) {
+	rows, err := db.Select[resourceRow](ctx, `
+		select r.resource_id, r.label, r.provider, r.kind, r.delivery,
+		       r.capacity_mode, r.capacity,
+		       (select count(*) from seat_leases s
+		         where s.network_id = r.network_id
+		           and s.resource_id = r.resource_id
+		           and s.state in ('active', 'draining')) as active_seats,
+		       r.source_gen, r.expire_at, r.status, r.tags_json, r.updated_at_ms
+		from resources r
+		where r.network_id = ?
+		order by r.resource_id asc
+	`, networkID)
+	if err != nil {
+		return nil, mapDBError(err)
+	}
+	items := make([]seats.Resource, 0, len(rows))
+	for _, r := range rows {
+		res, err := toDomainResource(r)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, res)
+	}
+	return items, nil
+}
+
+func (SeatsStore) GetResource(ctx context.Context, networkID, resourceID string) (seats.Resource, error) {
+	row, err := db.SelectOne[resourceRow](ctx, `
+		select r.resource_id, r.label, r.provider, r.kind, r.delivery,
+		       r.capacity_mode, r.capacity,
+		       (select count(*) from seat_leases s
+		         where s.network_id = r.network_id
+		           and s.resource_id = r.resource_id
+		           and s.state in ('active', 'draining')) as active_seats,
+		       r.source_gen, r.expire_at, r.status, r.tags_json, r.updated_at_ms
+		from resources r
+		where r.network_id = ? and r.resource_id = ?
+	`, networkID, resourceID)
+	if err != nil {
+		return seats.Resource{}, mapDBError(err)
+	}
+	return toDomainResource(row)
+}
+
+type seatRow struct {
+	SeatID            string  `db:"seat_id"`
+	ResourceID        string  `db:"resource_id"`
+	SeatIdx           int64   `db:"seat_idx"`
+	LeaseEpoch        int64   `db:"lease_epoch"`
+	HolderKind        string  `db:"holder_kind"`
+	HolderID          string  `db:"holder_id"`
+	Slot              *int64  `db:"slot"`
+	State             string  `db:"state"`
+	CooldownUntil     *int64  `db:"cooldown_until"`
+	BeneficiaryUserID *string `db:"beneficiary_user_id"`
+	SourceGen         int64   `db:"source_gen"`
+	NotAfter          *int64  `db:"not_after"`
+	LoanOfEpoch       *int64  `db:"loan_of_epoch"`
+	OpHash            string  `db:"op_hash"`
+	UpdatedAtMs       int64   `db:"updated_at_ms"`
+}
+
+func toDomainSeat(r seatRow) seats.SeatLease {
+	var slot *uint64
+	if r.Slot != nil && *r.Slot >= 0 {
+		v := uint64(*r.Slot)
+		slot = &v
+	}
+	return seats.SeatLease{
+		ID:                r.SeatID,
+		ResourceID:        r.ResourceID,
+		SeatIdx:           uint64(max(r.SeatIdx, 0)),
+		LeaseEpoch:        uint64(max(r.LeaseEpoch, 0)),
+		HolderKind:        r.HolderKind,
+		HolderID:          r.HolderID,
+		Slot:              slot,
+		State:             r.State,
+		CooldownUntil:     r.CooldownUntil,
+		BeneficiaryUserID: r.BeneficiaryUserID,
+		SourceGen:         r.SourceGen,
+		NotAfter:          r.NotAfter,
+		LoanOfEpoch:       r.LoanOfEpoch,
+		UpdatedAt:         r.UpdatedAtMs,
+		OpHash:            r.OpHash,
+	}
+}
+
+const seatSelectColumns = `
+	seat_id, resource_id, seat_idx, lease_epoch, holder_kind, holder_id,
+	slot, state, cooldown_until, beneficiary_user_id, source_gen, not_after,
+	loan_of_epoch, op_hash, updated_at_ms
+`
+
+func (SeatsStore) ListSeats(ctx context.Context, networkID, resourceID string) ([]seats.SeatLease, error) {
+	rows, err := db.Select[seatRow](ctx,
+		"select "+seatSelectColumns+" from seat_leases where network_id = ? and resource_id = ? order by seat_idx asc, lease_epoch asc",
+		networkID, resourceID,
+	)
+	if err != nil {
+		return nil, mapDBError(err)
+	}
+	items := make([]seats.SeatLease, 0, len(rows))
+	for _, r := range rows {
+		items = append(items, toDomainSeat(r))
+	}
+	return items, nil
+}
+
+func (SeatsStore) GetSeat(ctx context.Context, networkID, resourceID, seatID string) (seats.SeatLease, error) {
+	row, err := db.SelectOne[seatRow](ctx,
+		"select "+seatSelectColumns+" from seat_leases where network_id = ? and resource_id = ? and seat_id = ?",
+		networkID, resourceID, seatID,
+	)
+	if err != nil {
+		return seats.SeatLease{}, mapDBError(err)
+	}
+	return toDomainSeat(row), nil
+}
+
+func (SeatsStore) MaxSeatEpoch(ctx context.Context, networkID, resourceID string, seatIdx uint64) (uint64, error) {
+	type maxRow struct {
+		MaxEpoch *int64 `db:"max_epoch"`
+	}
+	row, err := db.SelectOne[maxRow](ctx,
+		"select max(lease_epoch) as max_epoch from seat_leases where network_id = ? and resource_id = ? and seat_idx = ?",
+		networkID, resourceID, int64(seatIdx),
+	)
+	if err != nil {
+		return 0, mapDBError(err)
+	}
+	if row.MaxEpoch == nil || *row.MaxEpoch < 0 {
+		return 0, nil
+	}
+	return uint64(*row.MaxEpoch), nil
+}
+
+func (SeatsStore) SaveSeat(ctx context.Context, networkID string, seat seats.SeatLease) error {
+	now := time.UnixMilli(seat.UpdatedAt).UTC()
+	var slot *int64
+	if seat.Slot != nil {
+		v := int64(*seat.Slot)
+		slot = &v
+	}
+	_, err := db.Table("seat_leases").InsertGetID(ctx, db.Values{
+		"network_id":          networkID,
+		"resource_id":         seat.ResourceID,
+		"seat_id":             seat.ID,
+		"seat_idx":            int64(seat.SeatIdx),
+		"lease_epoch":         int64(seat.LeaseEpoch),
+		"holder_kind":         seat.HolderKind,
+		"holder_id":           seat.HolderID,
+		"slot":                slot,
+		"state":               seat.State,
+		"cooldown_until":      seat.CooldownUntil,
+		"beneficiary_user_id": seat.BeneficiaryUserID,
+		"source_gen":          seat.SourceGen,
+		"not_after":           seat.NotAfter,
+		"loan_of_epoch":       seat.LoanOfEpoch,
+		"op_hash":             seat.OpHash,
+		"updated_at_ms":       seat.UpdatedAt,
+		"created_at":          now,
+		"updated_at":          now,
+	})
+	return mapDBError(err)
+}
+
+func (SeatsStore) MarkSeatReleased(ctx context.Context, networkID, resourceID, seatID string, updatedAt int64) error {
+	now := time.UnixMilli(updatedAt).UTC()
+	res, err := db.Exec(ctx,
+		"update seat_leases set state = ?, updated_at_ms = ?, updated_at = ? where network_id = ? and resource_id = ? and seat_id = ?",
+		seats.SeatStateReleased, updatedAt, now, networkID, resourceID, seatID,
+	)
+	if err != nil {
+		return mapDBError(err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return mapDBError(&db.NotFoundError{})
+	}
+	return nil
+}

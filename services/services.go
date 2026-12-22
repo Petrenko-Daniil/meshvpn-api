@@ -16,6 +16,7 @@ import (
 	"meshvpn.local/admin-api/internal/domain/authz"
 	"meshvpn.local/admin-api/internal/domain/fleet"
 	"meshvpn.local/admin-api/internal/domain/realtime"
+	"meshvpn.local/admin-api/internal/domain/seats"
 )
 
 // Services holds the application's wired domain services and adapters.
@@ -23,12 +24,15 @@ type Services struct {
 	Policy   *authz.Policy
 	Auth     *domainauth.Service
 	Fleet    *fleet.Service
+	Seats    *seats.Service
 	Realtime realtime.Publisher
 }
 
 // New constructs Services from the environment and application container.
 func New(env *config.Env, _ *laravel.App) Services {
 	policy := authz.NewDefaultPolicy()
+	clk := clock.LaravelClock{}
+	authStore := dbstore.AuthStore{}
 
 	sessionTTL := 12 * time.Hour
 	if raw := env.String("OPERATOR_SESSION_TTL", ""); raw != "" {
@@ -42,20 +46,22 @@ func New(env *config.Env, _ *laravel.App) Services {
 
 	authSvc := domainauth.NewService(
 		dbstore.TxRunner{},
-		dbstore.AuthStore{},
+		authStore,
 		hasher.Bcrypt{},
 		ratelimit.NewLoginLimiter(accountPerMin, ipPerMin),
 		policy,
-		clock.LaravelClock{},
+		clk,
 		sessionTTL,
 	)
 
 	fleetSvc := fleet.NewService(dbstore.FleetStore{}, policy)
+	seatsSvc := seats.NewService(dbstore.SeatsStore{}, authStore, nil, policy, clk)
 
 	return Services{
 		Policy:   policy,
 		Auth:     authSvc,
 		Fleet:    fleetSvc,
+		Seats:    seatsSvc,
 		Realtime: broadcaster.ReverbPublisher{},
 	}
 }
