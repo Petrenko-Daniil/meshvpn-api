@@ -420,3 +420,12 @@ func TestRateLimitedLoginWritesNoAuditRow(t *testing.T) {
 		t.Fatalf("rate-limited attempts wrote %d audit rows, want 0", len(store.audits))
 	}
 }
+
+func (m *memStore) DisableOperator(_ context.Context, operatorID int64, disabledAt time.Time) error {
+	op := m.operators[operatorID]
+	if op.DisabledAt == nil {
+		op.DisabledAt = &disabledAt
+		m.operators[operatorID] = op
+	}
+	return nil
+}

@@ -58,6 +58,9 @@ type Store interface {
 	FindOperatorByID(ctx context.Context, id int64) (Operator, error)
 	CreateOperator(ctx context.Context, op *Operator) error
 	UpdateOperatorPasswordHash(ctx context.Context, operatorID int64, passwordHash string, updatedAt time.Time) error
+	// DisableOperator marks operatorID disabled; an already disabled operator
+	// keeps its original timestamp.
+	DisableOperator(ctx context.Context, operatorID int64, disabledAt time.Time) error
 	ListOperatorNetworkGrants(ctx context.Context, operatorID int64) (map[string]authz.Role, error)
 	GetNetworkForOperator(ctx context.Context, operatorID int64, networkID string) (fleet.Network, error)
 	GrantNetworkAccess(ctx context.Context, operatorID int64, networkID string, role authz.Role, createdAt time.Time) error

@@ -92,3 +92,40 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 		})
 	})
 }
+
+// DisableOperator blocks the operator named handle and revokes every device
+// cookie of that operator in the same transaction, so that re-enabling the
+// account does not bring old trusted browsers back. Disabling an already
+// disabled operator revokes the devices again.
+func (s *Service) DisableOperator(ctx context.Context, handle string) (Operator, error) {
+	op, err := s.store.FindOperatorByHandle(ctx, strings.TrimSpace(handle))
+	if err != nil {
+		return Operator{}, err
+	}
+	now := s.clock.NowUTC(ctx)
+	targetType := "operator"
+	targetID := strconv.FormatInt(op.ID, 10)
+	err = s.tx.InTx(ctx, func(txCtx context.Context) error {
+		if err := s.store.DisableOperator(txCtx, op.ID, now); err != nil {
+			return err
+		}
+		if err := s.store.RevokeOperatorDevices(txCtx, op.ID, now); err != nil {
+			return err
+		}
+		return s.store.AppendAudit(txCtx, audit.Entry{
+			OccurredAt:  now,
+			ActorHandle: "cli",
+			Action:      "operator.disabled",
+			Outcome:     audit.OutcomeSuccess,
+			TargetType:  &targetType,
+			TargetID:    &targetID,
+		})
+	})
+	if err != nil {
+		return Operator{}, err
+	}
+	if op.DisabledAt == nil {
+		op.DisabledAt = &now
+	}
+	return op, nil
+}

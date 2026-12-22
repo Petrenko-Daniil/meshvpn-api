@@ -22,7 +22,17 @@ description each and will grow with the API.
 its hash is stored, at most 10 per operator. A browser that presents it has its
 own login rate limit, so strangers guessing a handle cannot lock the operator
 out. It never replaces the password, and the block list and per-address limit
-still apply.
+still apply. Changing an operator's password or running
+`operator:disable --handle=<handle>` revokes all of that operator's records.
+
+The cookie is `SameSite=Strict`, `Secure` and `HttpOnly`, and the API never
+allows credentialed CORS. A web UI on **another origin** (including another
+subdomain or port) therefore neither stores nor sends it: login still works,
+but that operator has no protection from a stranger-induced lockout, and each
+login adds an unused record that can push older real browsers out of the limit
+of 10. To get the protection, serve the UI and the API from the same origin,
+for example with a reverse proxy that routes `/api/` to this service. The
+cookie settings are deliberately not relaxed.
 
 **Secret path prefix (optional).** `ACCESS_PATH_PREFIX=/q7f3k9` serves the whole
 API, including `/up`, only under that prefix; every other request gets a plain

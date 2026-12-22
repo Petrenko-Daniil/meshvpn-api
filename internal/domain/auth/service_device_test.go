@@ -279,3 +279,22 @@ func TestDeviceLoginDoesNotRefillSharedBucket(t *testing.T) {
 func (m *memStore) PruneOperatorDevices(context.Context, int64, time.Time, int) error {
 	return nil // covered against the real store
 }
+
+func TestDisableOperatorRevokesOnlyItsDevices(t *testing.T) {
+	f := newDeviceFixture(t)
+	owner, _ := f.login("owner", "correct-horse-battery", "")
+	other, _ := f.login("other", "correct-horse-battery", "")
+
+	if _, err := f.svc.DisableOperator(context.Background(), "owner"); err != nil {
+		t.Fatal(err)
+	}
+	if f.store.devices[auth.HashToken(owner.DeviceToken)].RevokedAt == nil {
+		t.Fatal("disabled operator kept a live device")
+	}
+	if f.store.devices[auth.HashToken(other.DeviceToken)].RevokedAt != nil {
+		t.Fatal("another operator's device was revoked")
+	}
+	if _, err := f.svc.DisableOperator(context.Background(), "nobody"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("unknown handle: %v", err)
+	}
+}

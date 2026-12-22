@@ -94,6 +94,15 @@ func (AuthStore) UpdateOperatorPasswordHash(ctx context.Context, operatorID int6
 	return mapDBError(err)
 }
 
+// DisableOperator sets disabled_at unless the operator is already disabled.
+func (AuthStore) DisableOperator(ctx context.Context, operatorID int64, disabledAt time.Time) error {
+	_, err := db.Exec(ctx,
+		"update operators set disabled_at = ?, updated_at = ? where id = ? and disabled_at is null",
+		disabledAt.UTC(), disabledAt.UTC(), operatorID,
+	)
+	return mapDBError(err)
+}
+
 // ListOperatorNetworkGrants returns the network-to-role grants for operatorID.
 func (AuthStore) ListOperatorNetworkGrants(ctx context.Context, operatorID int64) (map[string]authz.Role, error) {
 	type grantRow struct {

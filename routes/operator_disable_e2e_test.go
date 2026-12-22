@@ -1,0 +1,58 @@
+package routes_test
+
+import (
+	"net/http"
+	"testing"
+
+	"go.laravel.com/db"
+
+	authhandler "meshvpn.local/admin-api/handlers/auth"
+	"meshvpn.local/admin-api/internal/adapter/dbstore"
+	"meshvpn.local/admin-api/internal/domain/auth"
+)
+
+func TestOperatorDisableCommandRevokesDeviceRecords(t *testing.T) {
+	client := newDeviceClient(t, nil)
+	ctx := client.Context()
+	first := client.NewBrowser().WithIP("192.0.2.70").PostJSON("/api/v1/auth/login", loginBody(devPassword)).AssertStatus(200)
+	c := setCookie(first.Header, authhandler.DeviceCookieName)
+
+	client.Command("operator:disable --handle=" + devHandle).AssertSuccessful()
+
+	dev, err := dbstore.AuthStore{}.FindDeviceByTokenHash(ctx, auth.HashToken(c.Value))
+	if err != nil || dev.RevokedAt == nil {
+		t.Fatalf("device not revoked by disable: %+v, %v", dev, err)
+	}
+	client.AssertDatabaseHas("audit_logs", db.Values{"action": "operator.disabled"})
+	client.NewBrowser().WithIP("192.0.2.70").WithCookie(c.Name, c.Value).
+		PostJSON("/api/v1/auth/login", loginBody(devPassword)).AssertStatus(401)
+
+	// Re-enabling the account must not bring the old browser back.
+	if _, err := db.Exec(ctx, "update operators set disabled_at = null"); err != nil {
+		t.Fatal(err)
+	}
+	res := client.NewBrowser().WithIP("192.0.2.71").WithCookie(c.Name, c.Value).
+		PostJSON("/api/v1/auth/login", loginBody(devPassword)).AssertStatus(200)
+	if setCookie(res.Header, c.Name) == nil {
+		t.Fatal("revoked device was treated as known")
+	}
+}
+
+// A UI on another origin gets no credentialed CORS, so its browser neither
+// stores nor sends the device cookie. See README, "Access hardening".
+func TestCrossOriginResponsesNeverAllowCredentials(t *testing.T) {
+	client := newDeviceClient(t, nil)
+	other := client.NewBrowser().WithHeader("Origin", "https://ui.example.com")
+	res := other.PostJSON("/api/v1/auth/login", loginBody(devPassword)).AssertStatus(200)
+	preflightReq, err := http.NewRequest(http.MethodOptions, "/api/v1/auth/login", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preflightReq.Header.Set("Access-Control-Request-Method", "POST")
+	preflight := other.Do(preflightReq)
+	for _, h := range []http.Header{res.Header, preflight.Header} {
+		if got := h.Get("Access-Control-Allow-Credentials"); got != "" {
+			t.Fatalf("Access-Control-Allow-Credentials = %q", got)
+		}
+	}
+}
