@@ -42,6 +42,7 @@ type ImportSigner struct {
 	lastSeq     uint64
 	prevOpHash  string
 	keyStdin    bool
+	rotate      bool
 
 	// Stdin overrides os.Stdin in tests when reading a piped private key seed.
 	Stdin io.Reader
@@ -60,6 +61,7 @@ func (cmd *ImportSigner) Flags(flags *flag.FlagSet) {
 	flags.Uint64Var(&cmd.lastSeq, "last-seq", 0, "Last committed author sequence number (default 0)")
 	flags.StringVar(&cmd.prevOpHash, "prev-op-hash", "", "64 lowercase hex hash of last-seq op (required iff --last-seq > 0)")
 	flags.BoolVar(&cmd.keyStdin, "key-stdin", false, "Read the 32-byte Ed25519 private key seed (64 hex chars) from stdin")
+	flags.BoolVar(&cmd.rotate, "rotate", false, "Explicitly replace an existing signer row (fails if state changed or an op is pending)")
 }
 
 func (cmd *ImportSigner) Run(ctx context.Context, c *console.Console) error {
@@ -132,6 +134,18 @@ func (cmd *ImportSigner) Run(ctx context.Context, c *console.Console) error {
 		return err
 	}
 
+	store := dbstore.SignerStore{}
+	var existing controlplane.SignerState
+	if cmd.rotate {
+		existing, err = store.GetSigner(ctx, netHex)
+		if err != nil {
+			return err
+		}
+		if existing.PendingOp != nil {
+			return controlplane.ErrPendingOpExists
+		}
+	}
+
 	authClient, err := authorityclient.New(authorityclient.Config{
 		ClientKey: priv,
 		Peers:     clientPeers,
@@ -169,8 +183,14 @@ func (cmd *ImportSigner) Run(ctx context.Context, c *console.Console) error {
 		CreatedAt:           now,
 		UpdatedAt:           now,
 	}
-	if err := (dbstore.SignerStore{}).SaveSigner(ctx, st); err != nil {
-		return err
+	if cmd.rotate {
+		if err := store.ReplaceSigner(ctx, existing, st); err != nil {
+			return err
+		}
+	} else {
+		if err := store.SaveSigner(ctx, st); err != nil {
+			return err
+		}
 	}
 
 	c.Successf(

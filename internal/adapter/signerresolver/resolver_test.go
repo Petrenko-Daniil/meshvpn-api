@@ -136,6 +136,7 @@ func TestResolverPoliciesAndFailClosed(t *testing.T) {
 	usersWriteKey := testKey(t, 3)
 	noLeaseKey := testKey(t, 4)
 	authKey := testKey(t, 5)
+	ownLeaseKey := testKey(t, 6)
 	kek := bytes.Repeat([]byte{0x77}, 32)
 	kekHex := hex.EncodeToString(kek)
 
@@ -196,6 +197,12 @@ func TestResolverPoliciesAndFailClosed(t *testing.T) {
 		Kind:    chain.KindAddKey,
 		Key:     keyDef(noLeaseKey, chain.RoleAdmin, 0, "res:policy"),
 		Created: nowHLC.Uint64() + 3,
+	})
+	addAUM(&chain.AUM{
+		Version: 1,
+		Kind:    chain.KindAddKey,
+		Key:     keyDef(ownLeaseKey, chain.RoleService, 0, "res:lease@own"),
+		Created: nowHLC.Uint64() + 4,
 	})
 
 	syncStore := sync.NewMemStore()
@@ -264,6 +271,7 @@ func TestResolverPoliciesAndFailClosed(t *testing.T) {
 	rootKID, rootSealed := seal(rootKey)
 	uwKID, uwSealed := seal(usersWriteKey)
 	nlKID, nlSealed := seal(noLeaseKey)
+	ownKID, ownSealed := seal(ownLeaseKey)
 
 	// Missing master key fails closed.
 	store := &memStore{states: map[string]controlplane.SignerState{
@@ -316,6 +324,14 @@ func TestResolverPoliciesAndFailClosed(t *testing.T) {
 			wantErr: signing.ErrMissingScope,
 		},
 		{
+			name: "res:lease@own only rejected fail closed",
+			state: controlplane.SignerState{
+				NetworkID: netHex, KeyID: ownKID, KeyRole: "service", Incarnation: 1,
+				EncryptedPrivateKey: ownSealed, AuthorityPeers: peers,
+			},
+			wantErr: signing.ErrMissingScope,
+		},
+		{
 			name: "stored role mismatch",
 			state: controlplane.SignerState{
 				NetworkID: netHex, KeyID: svcKID, KeyRole: "admin", Incarnation: 1,
@@ -359,5 +375,252 @@ func TestResolverPoliciesAndFailClosed(t *testing.T) {
 	}
 	if sub1 != sub2 {
 		t.Fatal("expected cached Submitter instance to be reused")
+	}
+}
+
+type mutableClock struct {
+	mu  gosync.Mutex
+	now time.Time
+}
+
+func (c *mutableClock) NowUTC(context.Context) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *mutableClock) Set(t time.Time) {
+	c.mu.Lock()
+	c.now = t
+	c.mu.Unlock()
+}
+
+func TestResolverRevalidatesCachedSubmitter(t *testing.T) {
+	rootKey := testKey(t, 11)
+	rescopeKey := testKey(t, 12)
+	revokeKey := testKey(t, 13)
+	expKey := testKey(t, 14)
+	authKey := testKey(t, 15)
+	kek := bytes.Repeat([]byte{0x88}, 32)
+	kekHex := hex.EncodeToString(kek)
+
+	baseTime := time.Now().UTC().Truncate(time.Millisecond)
+	nowMs := baseTime.UnixMilli()
+	nowHLC := hlc.New(nowMs, 0)
+	clk := &mutableClock{now: baseTime}
+
+	c := chain.New()
+	syncStore := sync.NewMemStore()
+	var prev chain.Hash
+	var seq uint64 = 1
+	appendAUM := func(a *chain.AUM) chain.Hash {
+		t.Helper()
+		if prev != (chain.Hash{}) {
+			a.Prev = prev[:]
+		}
+		a.Version = 1
+		a.Created = nowHLC.Uint64() + seq
+		seq++
+		if err := a.Sign(rootKey); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := a.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Add(raw); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := syncStore.AddAUMsAtomic([][]byte{raw}); err != nil {
+			t.Fatal(err)
+		}
+		h, err := a.Hash()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prev = h
+		return h
+	}
+	keyDef := func(k meshcrypto.PrivateKey, role uint8, weight uint16, scopes ...string) *chain.KeyDef {
+		pub := k.Public()
+		return &chain.KeyDef{Type: chain.KeyTypeEd25519, Public: pub[:], Role: role, Weight: weight, Scopes: scopes}
+	}
+
+	netID := appendAUM(&chain.AUM{
+		Kind:   chain.KindGenesis,
+		Key:    keyDef(rootKey, chain.RoleRoot, 100, chain.ScopeChain, "res:write", "users:write"),
+		Params: &chain.Params{NetworkName: "revalidate-net", ChainThreshold: 100},
+	})
+	appendAUM(&chain.AUM{
+		Kind: chain.KindAddKey,
+		Key:  keyDef(rescopeKey, chain.RoleService, 0, "res:lease"),
+	})
+	appendAUM(&chain.AUM{
+		Kind: chain.KindAddKey,
+		Key:  keyDef(revokeKey, chain.RoleService, 0, "res:lease"),
+	})
+	expDef := keyDef(expKey, chain.RoleService, 0, "res:lease")
+	expDef.NotAfter = hlc.New(nowMs+60_000, 0).Uint64()
+	appendAUM(&chain.AUM{
+		Kind: chain.KindAddKey,
+		Key:  expDef,
+	})
+
+	var authID [32]byte
+	authPub := authKey.Public()
+	nid, err := creds.NodeID(authPub[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(authID[:], nid)
+	authority := sync.NewAuthority(sync.AuthorityConfig{
+		NetworkID:   netID,
+		AuthorityID: authID,
+		Store:       syncStore,
+		Clock:       fixedSyncClock(nowMs),
+	})
+
+	authSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		caller := sync.Caller{Role: sync.CallerAdmin, ID: "test"}
+		var res sync.RawResult
+		switch r.URL.Path {
+		case sync.PathSyncDigest:
+			res = authority.HandleSyncDigestRawResult(caller, body)
+		case sync.PathSyncOps:
+			res = authority.HandleSyncOpsRawResult(caller, body)
+		case sync.PathSubmitOp:
+			res = authority.HandleSubmitOpRawResult(caller, body)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/cbor")
+		w.WriteHeader(res.Status)
+		_, _ = w.Write(res.Body)
+	}))
+	authSrv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+		ClientAuth:   tls.RequireAnyClientCert,
+		Certificates: []tls.Certificate{selfSignedServerCert(t, authKey)},
+	}
+	authSrv.StartTLS()
+	t.Cleanup(authSrv.Close)
+
+	netHex := hex.EncodeToString(netID[:])
+	peers := []controlplane.AuthorityPeer{{
+		URL:     authSrv.URL,
+		SignKey: authKey.Public().String(),
+		Enabled: true,
+	}}
+	seal := func(priv meshcrypto.PrivateKey) (chain.KeyID, string, []byte) {
+		pub := priv.Public()
+		kid := chain.KeyIDOf(chain.KeyTypeEd25519, pub[:])
+		sealed, err := controlplane.SealPrivateKey(kek, rand.Reader, netID, kid, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return kid, hex.EncodeToString(kid[:]), sealed
+	}
+	rescopeKID, rescopeKIDHex, rescopeSealed := seal(rescopeKey)
+	revokeKID, revokeKIDHex, revokeSealed := seal(revokeKey)
+	_, expKIDHex, expSealed := seal(expKey)
+
+	store := &memStore{states: make(map[string]controlplane.SignerState)}
+	res := signerresolver.New(kekHex, store, clk)
+	t.Cleanup(res.Close)
+	ctx := context.Background()
+
+	// 1. Re-scoping a cached key to res:lease@own fails closed.
+	_ = store.SaveSigner(ctx, controlplane.SignerState{
+		NetworkID: netHex, KeyID: rescopeKIDHex, KeyRole: "service", Incarnation: 1,
+		EncryptedPrivateKey: rescopeSealed, AuthorityPeers: peers,
+	})
+	sub1, err := res.Resolve(ctx, netHex)
+	if err != nil {
+		t.Fatalf("Resolve rescopeKey initial: %v", err)
+	}
+	// Benign chain advance keeps key valid and refreshes the cached submitter.
+	appendAUM(&chain.AUM{Kind: chain.KindNoOp})
+	sub2, err := res.Resolve(ctx, netHex)
+	if err != nil {
+		t.Fatalf("Resolve rescopeKey after noop: %v", err)
+	}
+	if sub2 == sub1 {
+		t.Fatal("expected refreshed Submitter after chain head advance")
+	}
+	// Changing stored KeyRole invalidates the cached submitter immediately.
+	_ = store.SaveSigner(ctx, controlplane.SignerState{
+		NetworkID: netHex, KeyID: rescopeKIDHex, KeyRole: "admin", Incarnation: 1,
+		EncryptedPrivateKey: rescopeSealed, AuthorityPeers: peers,
+	})
+	if _, err := res.Resolve(ctx, netHex); !errors.Is(err, domain.ErrUnavailable) || !errors.Is(err, signerresolver.ErrRoleMismatch) {
+		t.Fatalf("Resolve after role change: got %v, want ErrUnavailable + ErrRoleMismatch", err)
+	}
+	// Restore role and re-cache, then narrow scope to res:lease@own on chain.
+	_ = store.SaveSigner(ctx, controlplane.SignerState{
+		NetworkID: netHex, KeyID: rescopeKIDHex, KeyRole: "service", Incarnation: 1,
+		EncryptedPrivateKey: rescopeSealed, AuthorityPeers: peers,
+	})
+	if _, err := res.Resolve(ctx, netHex); err != nil {
+		t.Fatalf("Resolve rescopeKey restored: %v", err)
+	}
+	appendAUM(&chain.AUM{
+		Kind:   chain.KindUpdateKey,
+		KeyID:  rescopeKID[:],
+		Update: &chain.KeyUpdate{Weight: 0, Scopes: []string{"res:lease@own"}},
+	})
+	if _, err := res.Resolve(ctx, netHex); !errors.Is(err, domain.ErrUnavailable) || !errors.Is(err, signing.ErrMissingScope) {
+		t.Fatalf("Resolve after re-scope to @own: got %v, want ErrUnavailable + ErrMissingScope", err)
+	}
+	// Re-scoping to include users:write fails closed with ErrForbiddenScope.
+	appendAUM(&chain.AUM{
+		Kind:   chain.KindUpdateKey,
+		KeyID:  rescopeKID[:],
+		Update: &chain.KeyUpdate{Weight: 0, Scopes: []string{"res:lease", "users:write"}},
+	})
+	if _, err := res.Resolve(ctx, netHex); !errors.Is(err, domain.ErrUnavailable) || !errors.Is(err, signing.ErrForbiddenScope) {
+		t.Fatalf("Resolve after re-scope with users:write: got %v, want ErrUnavailable + ErrForbiddenScope", err)
+	}
+
+	// 2. Revoking a cached key fails closed with ErrKeyRevoked.
+	_ = store.SaveSigner(ctx, controlplane.SignerState{
+		NetworkID: netHex, KeyID: revokeKIDHex, KeyRole: "service", Incarnation: 1,
+		EncryptedPrivateKey: revokeSealed, AuthorityPeers: peers,
+	})
+	if _, err := res.Resolve(ctx, netHex); err != nil {
+		t.Fatalf("Resolve revokeKey initial: %v", err)
+	}
+	appendAUM(&chain.AUM{
+		Kind:   chain.KindRemoveKey,
+		KeyID:  revokeKID[:],
+		Revoke: &chain.RevokeSpec{Mode: chain.RevokeForward},
+	})
+	if _, err := res.Resolve(ctx, netHex); !errors.Is(err, domain.ErrUnavailable) || !errors.Is(err, signing.ErrKeyRevoked) {
+		t.Fatalf("Resolve after revoke: got %v, want ErrUnavailable + ErrKeyRevoked", err)
+	}
+
+	// 3. Cached key past NotAfter fails closed even without a chain head change.
+	_ = store.SaveSigner(ctx, controlplane.SignerState{
+		NetworkID: netHex, KeyID: expKIDHex, KeyRole: "service", Incarnation: 1,
+		EncryptedPrivateKey: expSealed, AuthorityPeers: peers,
+	})
+	if _, err := res.Resolve(ctx, netHex); err != nil {
+		t.Fatalf("Resolve expKey initial: %v", err)
+	}
+	clk.Set(baseTime.Add(2 * time.Minute))
+	if _, err := res.Resolve(ctx, netHex); !errors.Is(err, domain.ErrUnavailable) || !errors.Is(err, signing.ErrKeyExpired) {
+		t.Fatalf("Resolve after expiration: got %v, want ErrUnavailable + ErrKeyExpired", err)
+	}
+
+	// 4. Unreachable authority fails closed instead of returning a cached submitter.
+	clk.Set(baseTime)
+	if _, err := res.Resolve(ctx, netHex); err != nil {
+		t.Fatalf("Resolve expKey before shutdown: %v", err)
+	}
+	authSrv.Close()
+	if _, err := res.Resolve(ctx, netHex); !errors.Is(err, domain.ErrUnavailable) {
+		t.Fatalf("Resolve after authority shutdown: got %v, want ErrUnavailable", err)
 	}
 }

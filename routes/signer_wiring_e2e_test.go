@@ -435,6 +435,11 @@ func TestSeatsRuntimeWiringEndToEnd(t *testing.T) {
 		"--network", netIDHex, "--role", "service", "--peers", peersJSON, "--key-stdin"); err != nil {
 		t.Fatalf("import valid delegated key: %v", err)
 	}
+	// Repeated import without --rotate fails closed without replacing the row.
+	if err := runImportSigner(t, client, svcSeedHex,
+		"--network", netIDHex, "--role", "service", "--peers", peersJSON, "--key-stdin"); !errors.Is(err, controlplane.ErrChainConflict) {
+		t.Fatalf("repeated import without --rotate: got %v, want ErrChainConflict", err)
+	}
 	_ = kekHex
 
 	// Stored private key must be sealed (never plaintext seed).
@@ -564,5 +569,17 @@ func TestSeatsRuntimeWiringEndToEnd(t *testing.T) {
 	gw2, err := compile.GatewaySeats(st2, sp2, snaps, nowSec)
 	if err != nil || len(gw2) != 0 {
 		t.Fatalf("expected 0 delivered gateway seats after revoke, got %+v err=%v", gw2, err)
+	}
+
+	// Explicit --rotate refuses cursor regression for the same (key_id, incarnation).
+	if err := runImportSigner(t, restarted, svcSeedHex,
+		"--network", netIDHex, "--role", "service", "--peers", peersJSON, "--key-stdin", "--rotate"); !errors.Is(err, controlplane.ErrChainConflict) {
+		t.Fatalf("rotate with regressed cursor: got %v, want ErrChainConflict", err)
+	}
+	// Explicit --rotate with matching cursor succeeds.
+	if err := runImportSigner(t, restarted, svcSeedHex,
+		"--network", netIDHex, "--role", "service", "--peers", peersJSON, "--key-stdin", "--rotate",
+		"--last-seq", "2", "--prev-op-hash", storedAfter.PrevOpHash); err != nil {
+		t.Fatalf("rotate with current cursor: %v", err)
 	}
 }

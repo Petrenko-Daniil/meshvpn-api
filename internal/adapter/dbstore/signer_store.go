@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"go.laravel.com/db"
@@ -113,34 +114,46 @@ func (SignerStore) GetSigner(ctx context.Context, networkID string) (controlplan
 	}, nil
 }
 
-func (SignerStore) SaveSigner(ctx context.Context, st controlplane.SignerState) error {
+func prepareSignerWrite(st controlplane.SignerState) (peersJSON string, created, now time.Time, err error) {
 	if st.KeyRole != "admin" && st.KeyRole != "service" {
-		return fmt.Errorf("%w: invalid key_role %q", controlplane.ErrChainConflict, st.KeyRole)
+		return "", time.Time{}, time.Time{}, fmt.Errorf("%w: invalid key_role %q", controlplane.ErrChainConflict, st.KeyRole)
 	}
 	if st.Incarnation < 1 || st.Incarnation > math.MaxInt64 {
-		return fmt.Errorf("%w: invalid incarnation %d", controlplane.ErrChainConflict, st.Incarnation)
+		return "", time.Time{}, time.Time{}, fmt.Errorf("%w: invalid incarnation %d", controlplane.ErrChainConflict, st.Incarnation)
 	}
 	if st.LastSeq > math.MaxInt64 {
-		return fmt.Errorf("%w: last_seq exceeds int64", controlplane.ErrChainConflict)
+		return "", time.Time{}, time.Time{}, fmt.Errorf("%w: last_seq exceeds int64", controlplane.ErrChainConflict)
 	}
 	if (st.LastSeq == 0) != (st.PrevOpHash == "") || (st.LastSeq > 0 && len(st.PrevOpHash) != 64) {
-		return controlplane.ErrInvalidChainHead
+		return "", time.Time{}, time.Time{}, controlplane.ErrInvalidChainHead
 	}
 	peers := st.AuthorityPeers
 	if peers == nil {
 		peers = []controlplane.AuthorityPeer{}
 	}
-	peersJSON, err := json.Marshal(peers)
+	rawPeers, err := json.Marshal(peers)
 	if err != nil {
-		return fmt.Errorf("encode authority_peers_json: %w", err)
+		return "", time.Time{}, time.Time{}, fmt.Errorf("encode authority_peers_json: %w", err)
 	}
-	now := st.UpdatedAt.UTC()
+	now = st.UpdatedAt.UTC()
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	created := st.CreatedAt.UTC()
+	created = st.CreatedAt.UTC()
 	if created.IsZero() {
 		created = now
+	}
+	return string(rawPeers), created, now, nil
+}
+
+// SaveSigner inserts a new signer row for st.NetworkID. It refuses to overwrite
+// an existing signer row (returning controlplane.ErrPendingOpExists if an op is
+// pending, or controlplane.ErrChainConflict otherwise). Use ReplaceSigner for
+// explicit conditional rotation.
+func (SignerStore) SaveSigner(ctx context.Context, st controlplane.SignerState) error {
+	peersJSON, created, now, err := prepareSignerWrite(st)
+	if err != nil {
+		return err
 	}
 
 	return db.Transaction(ctx, func(txCtx context.Context) error {
@@ -162,10 +175,13 @@ func (SignerStore) SaveSigner(ctx context.Context, st controlplane.SignerState) 
 				int64(st.LastSeq),
 				st.PrevOpHash,
 				bytes.Clone(st.EncryptedPrivateKey),
-				string(peersJSON),
+				peersJSON,
 				created,
 				now,
 			); err != nil {
+				if db.IsUniqueViolation(err) {
+					return fmt.Errorf("%w: signer already exists for network %s", controlplane.ErrChainConflict, st.NetworkID)
+				}
 				return mapDBError(err)
 			}
 			return nil
@@ -178,11 +194,75 @@ func (SignerStore) SaveSigner(ctx context.Context, st controlplane.SignerState) 
 		if pending != nil {
 			return controlplane.ErrPendingOpExists
 		}
-		if _, err := db.Exec(txCtx, `
+		return fmt.Errorf("%w: signer already exists for network %s; explicit rotation required", controlplane.ErrChainConflict, st.NetworkID)
+	})
+}
+
+// ReplaceSigner atomically replaces an existing signer row only when there is
+// no pending op and the persisted row still matches expected (key_id, key_role,
+// incarnation, last_seq, prev_op_hash, and authority peers). For the same
+// (key_id, incarnation), it refuses to regress the author-chain cursor.
+func (SignerStore) ReplaceSigner(ctx context.Context, expected, st controlplane.SignerState) error {
+	if expected.NetworkID == "" || expected.NetworkID != st.NetworkID {
+		return fmt.Errorf("%w: expected network_id mismatch", controlplane.ErrChainConflict)
+	}
+	peersJSON, _, now, err := prepareSignerWrite(st)
+	if err != nil {
+		return err
+	}
+	expectedPeers := expected.AuthorityPeers
+	if expectedPeers == nil {
+		expectedPeers = []controlplane.AuthorityPeer{}
+	}
+
+	return db.Transaction(ctx, func(txCtx context.Context) error {
+		existing, err := selectSigner(txCtx, st.NetworkID, true)
+		if err != nil {
+			return err
+		}
+		pending, err := selectPendingOp(txCtx, existing.NetworkID)
+		if err != nil {
+			return err
+		}
+		if pending != nil {
+			return controlplane.ErrPendingOpExists
+		}
+		if existing.KeyID != expected.KeyID ||
+			existing.KeyRole != expected.KeyRole ||
+			uint64(max(existing.Incarnation, 0)) != expected.Incarnation ||
+			uint64(max(existing.LastSeq, 0)) != expected.LastSeq ||
+			existing.PrevOpHash != expected.PrevOpHash {
+			return fmt.Errorf("%w: signer state changed concurrently", controlplane.ErrChainConflict)
+		}
+		var existingPeers []controlplane.AuthorityPeer
+		if existing.AuthorityPeersJSON != "" {
+			if err := json.Unmarshal([]byte(existing.AuthorityPeersJSON), &existingPeers); err != nil {
+				return fmt.Errorf("decode authority_peers_json for network %s: %w", st.NetworkID, err)
+			}
+		}
+		if existingPeers == nil {
+			existingPeers = []controlplane.AuthorityPeer{}
+		}
+		if !slices.Equal(existingPeers, expectedPeers) {
+			return fmt.Errorf("%w: signer authority peers changed concurrently", controlplane.ErrChainConflict)
+		}
+		if st.KeyID == existing.KeyID && st.Incarnation == uint64(max(existing.Incarnation, 0)) {
+			curSeq := uint64(max(existing.LastSeq, 0))
+			if st.LastSeq < curSeq || (st.LastSeq == curSeq && st.PrevOpHash != existing.PrevOpHash) {
+				return fmt.Errorf("%w: refusing to regress author cursor for key %s incarnation %d", controlplane.ErrChainConflict, st.KeyID, st.Incarnation)
+			}
+		}
+		res, err := db.Exec(txCtx, `
 			update network_signers
 			set key_id = ?, key_role = ?, incarnation = ?, last_seq = ?, prev_op_hash = ?,
 			    encrypted_private_key = ?, authority_peers_json = ?, updated_at = ?
 			where network_id = ?
+			  and key_id = ?
+			  and key_role = ?
+			  and incarnation = ?
+			  and last_seq = ?
+			  and prev_op_hash = ?
+			  and authority_peers_json = ?
 		`,
 			st.KeyID,
 			st.KeyRole,
@@ -190,11 +270,25 @@ func (SignerStore) SaveSigner(ctx context.Context, st controlplane.SignerState) 
 			int64(st.LastSeq),
 			st.PrevOpHash,
 			bytes.Clone(st.EncryptedPrivateKey),
-			string(peersJSON),
+			peersJSON,
 			now,
 			st.NetworkID,
-		); err != nil {
+			existing.KeyID,
+			existing.KeyRole,
+			existing.Incarnation,
+			existing.LastSeq,
+			existing.PrevOpHash,
+			existing.AuthorityPeersJSON,
+		)
+		if err != nil {
 			return mapDBError(err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return fmt.Errorf("%w: signer state changed concurrently", controlplane.ErrChainConflict)
 		}
 		return nil
 	})

@@ -15,6 +15,7 @@ import (
 	"io"
 	"strings"
 	gosync "sync"
+	"time"
 
 	"meshvpn.local/admin-api/internal/adapter/authorityclient"
 	"meshvpn.local/admin-api/internal/domain"
@@ -23,6 +24,7 @@ import (
 	"meshvpn.local/admin-api/internal/domain/signing"
 	"meshvpn.local/core/chain"
 	meshcrypto "meshvpn.local/core/crypto"
+	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
 	"meshvpn.local/core/sync"
 )
@@ -254,10 +256,33 @@ func LoadChainState(ctx context.Context, client controlplane.AuthorityClient, ne
 	return state, head, nil
 }
 
+// fetchChainHead queries the pinned authority for its current chain head hash
+// without transferring AUM payloads.
+func fetchChainHead(ctx context.Context, client controlplane.AuthorityClient, networkID chain.Hash) (chain.Hash, error) {
+	dig, err := client.SyncDigest(ctx, &sync.SyncDigestRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: bytes.Clone(networkID[:]),
+		Mode:      sync.DigestChain,
+	})
+	if err != nil {
+		return chain.Hash{}, fmt.Errorf("%w: sync digest: %w", ErrChainSyncFailed, err)
+	}
+	var head chain.Hash
+	if len(dig.ChainHead) != len(head) {
+		return chain.Hash{}, fmt.Errorf("%w: missing or invalid chain head", ErrChainSyncFailed)
+	}
+	copy(head[:], dig.ChainHead)
+	if head == (chain.Hash{}) {
+		return chain.Hash{}, fmt.Errorf("%w: empty chain head", ErrChainSyncFailed)
+	}
+	return head, nil
+}
+
 // ValidateDelegatedSigner constructs a signing.DelegatedSigner and verifies
 // that the key role matches expectedRole ("admin" or "service"), is neither
-// root nor recovery, carries no chain:* or users:write scope, and holds
-// res:lease (or res:lease@own).
+// root nor recovery, carries no chain:* or users:write scope, and holds full
+// res:lease. Keys carrying only res:lease@own are rejected fail closed
+// because per-resource ownership is not enforced at signing time.
 func ValidateDelegatedSigner(
 	state *chain.State,
 	networkID, trustHead chain.Hash,
@@ -277,7 +302,10 @@ func ValidateDelegatedSigner(
 	if kd.Role != wantChainRole {
 		return nil, fmt.Errorf("%w: stored %q, chain role %d", ErrRoleMismatch, expectedRole, kd.Role)
 	}
-	if !kd.HasScope(resLeaseScope) && !kd.HasScope(resLeaseScope+"@own") {
+	if !kd.HasScope(resLeaseScope) {
+		if kd.HasScope(resLeaseScope + "@own") {
+			return nil, fmt.Errorf("%w: need full %q (res:lease@own is not supported)", signing.ErrMissingScope, resLeaseScope)
+		}
 		return nil, fmt.Errorf("%w: need %q", signing.ErrMissingScope, resLeaseScope)
 	}
 	return del, nil
@@ -285,8 +313,11 @@ func ValidateDelegatedSigner(
 
 type cachedSubmitter struct {
 	keyID       string
+	keyRole     string
 	incarnation uint64
 	peersDigest [32]byte
+	trustHead   chain.Hash
+	notAfter    uint64
 	client      *authorityclient.Client
 	submitter   *controlplane.Submitter
 }
@@ -360,8 +391,36 @@ func (r *Resolver) SealPrivateKey(
 	return controlplane.SealPrivateKey(kekCopy, rng, networkID, keyID, priv)
 }
 
+func (r *Resolver) evict(networkID string, target *cachedSubmitter) {
+	if target == nil {
+		return
+	}
+	r.mu.Lock()
+	if cur, ok := r.cache[networkID]; ok && cur == target {
+		delete(r.cache, networkID)
+		r.mu.Unlock()
+		target.client.Close()
+		return
+	}
+	r.mu.Unlock()
+}
+
+func isKeyExpired(notAfter uint64, now time.Time) bool {
+	if notAfter == 0 {
+		return false
+	}
+	ms := now.UTC().UnixMilli()
+	if ms < 0 || ms > hlc.MaxPhysical {
+		return true
+	}
+	return hlc.New(ms, 0).Uint64() > notAfter
+}
+
 // Resolve implements seats.SubmitterResolver. All configuration, decryption,
 // pinning, and chain-policy failures fail closed with domain.ErrUnavailable.
+// Cached entries are revalidated against the pinned authority's current chain
+// head and key expiration on every Resolve call so revoked, re-scoped, or
+// expired keys cannot remain usable.
 func (r *Resolver) Resolve(ctx context.Context, networkID string) (seats.Submitter, error) {
 	if r.store == nil {
 		return nil, domain.ErrUnavailable
@@ -405,24 +464,49 @@ func (r *Resolver) Resolve(ctx context.Context, networkID string) (seats.Submitt
 		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
 	}
 
+	var cached, stale *cachedSubmitter
 	r.mu.Lock()
-	if cached, ok := r.cache[networkID]; ok &&
-		cached.keyID == st.KeyID &&
-		cached.incarnation == st.Incarnation &&
-		cached.peersDigest == peersDigest {
-		sub := cached.submitter
-		r.mu.Unlock()
-		return sub, nil
+	if entry, ok := r.cache[networkID]; ok {
+		if entry.keyID == st.KeyID &&
+			entry.keyRole == st.KeyRole &&
+			entry.incarnation == st.Incarnation &&
+			entry.peersDigest == peersDigest {
+			cached = entry
+		} else {
+			stale = entry
+			delete(r.cache, networkID)
+		}
 	}
 	r.mu.Unlock()
+	if stale != nil {
+		stale.client.Close()
+	}
+
+	if cached != nil {
+		if isKeyExpired(cached.notAfter, r.clock.NowUTC(ctx)) {
+			r.evict(networkID, cached)
+			return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, signing.ErrKeyExpired)
+		}
+		head, err := fetchChainHead(ctx, cached.client, netID)
+		if err != nil {
+			r.evict(networkID, cached)
+			return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
+		}
+		if head == cached.trustHead {
+			return cached.submitter, nil
+		}
+		// Chain head changed: fall through to reload and revalidate the key.
+	}
 
 	priv, err := controlplane.OpenPrivateKey(kekCopy, netID, keyID, st.EncryptedPrivateKey)
 	if err != nil {
+		r.evict(networkID, cached)
 		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
 	}
 
 	peers, err := ToClientPeers(st.AuthorityPeers)
 	if err != nil {
+		r.evict(networkID, cached)
 		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
 	}
 	authClient, err := authorityclient.New(authorityclient.Config{
@@ -430,24 +514,34 @@ func (r *Resolver) Resolve(ctx context.Context, networkID string) (seats.Submitt
 		Peers:     peers,
 	})
 	if err != nil {
+		r.evict(networkID, cached)
 		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
 	}
 
 	chainState, head, err := LoadChainState(ctx, authClient, netID)
 	if err != nil {
 		authClient.Close()
+		r.evict(networkID, cached)
 		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
 	}
 
 	del, err := ValidateDelegatedSigner(chainState, netID, head, priv, st.KeyRole, st.Incarnation)
 	if err != nil {
 		authClient.Close()
+		r.evict(networkID, cached)
 		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
 	}
 	gotKID := del.KeyID()
 	if hex.EncodeToString(gotKID[:]) != st.KeyID {
 		authClient.Close()
+		r.evict(networkID, cached)
 		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, controlplane.ErrKeyIDMismatch)
+	}
+	notAfter := del.KeyDef().NotAfter
+	if isKeyExpired(notAfter, r.clock.NowUTC(ctx)) {
+		authClient.Close()
+		r.evict(networkID, cached)
+		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, signing.ErrKeyExpired)
 	}
 
 	var prevHash oplog.Hash
@@ -455,29 +549,36 @@ func (r *Resolver) Resolve(ctx context.Context, networkID string) (seats.Submitt
 		h, err := ParseHash32Hex(st.PrevOpHash)
 		if err != nil {
 			authClient.Close()
+			r.evict(networkID, cached)
 			return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, controlplane.ErrInvalidChainHead)
 		}
 		prevHash = h
 	} else if st.PrevOpHash != "" {
 		authClient.Close()
+		r.evict(networkID, cached)
 		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, controlplane.ErrInvalidChainHead)
 	}
 
 	signer, err := controlplane.NewSigner(del, st.LastSeq, prevHash)
 	if err != nil {
 		authClient.Close()
+		r.evict(networkID, cached)
 		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
 	}
 	submitter, err := controlplane.NewSubmitter(signer, r.store, authClient, r.clock)
 	if err != nil {
 		authClient.Close()
+		r.evict(networkID, cached)
 		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
 	}
 
 	entry := &cachedSubmitter{
 		keyID:       st.KeyID,
+		keyRole:     st.KeyRole,
 		incarnation: st.Incarnation,
 		peersDigest: peersDigest,
+		trustHead:   head,
+		notAfter:    notAfter,
 		client:      authClient,
 		submitter:   submitter,
 	}
@@ -485,8 +586,10 @@ func (r *Resolver) Resolve(ctx context.Context, networkID string) (seats.Submitt
 	r.mu.Lock()
 	if existing, ok := r.cache[networkID]; ok {
 		if existing.keyID == entry.keyID &&
+			existing.keyRole == entry.keyRole &&
 			existing.incarnation == entry.incarnation &&
-			existing.peersDigest == entry.peersDigest {
+			existing.peersDigest == entry.peersDigest &&
+			existing.trustHead == entry.trustHead {
 			r.mu.Unlock()
 			authClient.Close()
 			return existing.submitter, nil

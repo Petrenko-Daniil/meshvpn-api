@@ -66,11 +66,31 @@ func TestSignerStoreLifecycle(t *testing.T) {
 		t.Fatalf("SaveSigner: %v", err)
 	}
 
+	// Repeated SaveSigner refuses to silently overwrite existing key, peers, or cursor.
+	otherKeyID := strings.Repeat("44", 32)
+	otherSealed := bytes.Repeat([]byte{0x6b}, 61)
+	otherPeers := []controlplane.AuthorityPeer{{
+		URL:     "https://other.example.invalid:8443",
+		SignKey: strings.Repeat("55", 32),
+		Enabled: true,
+	}}
+	if err := store.SaveSigner(ctx, controlplane.SignerState{
+		NetworkID:           netID,
+		KeyID:               otherKeyID,
+		KeyRole:             "admin",
+		Incarnation:         1,
+		EncryptedPrivateKey: otherSealed,
+		AuthorityPeers:      otherPeers,
+		UpdatedAt:           now.Add(time.Second),
+	}); !errors.Is(err, controlplane.ErrChainConflict) {
+		t.Fatalf("repeated SaveSigner: got %v, want ErrChainConflict", err)
+	}
+
 	got, err := store.GetSigner(ctx, netID)
 	if err != nil {
 		t.Fatalf("GetSigner: %v", err)
 	}
-	if got.KeyRole != "service" || got.Incarnation != 1 || got.LastSeq != 0 || got.PrevOpHash != "" || got.PendingOp != nil {
+	if got.KeyID != keyID || got.KeyRole != "service" || got.Incarnation != 1 || got.LastSeq != 0 || got.PrevOpHash != "" || got.PendingOp != nil {
 		t.Fatalf("unexpected signer state: %+v", got)
 	}
 	if !bytes.Equal(got.EncryptedPrivateKey, sealed) || len(got.AuthorityPeers) != 1 || got.AuthorityPeers[0].URL != peers[0].URL {
@@ -186,5 +206,83 @@ func TestSignerStoreLifecycle(t *testing.T) {
 	}
 	if got.Incarnation != 2 || got.LastSeq != 0 || got.PrevOpHash != "" || got.PendingOp != nil {
 		t.Fatalf("unexpected state after new incarnation: %+v", got)
+	}
+
+	// ReplaceSigner fails on missing network, pending op, stale expectation, and cursor regression.
+	missingNet := strings.Repeat("99", 32)
+	if err := store.ReplaceSigner(ctx,
+		controlplane.SignerState{NetworkID: missingNet, KeyID: keyID, KeyRole: "service", Incarnation: 1},
+		controlplane.SignerState{NetworkID: missingNet, KeyID: otherKeyID, KeyRole: "admin", Incarnation: 1, EncryptedPrivateKey: otherSealed, AuthorityPeers: otherPeers},
+	); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("ReplaceSigner missing network: got %v, want ErrNotFound", err)
+	}
+
+	if err := store.UpdateChainHead(ctx, netID, 2, 0, 1, opHash1, now.Add(7*time.Second)); err != nil {
+		t.Fatalf("UpdateChainHead inc 2: %v", err)
+	}
+	current, err := store.GetSigner(ctx, netID)
+	if err != nil {
+		t.Fatalf("GetSigner current: %v", err)
+	}
+
+	stalePeers := current
+	stalePeers.AuthorityPeers = otherPeers
+	if err := store.ReplaceSigner(ctx, stalePeers, controlplane.SignerState{
+		NetworkID: netID, KeyID: otherKeyID, KeyRole: "admin", Incarnation: 1,
+		EncryptedPrivateKey: otherSealed, AuthorityPeers: otherPeers, UpdatedAt: now.Add(8 * time.Second),
+	}); !errors.Is(err, controlplane.ErrChainConflict) {
+		t.Fatalf("ReplaceSigner stale peers: got %v, want ErrChainConflict", err)
+	}
+
+	staleSeq := current
+	staleSeq.LastSeq = 0
+	staleSeq.PrevOpHash = ""
+	if err := store.ReplaceSigner(ctx, staleSeq, controlplane.SignerState{
+		NetworkID: netID, KeyID: otherKeyID, KeyRole: "admin", Incarnation: 1,
+		EncryptedPrivateKey: otherSealed, AuthorityPeers: otherPeers, UpdatedAt: now.Add(8 * time.Second),
+	}); !errors.Is(err, controlplane.ErrChainConflict) {
+		t.Fatalf("ReplaceSigner stale seq: got %v, want ErrChainConflict", err)
+	}
+
+	// Refuse cursor regression for the same (key_id, incarnation).
+	if err := store.ReplaceSigner(ctx, current, controlplane.SignerState{
+		NetworkID: netID, KeyID: current.KeyID, KeyRole: current.KeyRole, Incarnation: current.Incarnation,
+		LastSeq: 0, PrevOpHash: "", EncryptedPrivateKey: current.EncryptedPrivateKey, AuthorityPeers: otherPeers,
+		UpdatedAt: now.Add(8 * time.Second),
+	}); !errors.Is(err, controlplane.ErrChainConflict) {
+		t.Fatalf("ReplaceSigner cursor regression: got %v, want ErrChainConflict", err)
+	}
+
+	// Refuse rotation while a pending op exists.
+	if err := store.ReservePendingOp(ctx, netID, 2, 1, controlplane.PendingOp{
+		Incarnation: 2, Seq: 2, OpHash: opHash2, Op: []byte{0x0c}, CreatedAt: now.Add(8 * time.Second),
+	}); err != nil {
+		t.Fatalf("ReservePendingOp before replace: %v", err)
+	}
+	if err := store.ReplaceSigner(ctx, current, controlplane.SignerState{
+		NetworkID: netID, KeyID: otherKeyID, KeyRole: "admin", Incarnation: 1,
+		EncryptedPrivateKey: otherSealed, AuthorityPeers: otherPeers, UpdatedAt: now.Add(9 * time.Second),
+	}); !errors.Is(err, controlplane.ErrPendingOpExists) {
+		t.Fatalf("ReplaceSigner while pending: got %v, want ErrPendingOpExists", err)
+	}
+	if err := store.ClearPendingOp(ctx, netID, 2, 2, opHash2, now.Add(9*time.Second)); err != nil {
+		t.Fatalf("ClearPendingOp before replace: %v", err)
+	}
+
+	// Matching expectation atomically rotates key, role, peers, and cursor.
+	if err := store.ReplaceSigner(ctx, current, controlplane.SignerState{
+		NetworkID: netID, KeyID: otherKeyID, KeyRole: "admin", Incarnation: 1,
+		EncryptedPrivateKey: otherSealed, AuthorityPeers: otherPeers, UpdatedAt: now.Add(10 * time.Second),
+	}); err != nil {
+		t.Fatalf("ReplaceSigner valid rotation: %v", err)
+	}
+	rotated, err := store.GetSigner(ctx, netID)
+	if err != nil {
+		t.Fatalf("GetSigner after rotate: %v", err)
+	}
+	if rotated.KeyID != otherKeyID || rotated.KeyRole != "admin" || rotated.Incarnation != 1 ||
+		rotated.LastSeq != 0 || rotated.PrevOpHash != "" || !bytes.Equal(rotated.EncryptedPrivateKey, otherSealed) ||
+		len(rotated.AuthorityPeers) != 1 || rotated.AuthorityPeers[0].URL != otherPeers[0].URL {
+		t.Fatalf("unexpected state after rotate: %+v", rotated)
 	}
 }
