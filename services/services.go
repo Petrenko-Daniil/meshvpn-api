@@ -3,6 +3,7 @@ package services
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	laravel "go.laravel.com"
@@ -44,14 +45,18 @@ func New(env *config.Env, _ *laravel.App) Services {
 		}
 	}
 
-	accountPerMin := env.Int("LOGIN_RATE_LIMIT_ACCOUNT_PER_MINUTE", 5)
+	accountPerMin := env.Int("LOGIN_RATE_LIMIT_ACCOUNT_PER_MINUTE", 60)
 	ipPerMin := env.Int("LOGIN_RATE_LIMIT_IP_PER_MINUTE", 20)
+	loginLimiter := ratelimit.NewLoginLimiter(accountPerMin, ipPerMin)
+	if raw := env.String("LOGIN_BLOCKED_ADDRESSES", ""); raw != "" {
+		loginLimiter.SetBlocked(strings.Split(raw, ","))
+	}
 
 	authSvc := domainauth.NewService(
 		dbstore.TxRunner{},
 		authStore,
 		hasher.Bcrypt{},
-		ratelimit.NewLoginLimiter(accountPerMin, ipPerMin),
+		loginLimiter,
 		policy,
 		clk,
 		sessionTTL,

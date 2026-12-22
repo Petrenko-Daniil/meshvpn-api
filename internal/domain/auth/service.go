@@ -20,7 +20,7 @@ import (
 
 // Validation bounds for operator credentials, handles, and network IDs.
 const (
-	MinPasswordLen   = 8
+	MinPasswordLen   = 12
 	MaxPasswordBytes = 72
 	MaxHandleLen     = 128
 	MaxNetworkIDLen  = 128
