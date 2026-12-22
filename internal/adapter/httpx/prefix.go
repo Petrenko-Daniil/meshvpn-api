@@ -8,6 +8,10 @@ import (
 	"go.laravel.com/web"
 )
 
+// PathPrefixEnv names the optional environment variable holding a secret URL
+// path prefix. When set, every request outside it is answered with a plain 404.
+const PathPrefixEnv = "ACCESS_PATH_PREFIX"
+
 // SecretPrefix confines the application to a secret URL path prefix. Requests
 // outside the prefix, for every method, receive exactly the plain 404 of an
 // ordinary web server: the standard status line, text/plain body and nothing

@@ -39,8 +39,13 @@ API, including `/up`, only under that prefix; every other request gets a plain
 404. Point health checks and clients at the prefixed URL (for the web UI, set
 `VITE_API_BASE_URL` to end in `/q7f3k9/api/v1`). Leave it empty to disable.
 The prefix only hides the service and is not a substitute for authentication.
-It does not cover a separate `reverb:start` server, and reverse proxies must not
-strip it. Proxy access logs will contain it.
+Reverse proxies must not strip it. Proxy access logs will contain it.
+
+The prefix also covers `reverb:start`: WebSocket clients connect to
+`<prefix>/app/<key>` (in Laravel Echo, set `wsPath` to the prefix), with
+`REVERB_SERVER_PATH`, if set, after the prefix. Run both processes with the same
+`ACCESS_PATH_PREFIX`: the API then publishes events to the prefixed URL itself,
+immediately rather than through the queue.
 
 ## Importing a delegated signer key
 

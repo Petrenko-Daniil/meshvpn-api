@@ -18,7 +18,7 @@ import (
 
 // PathPrefixEnv names the optional environment variable holding a secret URL
 // path prefix. When set, every request outside it is answered with a plain 404.
-const PathPrefixEnv = "ACCESS_PATH_PREFIX"
+const PathPrefixEnv = httpx.PathPrefixEnv
 
 // Options returns the Laravel for Go application configuration.
 func Options() laravel.Options {
@@ -57,6 +57,8 @@ func BuildOptions() (laravel.Options, func() []httpx.RouteAccess) {
 				// First, so that nothing else (security headers, host checks,
 				// CORS) runs or answers for a request outside the prefix.
 				m.Global.Prepend(prefix)
+				// reverb:start has its own stack and never runs Global.
+				m.Reverb.Prepend(prefix)
 			}
 		},
 		Routes: laravel.Routes{

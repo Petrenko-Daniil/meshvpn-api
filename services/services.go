@@ -13,6 +13,7 @@ import (
 	"meshvpn.local/admin-api/internal/adapter/clock"
 	"meshvpn.local/admin-api/internal/adapter/dbstore"
 	"meshvpn.local/admin-api/internal/adapter/hasher"
+	"meshvpn.local/admin-api/internal/adapter/httpx"
 	"meshvpn.local/admin-api/internal/adapter/ratelimit"
 	"meshvpn.local/admin-api/internal/adapter/signerresolver"
 	domainauth "meshvpn.local/admin-api/internal/domain/auth"
@@ -33,7 +34,7 @@ type Services struct {
 }
 
 // New constructs Services from the environment and application container.
-func New(env *config.Env, _ *laravel.App) Services {
+func New(env *config.Env, app *laravel.App) Services {
 	policy := authz.NewDefaultPolicy()
 	clk := clock.LaravelClock{}
 	authStore := dbstore.AuthStore{}
@@ -66,13 +67,21 @@ func New(env *config.Env, _ *laravel.App) Services {
 	fleetSvc := fleet.NewService(dbstore.FleetStore{}, policy)
 	seatsSvc := seats.NewService(dbstore.SeatsStore{}, authStore, signerResolver.Resolve, policy, clk)
 
+	// Behind a secret path prefix the framework's publisher cannot reach the
+	// Reverb server, so publish over a connection that adds the prefix.
+	var publisher broadcaster.ReverbPublisher
+	if cfg := app.Config(); cfg.Broadcasting.Connection == "reverb" {
+		publisher.Direct = broadcaster.NewPrefixedReverb(
+			cfg.Broadcasting.Connections["reverb"], env.String(httpx.PathPrefixEnv, ""), cfg.Reverb.Path)
+	}
+
 	return Services{
 		Policy:   policy,
 		Auth:     authSvc,
 		Fleet:    fleetSvc,
 		Seats:    seatsSvc,
 		Signers:  signerResolver,
-		Realtime: broadcaster.ReverbPublisher{},
+		Realtime: publisher,
 	}
 }
 
