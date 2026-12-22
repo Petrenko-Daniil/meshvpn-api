@@ -52,6 +52,35 @@ func Session(r *web.Request) *web.Response {
 	return httpx.OK(view).WithHeader("Cache-Control", "no-store")
 }
 
+// ListSessions implements GET /api/v1/auth/sessions. Without operatorId it lists
+// the caller's own active sessions; another operator's sessions need
+// session:revoke-any (otherwise 404). Query: operatorId (optional, positive),
+// limit (optional, 1..100, default 50).
+func ListSessions(r *web.Request) *web.Response {
+	query := r.URL.Query()
+	var targetOperatorID int64
+	if raw := query.Get("operatorId"); raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id <= 0 {
+			return httpx.Error(r, &domain.ValidationError{Field: "operatorId", Message: "operatorId must be a positive integer"})
+		}
+		targetOperatorID = id
+	}
+	limit := domainauth.DefaultSessionListLimit
+	if raw := query.Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > domainauth.MaxSessionListLimit {
+			return httpx.Error(r, &domain.ValidationError{Field: "limit", Message: "limit must be between 1 and 100"})
+		}
+		limit = n
+	}
+	items, err := services.From(r).Auth.ListOperatorSessions(r, httpx.Principal(r), targetOperatorID, limit)
+	if err != nil {
+		return httpx.Error(r, err)
+	}
+	return httpx.OK(items).WithHeader("Cache-Control", "no-store")
+}
+
 // RevokeSession implements DELETE /api/v1/auth/sessions/{sessionId}.
 func RevokeSession(r *web.Request) *web.Response {
 	sessionID, err := strconv.ParseInt(httpx.PathParam(r, "sessionId"), 10, 64)

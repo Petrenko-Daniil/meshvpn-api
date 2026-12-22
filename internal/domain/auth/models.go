@@ -73,6 +73,19 @@ type SessionView struct {
 	Network   fleet.Network   `json:"network"`
 }
 
+// SessionSummary is one entry of GET /api/v1/auth/sessions. It describes an
+// active operator session and deliberately carries no token or token hash.
+type SessionSummary struct {
+	ID         int64   `json:"id"`
+	OperatorID int64   `json:"operatorId"`
+	NetworkID  string  `json:"networkId"`
+	CreatedAt  int64   `json:"createdAt"`
+	ExpiresAt  int64   `json:"expiresAt"`
+	LastUsedAt *int64  `json:"lastUsedAt"`
+	CreatedIP  *string `json:"createdIp"`
+	Current    bool    `json:"current"`
+}
+
 // CreateOperatorInput describes parameters for creating an operator from CLI.
 type CreateOperatorInput struct {
 	Handle         string

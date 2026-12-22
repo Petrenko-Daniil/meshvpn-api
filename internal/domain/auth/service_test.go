@@ -3,6 +3,7 @@ package auth_test
 import (
 	"context"
 	"errors"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -358,4 +359,19 @@ func (m *memStore) FindSessionByID(_ context.Context, sessionID int64) (auth.Ses
 		}
 	}
 	return auth.Session{}, domain.ErrNotFound
+}
+
+func (m *memStore) ListActiveOperatorSessions(_ context.Context, operatorID int64, now time.Time, limit int) ([]auth.Session, error) {
+	var out []auth.Session
+	for _, sess := range m.sessions {
+		if sess.OperatorID != operatorID || sess.RevokedAt != nil || !sess.ExpiresAt.After(now) {
+			continue
+		}
+		out = append(out, sess)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }

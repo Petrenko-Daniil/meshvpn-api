@@ -84,6 +84,55 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+  /api/v1/auth/sessions:
+    get:
+      operationId: authSessionsIndex
+      summary: List active operator sessions.
+      description: >-
+        Requires permission `session:read`. Without `operatorId` the caller's own
+        active sessions are listed. Listing another operator's sessions requires
+        permission `session:revoke-any`; without it the answer is 404 so operator
+        ids cannot be probed. Only sessions that are neither revoked nor expired
+        are returned, newest first. Bearer tokens and token hashes are never
+        returned. Rate-limited per operator on the `auth:sessions:list` bucket
+        (60 requests/min).
+      parameters:
+        - name: operatorId
+          in: query
+          required: false
+          description: Operator whose sessions to list. Defaults to the caller.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of sessions to return.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        "200":
+          description: Active sessions, newest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SessionSummary"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
   /api/v1/auth/sessions/{sessionId}:
     delete:
       operationId: authSessionsRevoke
@@ -856,6 +905,49 @@ components:
           $ref: "#/components/schemas/OperatorSummary"
         network:
           $ref: "#/components/schemas/Network"
+    SessionSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - operatorId
+        - networkId
+        - createdAt
+        - expiresAt
+        - lastUsedAt
+        - createdIp
+        - current
+      properties:
+        id:
+          type: integer
+          format: int64
+          description: Session id (the value accepted by DELETE /api/v1/auth/sessions/{sessionId}).
+        operatorId:
+          type: integer
+          format: int64
+        networkId:
+          type: string
+        createdAt:
+          type: integer
+          format: int64
+          description: Creation time, Unix milliseconds.
+        expiresAt:
+          type: integer
+          format: int64
+          description: Expiry time, Unix milliseconds.
+        lastUsedAt:
+          type:
+            - integer
+            - "null"
+          format: int64
+          description: Last use time, Unix milliseconds, or null if never used.
+        createdIp:
+          type:
+            - string
+            - "null"
+        current:
+          type: boolean
+          description: True for the session that made this request.
     UserStatus:
       type: string
       description: Maps to EntityUser field `status` (`1` active, `2` suspended).

@@ -41,6 +41,8 @@ func RegisterAPI(declared *[]httpx.RouteAccess) func(route *routing.Router, cfg 
 		// Authenticated operator session routes.
 		r.Protected(http.MethodPost, "/auth/logout", authz.PermSessionRevoke, authhandler.Logout).Name("auth.logout")
 		r.Protected(http.MethodGet, "/auth/session", authz.PermSessionRead, authhandler.Session).Name("auth.session")
+		sessionListLimit := httpx.NewRateLimit("auth:sessions:list", 60)
+		r.Protected(http.MethodGet, "/auth/sessions", authz.PermSessionRead, authhandler.ListSessions, sessionListLimit).Name("auth.sessions.index")
 		sessionRevokeLimit := httpx.NewRateLimit("auth:sessions:revoke", 30)
 		r.Protected(http.MethodDelete, "/auth/sessions/{sessionId}", authz.PermSessionRevoke, authhandler.RevokeSession, sessionRevokeLimit).Name("auth.sessions.revoke")
 

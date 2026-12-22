@@ -58,6 +58,9 @@ type Store interface {
 	FindSessionByTokenHash(ctx context.Context, tokenHash string) (Session, error)
 	FindSessionByID(ctx context.Context, sessionID int64) (Session, error)
 	RevokeSession(ctx context.Context, sessionID int64, revokedAt time.Time) error
+	// ListActiveOperatorSessions returns up to limit sessions of operatorID that
+	// are neither revoked nor expired at now, newest first.
+	ListActiveOperatorSessions(ctx context.Context, operatorID int64, now time.Time, limit int) ([]Session, error)
 	AppendAudit(ctx context.Context, entry audit.Entry) error
 }
 
@@ -450,6 +453,63 @@ func (s *Service) RevokeOperatorSession(ctx context.Context, principal *Principa
 			},
 		})
 	})
+}
+
+const (
+	// DefaultSessionListLimit is used when a session listing gives no limit.
+	DefaultSessionListLimit = 50
+	// MaxSessionListLimit bounds one session listing page.
+	MaxSessionListLimit = 100
+)
+
+// ListOperatorSessions lists active sessions for the operator targetOperatorID,
+// or for the caller when targetOperatorID is 0. Listing sessions of another
+// operator requires session:revoke-any; without it the answer is
+// domain.ErrNotFound, matching revoke, so operator ids cannot be probed.
+func (s *Service) ListOperatorSessions(ctx context.Context, principal *Principal, targetOperatorID int64, limit int) ([]SessionSummary, error) {
+	if principal == nil {
+		return nil, domain.ErrUnauthorized
+	}
+	if err := s.policy.Authorize(&principal.Subject, authz.PermSessionRead); err != nil {
+		return nil, err
+	}
+	if limit < 1 || limit > MaxSessionListLimit {
+		return nil, &domain.ValidationError{Field: "limit", Message: fmt.Sprintf("limit must be between 1 and %d", MaxSessionListLimit)}
+	}
+	if targetOperatorID < 0 {
+		return nil, &domain.ValidationError{Field: "operatorId", Message: "operatorId must be a positive integer"}
+	}
+	target := principal.Subject.OperatorID
+	if targetOperatorID != 0 && targetOperatorID != target {
+		if err := s.policy.Authorize(&principal.Subject, authz.PermSessionRevokeAny); err != nil {
+			return nil, domain.ErrNotFound
+		}
+		target = targetOperatorID
+	}
+
+	now := s.clock.NowUTC(ctx)
+	sessions, err := s.store.ListActiveOperatorSessions(ctx, target, now, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]SessionSummary, 0, len(sessions))
+	for _, sess := range sessions {
+		item := SessionSummary{
+			ID:         sess.ID,
+			OperatorID: sess.OperatorID,
+			NetworkID:  sess.NetworkID,
+			CreatedAt:  sess.CreatedAt.UTC().UnixMilli(),
+			ExpiresAt:  sess.ExpiresAt.UTC().UnixMilli(),
+			CreatedIP:  sess.CreatedIP,
+			Current:    sess.ID == principal.SessionID,
+		}
+		if sess.LastUsedAt != nil {
+			ms := sess.LastUsedAt.UTC().UnixMilli()
+			item.LastUsedAt = &ms
+		}
+		out = append(out, item)
+	}
+	return out, nil
 }
 
 // CreateOperator creates a new operator account and writes an audit row in the

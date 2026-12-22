@@ -208,6 +208,23 @@ func (AuthStore) FindSessionByID(ctx context.Context, sessionID int64) (auth.Ses
 	return toDomainSession(row), nil
 }
 
+// ListActiveOperatorSessions returns up to limit sessions of operatorID that
+// are not revoked and not expired at now, newest first.
+func (AuthStore) ListActiveOperatorSessions(ctx context.Context, operatorID int64, now time.Time, limit int) ([]auth.Session, error) {
+	rows, err := db.Select[sessionRow](ctx,
+		"select "+sessionColumns+" from operator_sessions where operator_id = ? and revoked_at is null and expires_at > ? order by id desc limit ?",
+		operatorID, now.UTC(), limit,
+	)
+	if err != nil {
+		return nil, mapDBError(err)
+	}
+	out := make([]auth.Session, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, toDomainSession(row))
+	}
+	return out, nil
+}
+
 func toDomainSession(row sessionRow) auth.Session {
 	var revokedAt, lastUsedAt *time.Time
 	if row.RevokedAt != nil {
