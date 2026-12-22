@@ -66,10 +66,11 @@ func TestWorkspaceCoreAndSpecCompat(t *testing.T) {
 	}
 }
 
-// TestDelegatedSigningEndToEnd builds a chain.State with a root key and a
-// delegated RoleAdmin key, signs an oplog operation with the delegated key,
-// verifies it via oplog.Evaluator, and checks that chain/unauthorized
-// operations are rejected.
+// TestDelegatedSigningEndToEnd builds a chain.State with a root key, a
+// forbidden users:write admin key, and a delegated RoleService key with
+// res:lease. It checks that root and users:write keys are rejected, signs a
+// SeatLease op with res:lease, validates it via oplog.Evaluator, and verifies
+// that users:write, unauthorized, and chain-like ops are rejected.
 func TestDelegatedSigningEndToEnd(t *testing.T) {
 	root, err := meshcrypto.NewKeyFromSeed(bytes.Repeat([]byte{0x01}, meshcrypto.SeedSize))
 	if err != nil {
@@ -79,8 +80,13 @@ func TestDelegatedSigningEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("delegated key: %v", err)
 	}
+	usersAdmin, err := meshcrypto.NewKeyFromSeed(bytes.Repeat([]byte{0x03}, meshcrypto.SeedSize))
+	if err != nil {
+		t.Fatalf("users admin key: %v", err)
+	}
 	rootPub := root.Public()
 	delPub := delegated.Public()
+	usersAdminPub := usersAdmin.Public()
 
 	c := chain.New()
 	genesis := &chain.AUM{
@@ -115,9 +121,9 @@ func TestDelegatedSigningEndToEnd(t *testing.T) {
 		Key: &chain.KeyDef{
 			Type:   chain.KeyTypeEd25519,
 			Public: delPub[:],
-			Role:   chain.RoleAdmin,
-			Weight: 10,
-			Scopes: []string{"users:write"},
+			Role:   chain.RoleService,
+			Weight: 0,
+			Scopes: []string{"res:lease"},
 		},
 		Created: 2,
 	}
@@ -131,6 +137,35 @@ func TestDelegatedSigningEndToEnd(t *testing.T) {
 	if out, err := c.Add(aRaw); err != nil || out != chain.Accepted {
 		t.Fatalf("add delegated key: outcome=%v err=%v", out, err)
 	}
+	addKeyHash, err := addKey.Hash()
+	if err != nil {
+		t.Fatalf("hash addKey: %v", err)
+	}
+
+	addUsersAdmin := &chain.AUM{
+		Version: 1,
+		Kind:    chain.KindAddKey,
+		Prev:    addKeyHash[:],
+		Key: &chain.KeyDef{
+			Type:   chain.KeyTypeEd25519,
+			Public: usersAdminPub[:],
+			Role:   chain.RoleAdmin,
+			Weight: 10,
+			Scopes: []string{"users:write"},
+		},
+		Created: 3,
+	}
+	if err := addUsersAdmin.Sign(root); err != nil {
+		t.Fatalf("sign addUsersAdmin: %v", err)
+	}
+	uRaw, err := addUsersAdmin.Encode()
+	if err != nil {
+		t.Fatalf("encode addUsersAdmin: %v", err)
+	}
+	if out, err := c.Add(uRaw); err != nil || out != chain.Accepted {
+		t.Fatalf("add users admin key: outcome=%v err=%v", out, err)
+	}
+
 	head, _ := c.Head()
 	st, ok := c.State(head)
 	if !ok {
@@ -140,15 +175,24 @@ func TestDelegatedSigningEndToEnd(t *testing.T) {
 	if _, err := signing.NewDelegatedSigner(st, netID, head, root, 1); !errors.Is(err, signing.ErrForbiddenRole) {
 		t.Fatalf("expected root key to be rejected, got %v", err)
 	}
+	if _, err := signing.NewDelegatedSigner(st, netID, head, usersAdmin, 1); !errors.Is(err, signing.ErrForbiddenScope) {
+		t.Fatalf("expected users:write delegated key to be rejected, got %v", err)
+	}
 
 	signer, err := signing.NewDelegatedSigner(st, netID, head, delegated, 1)
 	if err != nil {
 		t.Fatalf("new delegated signer: %v", err)
 	}
 	now := hlc.New(1_700_000_000_000, 0)
-	displayName, err := cbor.Marshal("demo-user")
-	if err != nil {
-		t.Fatalf("marshal display name: %v", err)
+	resID := bytes.Repeat([]byte{0x22}, 16)
+	leaseID := oplog.SeatLeaseID(resID, 0, 1)
+	mustCBOR := func(v any) cbor.RawMessage {
+		t.Helper()
+		b, err := cbor.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal cbor: %v", err)
+		}
+		return b
 	}
 
 	op := oplog.Op{
@@ -156,10 +200,13 @@ func TestDelegatedSigningEndToEnd(t *testing.T) {
 		Seq:     1,
 		Time:    now.Uint64(),
 		Body: oplog.OpBody{
-			Entity: oplog.EntityRef{Type: oplog.EntityUser, ID: bytes.Repeat([]byte{0x33}, 16)},
+			Entity: oplog.EntityRef{Type: oplog.EntitySeatLease, ID: leaseID[:]},
 			Action: oplog.ActionPut,
 			Fields: map[uint64]cbor.RawMessage{
-				oplog.UserDisplayName: displayName,
+				oplog.SeatResource: mustCBOR(resID),
+				oplog.SeatIdx:      mustCBOR(uint64(0)),
+				oplog.SeatEpoch:    mustCBOR(uint64(1)),
+				oplog.SeatState:    mustCBOR(uint64(oplog.SeatActive)),
 			},
 		},
 	}
@@ -181,10 +228,24 @@ func TestDelegatedSigningEndToEnd(t *testing.T) {
 		t.Fatalf("expected delegated op to be valid, status=%q", eval.Status(dec))
 	}
 
+	// Signing users:write operations with a delegated signer must fail.
+	userOp := oplog.Op{
+		Version: 1,
+		Seq:     2,
+		Time:    now.Uint64(),
+		Body: oplog.OpBody{
+			Entity: oplog.EntityRef{Type: oplog.EntityUser, ID: bytes.Repeat([]byte{0x33}, 16)},
+			Action: oplog.ActionPut,
+		},
+	}
+	if err := signer.SignOp(&userOp); !errors.Is(err, signing.ErrForbiddenScope) {
+		t.Fatalf("expected users:write user op rejection, got %v", err)
+	}
+
 	// Signing an unauthorized entity or chain-like unsupported entity must fail.
 	networkOp := oplog.Op{
 		Version: 1,
-		Seq:     2,
+		Seq:     3,
 		Time:    now.Uint64(),
 		Body: oplog.OpBody{
 			Entity: oplog.EntityRef{Type: oplog.EntityNetwork, ID: netID[:]},
@@ -197,7 +258,7 @@ func TestDelegatedSigningEndToEnd(t *testing.T) {
 
 	chainOp := oplog.Op{
 		Version: 1,
-		Seq:     3,
+		Seq:     4,
 		Time:    now.Uint64(),
 		Body: oplog.OpBody{
 			Entity: oplog.EntityRef{Type: 0, ID: head[:]},

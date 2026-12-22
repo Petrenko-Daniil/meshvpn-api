@@ -94,7 +94,7 @@ func newFixture(t *testing.T) *fixture {
 	add(&chain.AUM{
 		Version: 1,
 		Kind:    chain.KindAddKey,
-		Key:     keyDef(admin, chain.RoleAdmin, 10, "users:write"),
+		Key:     keyDef(admin, chain.RoleAdmin, 10, "res:lease"),
 		Created: 2,
 	})
 	add(&chain.AUM{
@@ -109,7 +109,7 @@ func newFixture(t *testing.T) *fixture {
 		Key:     keyDef(own, chain.RoleAdmin, 10, "res:write@own"),
 		Created: 4,
 	})
-	expDef := keyDef(expiring, chain.RoleAdmin, 10, "users:write")
+	expDef := keyDef(expiring, chain.RoleAdmin, 10, "res:lease")
 	expDef.NotAfter = now.Uint64() - 1
 	add(&chain.AUM{
 		Version: 1,
@@ -215,10 +215,13 @@ func TestNewDelegatedSignerRejectsForbiddenKeys(t *testing.T) {
 		scopes []string
 		want   error
 	}{
-		{name: "recovery role", tag: 11, role: chain.RoleRecovery, scopes: []string{"users:write"}, want: signing.ErrForbiddenRole},
-		{name: "admin with chain:*", tag: 13, role: chain.RoleAdmin, scopes: []string{chain.ScopeChain, "users:write"}, want: signing.ErrForbiddenScope},
+		{name: "recovery role", tag: 11, role: chain.RoleRecovery, scopes: []string{"res:lease"}, want: signing.ErrForbiddenRole},
+		{name: "admin with chain:*", tag: 13, role: chain.RoleAdmin, scopes: []string{chain.ScopeChain, "res:lease"}, want: signing.ErrForbiddenScope},
 		{name: "service with chain:*", tag: 14, role: chain.RoleService, scopes: []string{chain.ScopeChain}, want: signing.ErrForbiddenScope},
 		{name: "admin with chain sub-scope", tag: 15, role: chain.RoleAdmin, scopes: []string{"chain:write"}, want: signing.ErrForbiddenScope},
+		{name: "admin with users:write", tag: 16, role: chain.RoleAdmin, scopes: []string{"users:write"}, want: signing.ErrForbiddenScope},
+		{name: "service with users:write", tag: 17, role: chain.RoleService, scopes: []string{"users:write"}, want: signing.ErrForbiddenScope},
+		{name: "admin with res:lease and users:write", tag: 18, role: chain.RoleAdmin, scopes: []string{"res:lease", "users:write"}, want: signing.ErrForbiddenScope},
 	}
 
 	for i, tc := range cases {
@@ -270,36 +273,40 @@ func TestSignOpAdminAndServiceValid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new admin signer: %v", err)
 	}
-	userOp := oplog.Op{
+	resID := bytes.Repeat([]byte{0x22}, 16)
+	adminLeaseID := oplog.SeatLeaseID(resID, 0, 1)
+	adminLeaseOp := oplog.Op{
 		Version: 1,
 		Seq:     1,
 		Time:    f.now.Uint64(),
 		Body: oplog.OpBody{
-			Entity: oplog.EntityRef{Type: oplog.EntityUser, ID: bytes.Repeat([]byte{0x10}, 16)},
+			Entity: oplog.EntityRef{Type: oplog.EntitySeatLease, ID: adminLeaseID[:]},
 			Action: oplog.ActionPut,
 			Fields: map[uint64]cbor.RawMessage{
-				oplog.UserDisplayName: mustCBOR(t, "alice"),
+				oplog.SeatResource: mustCBOR(t, resID),
+				oplog.SeatIdx:      mustCBOR(t, uint64(0)),
+				oplog.SeatEpoch:    mustCBOR(t, uint64(1)),
+				oplog.SeatState:    mustCBOR(t, uint64(oplog.SeatActive)),
 			},
 		},
 	}
-	if err := adminSigner.SignOp(&userOp); err != nil {
-		t.Fatalf("sign user op: %v", err)
+	if err := adminSigner.SignOp(&adminLeaseOp); err != nil {
+		t.Fatalf("sign admin lease op: %v", err)
 	}
-	if !bytes.Equal(userOp.Network, f.netID[:]) || !bytes.Equal(userOp.TrustHead, f.head[:]) {
+	if !bytes.Equal(adminLeaseOp.Network, f.netID[:]) || !bytes.Equal(adminLeaseOp.TrustHead, f.head[:]) {
 		t.Fatal("expected SignOp to populate network and trust head")
 	}
 	kid := adminSigner.KeyID()
-	if !bytes.Equal(userOp.Author.Key, kid[:]) || userOp.Author.Incarnation != 1 {
+	if !bytes.Equal(adminLeaseOp.Author.Key, kid[:]) || adminLeaseOp.Author.Incarnation != 1 {
 		t.Fatal("expected SignOp to populate author")
 	}
-	verifyOp(t, f, &userOp)
+	verifyOp(t, f, &adminLeaseOp)
 
 	svcSigner, err := signing.NewDelegatedSigner(f.state, f.netID, f.head, f.service, 2)
 	if err != nil {
 		t.Fatalf("new service signer: %v", err)
 	}
-	resID := bytes.Repeat([]byte{0x22}, 16)
-	leaseID := oplog.SeatLeaseID(resID, 0, 1)
+	leaseID := oplog.SeatLeaseID(resID, 1, 1)
 	leaseOp := oplog.Op{
 		Version: 1,
 		Seq:     1,
@@ -309,7 +316,7 @@ func TestSignOpAdminAndServiceValid(t *testing.T) {
 			Action: oplog.ActionPut,
 			Fields: map[uint64]cbor.RawMessage{
 				oplog.SeatResource: mustCBOR(t, resID),
-				oplog.SeatIdx:      mustCBOR(t, uint64(0)),
+				oplog.SeatIdx:      mustCBOR(t, uint64(1)),
 				oplog.SeatEpoch:    mustCBOR(t, uint64(1)),
 				oplog.SeatState:    mustCBOR(t, uint64(oplog.SeatActive)),
 			},
@@ -338,6 +345,84 @@ func TestSignOpRejectsUnauthorizedAndInvalid(t *testing.T) {
 		op   oplog.Op
 		want error
 	}{
+		{
+			name: "forbidden users:write user put",
+			op: oplog.Op{
+				Version: 1,
+				Seq:     1,
+				Time:    f.now.Uint64(),
+				Body: oplog.OpBody{
+					Entity: oplog.EntityRef{Type: oplog.EntityUser, ID: bytes.Repeat([]byte{0x10}, 16)},
+					Action: oplog.ActionPut,
+				},
+			},
+			want: signing.ErrForbiddenScope,
+		},
+		{
+			name: "forbidden users:write user tombstone",
+			op: oplog.Op{
+				Version: 1,
+				Seq:     1,
+				Time:    f.now.Uint64(),
+				Body: oplog.OpBody{
+					Entity: oplog.EntityRef{Type: oplog.EntityUser, ID: bytes.Repeat([]byte{0x10}, 16)},
+					Action: oplog.ActionTombstone,
+				},
+			},
+			want: signing.ErrForbiddenScope,
+		},
+		{
+			name: "forbidden users:write device put",
+			op: oplog.Op{
+				Version: 1,
+				Seq:     1,
+				Time:    f.now.Uint64(),
+				Body: oplog.OpBody{
+					Entity: oplog.EntityRef{Type: oplog.EntityDevice, ID: bytes.Repeat([]byte{0x11}, 16)},
+					Action: oplog.ActionPut,
+				},
+			},
+			want: signing.ErrForbiddenScope,
+		},
+		{
+			name: "forbidden users:write device revoke",
+			op: oplog.Op{
+				Version: 1,
+				Seq:     1,
+				Time:    f.now.Uint64(),
+				Body: oplog.OpBody{
+					Entity: oplog.EntityRef{Type: oplog.EntityDevice, ID: bytes.Repeat([]byte{0x11}, 16)},
+					Action: oplog.ActionRevoke,
+				},
+			},
+			want: signing.ErrForbiddenScope,
+		},
+		{
+			name: "forbidden users:write group put",
+			op: oplog.Op{
+				Version: 1,
+				Seq:     1,
+				Time:    f.now.Uint64(),
+				Body: oplog.OpBody{
+					Entity: oplog.EntityRef{Type: oplog.EntityGroup, ID: bytes.Repeat([]byte{0x12}, 16)},
+					Action: oplog.ActionPut,
+				},
+			},
+			want: signing.ErrForbiddenScope,
+		},
+		{
+			name: "forbidden users:write group tombstone",
+			op: oplog.Op{
+				Version: 1,
+				Seq:     1,
+				Time:    f.now.Uint64(),
+				Body: oplog.OpBody{
+					Entity: oplog.EntityRef{Type: oplog.EntityGroup, ID: bytes.Repeat([]byte{0x12}, 16)},
+					Action: oplog.ActionTombstone,
+				},
+			},
+			want: signing.ErrForbiddenScope,
+		},
 		{
 			name: "missing scope for network",
 			op: oplog.Op{
@@ -489,7 +574,7 @@ func TestSignOpRejectsUnauthorizedAndInvalid(t *testing.T) {
 		Seq:     1,
 		Time:    f.now.Uint64(),
 		Body: oplog.OpBody{
-			Entity: oplog.EntityRef{Type: oplog.EntityUser, ID: []byte("u1")},
+			Entity: oplog.EntityRef{Type: oplog.EntitySeatLease, ID: bytes.Repeat([]byte{0x33}, 32)},
 			Action: oplog.ActionPut,
 		},
 	}
@@ -538,7 +623,7 @@ func TestKeyDefReturnsDefensiveCopy(t *testing.T) {
 	kd.Public[0] ^= 0xff
 
 	got := signer.KeyDef()
-	if got.Scopes[0] != "users:write" {
+	if got.Scopes[0] != "res:lease" {
 		t.Fatalf("signer scopes mutated: %v", got.Scopes)
 	}
 	if bytes.Equal(got.Public, kd.Public) {

@@ -1,6 +1,11 @@
 // Package signing signs MeshVPN oplog operations using delegated chain keys
 // (RoleAdmin or RoleService) without holding a root key or chain:* scope.
 //
+// Per ADR-0034 section 4 and ADR-0037, delegated admin and service keys must
+// not carry or sign users:write operations (users, devices, groups); those
+// operations are reserved for people signing with root keys until a delegation
+// ADR is accepted. res:lease remains permitted.
+//
 // This package is plain Go with no framework or engine imports (ADR-0034,
 // ADR-0037). It touches no wall-clock time, randomness, filesystem, or network.
 package signing
@@ -22,6 +27,8 @@ const (
 	ownSuffix = "@own"
 	// chainScopePrefix forbids both chain:* and any hypothetical chain sub-scope.
 	chainScopePrefix = "chain:"
+	// usersWriteScope is reserved for people signing with root keys (ADR-0034 §4, ADR-0037).
+	usersWriteScope = "users:write"
 )
 
 // Errors returned when constructing a DelegatedSigner or signing an operation.
@@ -90,7 +97,7 @@ type DelegatedSigner struct {
 
 // NewDelegatedSigner validates key against state and returns a signer bound to
 // (networkID, trustHead, incarnation). Keys with RoleRoot, RoleRecovery, any
-// unknown role, or any chain:* scope are strictly rejected.
+// unknown role, any chain:* scope, or users:write are strictly rejected.
 func NewDelegatedSigner(
 	state *chain.State,
 	networkID, trustHead chain.Hash,
@@ -121,7 +128,7 @@ func NewDelegatedSigner(
 		return nil, fmt.Errorf("%w: %d", ErrForbiddenRole, kd.Role)
 	}
 	for _, scope := range kd.Scopes {
-		if scope == chain.ScopeChain || strings.HasPrefix(scope, chainScopePrefix) {
+		if scope == chain.ScopeChain || strings.HasPrefix(scope, chainScopePrefix) || scope == usersWriteScope {
 			return nil, fmt.Errorf("%w: %q", ErrForbiddenScope, scope)
 		}
 	}
@@ -183,6 +190,9 @@ func (s *DelegatedSigner) SignOp(op *oplog.Op) error {
 	scope, ok := RequiredScope(op.Body.Entity.Type, op.Body.Action)
 	if !ok {
 		return fmt.Errorf("%w: entity=%d action=%d", ErrUnsupportedOp, op.Body.Entity.Type, op.Body.Action)
+	}
+	if scope == usersWriteScope {
+		return fmt.Errorf("%w: %q is reserved for root keys until a delegation ADR is accepted", ErrForbiddenScope, scope)
 	}
 	if !hasScope(&s.keyDef, scope) {
 		return fmt.Errorf("%w: need %q", ErrMissingScope, scope)
