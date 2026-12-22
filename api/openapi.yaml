@@ -4,17 +4,35 @@ info:
   version: 0.2.0
   description: >-
     General-purpose MeshVPN control API; the admin UI is one of its clients.
-    Operations requiring a users:write oplog signature (users, devices, and
-    groups writes) are BLOCKED pending the delegation ADR because ADR-0034
-    section 4 and ADR-0037 reserve those signatures for people using root keys.
+    JSON request bodies are capped at 64 KiB and reject unknown fields and
+    trailing data with 422 `validation_error`. Operations requiring a
+    users:write oplog signature (users, devices, and groups writes) are BLOCKED
+    pending the delegation ADR because ADR-0034 section 4 and ADR-0037 reserve
+    those signatures for people using root keys.
 servers:
   - url: http://127.0.0.1:18200
     description: Local development server (example)
 paths:
+  /up:
+    get:
+      operationId: healthShow
+      summary: Health check.
+      security: []
+      responses:
+        "200":
+          description: Service is running.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
   /api/v1/auth/login:
     post:
       operationId: authLogin
       summary: Log in as an operator and receive a session token.
+      description: >-
+        Rate-limited per IP (default 20/min) before per account (default 5/min)
+        so an exhausted IP cannot lock out arbitrary accounts. Rejects request
+        bodies larger than 64 KiB with 422.
       security: []
       requestBody:
         required: true
@@ -30,7 +48,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/AuthSession"
         "401":
-          $ref: "#/components/responses/Unauthorized"
+          $ref: "#/components/responses/InvalidCredentials"
         "422":
           $ref: "#/components/responses/ValidationError"
         "429":
@@ -446,13 +464,18 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
     post:
       operationId: seatsCreate
       summary: Assign (lease) a seat on a resource to a device or node.
       description: >-
-        Requires permission `seats:create`. Corresponds to an EntitySeatLease
-        Put operation (`res:lease` oplog scope, permitted for delegated keys
-        under ADR-0034 section 4 and ADR-0037).
+        Requires permission `seats:create`. Rate-limited per operator on the
+        shared `seats:mutate` bucket (60 requests/min). Corresponds to an
+        EntitySeatLease Put operation (`res:lease` oplog scope, permitted for
+        delegated keys under ADR-0034 section 4 and ADR-0037). Fails closed
+        with 503 if the delegated signer is unconfigured/invalid or the
+        authority submit outcome is ambiguous.
       parameters:
         - $ref: "#/components/parameters/NetworkId"
         - $ref: "#/components/parameters/ResourceId"
@@ -479,14 +502,22 @@ paths:
           $ref: "#/components/responses/Conflict"
         "422":
           $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /api/v1/networks/{networkId}/resources/{resourceId}/seats/{seatId}:
     delete:
       operationId: seatsRevoke
       summary: Release (tombstone) a seat lease on a resource.
       description: >-
-        Requires permission `seats:revoke`. Corresponds to an EntitySeatLease
-        Tombstone operation (`res:lease` oplog scope, permitted for delegated
-        keys under ADR-0034 section 4 and ADR-0037).
+        Requires permission `seats:revoke`. Rate-limited per operator on the
+        shared `seats:mutate` bucket (60 requests/min). Corresponds to an
+        EntitySeatLease Tombstone operation (`res:lease` oplog scope, permitted
+        for delegated keys under ADR-0034 section 4 and ADR-0037). Revocations
+        are reserved atomically so concurrent or repeated revokes return 409;
+        fails closed with 503 if the delegated signer is unconfigured/invalid or
+        the authority submit outcome is ambiguous.
       parameters:
         - $ref: "#/components/parameters/NetworkId"
         - $ref: "#/components/parameters/ResourceId"
@@ -502,11 +533,19 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /api/v1/broadcasting/auth:
     post:
       operationId: broadcastingAuth
       summary: Authorize a private realtime channel subscription.
-      description: Requires permission `realtime:subscribe`.
+      description: >-
+        Requires permission `realtime:subscribe`. Rate-limited per operator on
+        the `broadcasting:auth` bucket (60 requests/min).
       responses:
         "200":
           description: Subscription authorized.
@@ -514,6 +553,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
 components:
   parameters:
     NetworkId:
@@ -582,6 +623,12 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/ApiError"
+    InvalidCredentials:
+      description: Invalid operator credentials, disabled operator, or ungranted network.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
     Forbidden:
       description: Caller lacks the required permission.
       content:
@@ -601,7 +648,7 @@ components:
           schema:
             $ref: "#/components/schemas/ApiError"
     ValidationError:
-      description: Request payload failed validation.
+      description: Request payload or path parameter failed validation, or JSON body exceeded 64 KiB.
       content:
         application/json:
           schema:
@@ -618,7 +665,23 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/ApiError"
+    ServiceUnavailable:
+      description: Required signer or authority dependency is unavailable, or submit outcome is ambiguous.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
   schemas:
+    HealthResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          examples:
+            - ok
     ApiError:
       type: object
       additionalProperties: false
@@ -630,11 +693,13 @@ components:
           type: string
           examples:
             - validation_error
+            - invalid_credentials
             - unauthorized
             - forbidden
             - not_found
             - conflict
             - rate_limited
+            - service_unavailable
         message:
           type: string
         errors:
@@ -653,11 +718,18 @@ components:
       properties:
         networkId:
           type: string
+          minLength: 1
+          maxLength: 128
         handle:
           type: string
+          minLength: 1
+          maxLength: 128
         credential:
           type: string
           format: password
+          minLength: 1
+          maxLength: 72
+          description: Operator password (maximum 72 UTF-8 bytes).
     OperatorSummary:
       type: object
       additionalProperties: false
@@ -1549,6 +1621,9 @@ components:
           type: integer
           minimum: 0
           maximum: 65534
+          description: >-
+            For resources with `capacityMode=fixed`, must be less than
+            `capacity` (zero or negative capacity is rejected with 422).
         holderKind:
           $ref: "#/components/schemas/SeatHolderKind"
         holderId:
@@ -1561,7 +1636,7 @@ components:
           type: integer
           format: int64
           minimum: 0
-          description: Required when `holderKind=device`.
+          description: Required when `holderKind=device`; must be omitted when `holderKind=node`.
         beneficiaryUserId:
           type: string
           description: Optional hex-encoded 16-byte EntityUser ID.
@@ -1575,7 +1650,9 @@ components:
           type: integer
           format: int64
           minimum: 0
-          description: Optional owner epoch to return to if this lease is a loan.
+          description: >-
+            Optional owner epoch to return to if this lease is a loan (must be
+            less than the allocated `leaseEpoch`).
   securitySchemes:
     bearerAuth:
       type: http
