@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"time"
 
 	"go.laravel.com/db"
 
+	"meshvpn.local/admin-api/internal/domain"
 	"meshvpn.local/admin-api/internal/domain/seats"
 )
 
@@ -189,6 +191,138 @@ func (SeatsStore) MaxSeatEpoch(ctx context.Context, networkID, resourceID string
 		return 0, nil
 	}
 	return uint64(*row.MaxEpoch), nil
+}
+
+func getResourceForUpdate(ctx context.Context, networkID, resourceID string) (seats.Resource, error) {
+	query := `
+		select r.resource_id, r.label, r.provider, r.kind, r.delivery,
+		       r.capacity_mode, r.capacity, 0 as active_seats,
+		       r.source_gen, r.expire_at, r.status, r.tags_json, r.updated_at_ms
+		from resources r
+		where r.network_id = ? and r.resource_id = ?
+	`
+	// PostgreSQL uses READ COMMITTED by default, so lock the parent resource row
+	// to serialize epoch allocation and reservation promotion across instances.
+	// SQLite opens write transactions with BEGIN IMMEDIATE.
+	if db.From(ctx).Dialect() == db.Postgres {
+		query += " for update"
+	}
+	row, err := db.SelectOne[resourceRow](ctx, query, networkID, resourceID)
+	if err != nil {
+		return seats.Resource{}, mapDBError(err)
+	}
+	return toDomainResource(row)
+}
+
+func (s SeatsStore) ReserveSeat(ctx context.Context, networkID, resourceID string, in seats.ReserveSeatInput) (seats.SeatReservation, error) {
+	var out seats.SeatReservation
+	err := db.Transaction(ctx, func(txCtx context.Context) error {
+		res, err := getResourceForUpdate(txCtx, networkID, resourceID)
+		if err != nil {
+			return err
+		}
+		if res.CapacityMode == "fixed" && res.Capacity != nil && in.SeatIdx >= uint64(*res.Capacity) {
+			return &domain.ValidationError{Field: "seatIdx", Message: "seatIdx exceeds fixed resource capacity"}
+		}
+
+		type countRow struct {
+			Cnt int64 `db:"cnt"`
+		}
+		active, err := db.SelectOne[countRow](txCtx,
+			"select count(*) as cnt from seat_leases where network_id = ? and resource_id = ? and seat_idx = ? and state in (?, ?)",
+			networkID, resourceID, int64(in.SeatIdx), seats.SeatStateActive, seats.SeatStateDraining,
+		)
+		if err != nil {
+			return mapDBError(err)
+		}
+		if active.Cnt > 0 {
+			return domain.ErrConflict
+		}
+
+		reserved, err := db.SelectOne[countRow](txCtx,
+			"select count(*) as cnt from seat_lease_reservations where network_id = ? and resource_id = ? and seat_idx = ?",
+			networkID, resourceID, int64(in.SeatIdx),
+		)
+		if err != nil {
+			return mapDBError(err)
+		}
+		if reserved.Cnt > 0 {
+			return domain.ErrConflict
+		}
+
+		maxEpoch, err := s.MaxSeatEpoch(txCtx, networkID, resourceID, in.SeatIdx)
+		if err != nil {
+			return err
+		}
+		if maxEpoch >= math.MaxInt64 {
+			return domain.ErrConflict
+		}
+		epoch := maxEpoch + 1
+		if in.LoanOfEpoch != nil && *in.LoanOfEpoch >= epoch {
+			return &domain.ValidationError{Field: "loanOfEpoch", Message: "loanOfEpoch must be less than lease epoch"}
+		}
+
+		seatID := in.SeatID(epoch)
+		now := time.UnixMilli(in.ReservedAt).UTC()
+		if _, err := db.Table("seat_lease_reservations").InsertGetID(txCtx, db.Values{
+			"network_id":  networkID,
+			"resource_id": resourceID,
+			"seat_idx":    int64(in.SeatIdx),
+			"lease_epoch": int64(epoch),
+			"seat_id":     seatID,
+			"created_at":  now,
+			"updated_at":  now,
+		}); err != nil {
+			return mapDBError(err)
+		}
+
+		out = seats.SeatReservation{
+			SeatID:     seatID,
+			Resource:   res,
+			SeatIdx:    in.SeatIdx,
+			LeaseEpoch: epoch,
+			ReservedAt: in.ReservedAt,
+		}
+		return nil
+	})
+	if err != nil {
+		return seats.SeatReservation{}, err
+	}
+	return out, nil
+}
+
+func (s SeatsStore) CommitSeatReservation(ctx context.Context, networkID string, seat seats.SeatLease) error {
+	return db.Transaction(ctx, func(txCtx context.Context) error {
+		// Lock the parent resource row in the same order as ReserveSeat so
+		// concurrent reservations never observe the reservation deleted before
+		// the seat_leases row is committed.
+		if _, err := getResourceForUpdate(txCtx, networkID, seat.ResourceID); err != nil {
+			return err
+		}
+		res, err := db.Exec(txCtx,
+			"delete from seat_lease_reservations where network_id = ? and resource_id = ? and seat_id = ? and seat_idx = ? and lease_epoch = ?",
+			networkID, seat.ResourceID, seat.ID, int64(seat.SeatIdx), int64(seat.LeaseEpoch),
+		)
+		if err != nil {
+			return mapDBError(err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return domain.ErrConflict
+		}
+		return s.SaveSeat(txCtx, networkID, seat)
+	})
+}
+
+func (SeatsStore) ReleaseSeatReservation(ctx context.Context, networkID, resourceID, seatID string) error {
+	_, err := db.Exec(ctx,
+		"delete from seat_lease_reservations where network_id = ? and resource_id = ? and seat_id = ?",
+		networkID, resourceID, seatID,
+	)
+	return mapDBError(err)
 }
 
 func (SeatsStore) SaveSeat(ctx context.Context, networkID string, seat seats.SeatLease) error {

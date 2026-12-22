@@ -27,6 +27,25 @@ const (
 	maxHolderIDLen  = 32
 )
 
+// ReserveSeatInput describes the seat slot to reserve atomically before signing.
+type ReserveSeatInput struct {
+	SeatIdx     uint64
+	LoanOfEpoch *uint64
+	ReservedAt  int64
+	// SeatID computes the deterministic lowercase hex EntitySeatLease ID for epoch.
+	SeatID func(epoch uint64) string
+}
+
+// SeatReservation holds an atomically reserved (seat_idx, lease_epoch) slot
+// until the authority submit is definitively committed or rejected.
+type SeatReservation struct {
+	SeatID     string
+	Resource   Resource
+	SeatIdx    uint64
+	LeaseEpoch uint64
+	ReservedAt int64
+}
+
 // Store persists read views of resources and seat leases projected from the
 // network oplog and written after authority acceptance.
 type Store interface {
@@ -34,8 +53,9 @@ type Store interface {
 	GetResource(ctx context.Context, networkID, resourceID string) (Resource, error)
 	ListSeats(ctx context.Context, networkID, resourceID string) ([]SeatLease, error)
 	GetSeat(ctx context.Context, networkID, resourceID, seatID string) (SeatLease, error)
-	MaxSeatEpoch(ctx context.Context, networkID, resourceID string, seatIdx uint64) (uint64, error)
-	SaveSeat(ctx context.Context, networkID string, seat SeatLease) error
+	ReserveSeat(ctx context.Context, networkID, resourceID string, in ReserveSeatInput) (SeatReservation, error)
+	CommitSeatReservation(ctx context.Context, networkID string, seat SeatLease) error
+	ReleaseSeatReservation(ctx context.Context, networkID, resourceID, seatID string) error
 	MarkSeatReleased(ctx context.Context, networkID, resourceID, seatID string, updatedAt int64) error
 }
 
@@ -155,39 +175,28 @@ func (s *Service) IssueSeat(ctx context.Context, sub *authz.Subject, networkID, 
 		return SeatLease{}, err
 	}
 
-	res, err := s.store.GetResource(ctx, networkID, resourceID)
-	if err != nil {
-		return SeatLease{}, err
-	}
-	if res.CapacityMode == "fixed" && res.Capacity != nil && in.SeatIdx >= uint64(*res.Capacity) {
-		return SeatLease{}, &domain.ValidationError{Field: "seatIdx", Message: "seatIdx exceeds fixed resource capacity"}
-	}
-
-	existingSeats, err := s.store.ListSeats(ctx, networkID, resourceID)
-	if err != nil {
-		return SeatLease{}, err
-	}
-	for _, st := range existingSeats {
-		if st.SeatIdx == in.SeatIdx && (st.State == SeatStateActive || st.State == SeatStateDraining) {
-			return SeatLease{}, domain.ErrConflict
-		}
-	}
-
-	maxEpoch, err := s.store.MaxSeatEpoch(ctx, networkID, resourceID, in.SeatIdx)
-	if err != nil {
-		return SeatLease{}, err
-	}
-	epoch := maxEpoch + 1
-	if in.LoanOfEpoch != nil && *in.LoanOfEpoch >= epoch {
-		return SeatLease{}, &domain.ValidationError{Field: "loanOfEpoch", Message: "loanOfEpoch must be less than lease epoch"}
-	}
-
 	submitter, err := s.resolveSubmitter(ctx, networkID)
 	if err != nil {
 		return SeatLease{}, err
 	}
 
 	now := s.clock.NowUTC(ctx)
+	reservation, err := s.store.ReserveSeat(ctx, networkID, resourceID, ReserveSeatInput{
+		SeatIdx:     in.SeatIdx,
+		LoanOfEpoch: in.LoanOfEpoch,
+		ReservedAt:  now.UnixMilli(),
+		SeatID: func(epoch uint64) string {
+			id := oplog.SeatLeaseID(resBytes, in.SeatIdx, epoch)
+			return hex.EncodeToString(id[:])
+		},
+	})
+	if err != nil {
+		return SeatLease{}, err
+	}
+	res := reservation.Resource
+	epoch := reservation.LeaseEpoch
+	seatID := reservation.SeatID
+
 	opTime := s.nextHLC(now)
 
 	put := controlplane.SeatLeasePut{
@@ -209,6 +218,9 @@ func (s *Service) IssueSeat(ctx context.Context, sub *authz.Subject, networkID, 
 
 	resp, opHash, err := submitter.SubmitSeatLeasePut(ctx, put)
 	if err != nil {
+		if shouldReleaseReservation(err, opHash) {
+			_ = s.store.ReleaseSeatReservation(ctx, networkID, resourceID, seatID)
+		}
 		_ = s.appendAudit(ctx, sub, networkID, "seat.issued", audit.OutcomeFailure, resourceID, remoteIP, map[string]any{
 			"resource_id": resourceID,
 			"seat_idx":    in.SeatIdx,
@@ -219,6 +231,7 @@ func (s *Service) IssueSeat(ctx context.Context, sub *authz.Subject, networkID, 
 		return SeatLease{}, mapSubmitError(err)
 	}
 	if resp.Status == sync.SubmitRejected {
+		_ = s.store.ReleaseSeatReservation(ctx, networkID, resourceID, seatID)
 		_ = s.appendAudit(ctx, sub, networkID, "seat.issued", audit.OutcomeFailure, resourceID, remoteIP, map[string]any{
 			"resource_id": resourceID,
 			"seat_idx":    in.SeatIdx,
@@ -227,9 +240,6 @@ func (s *Service) IssueSeat(ctx context.Context, sub *authz.Subject, networkID, 
 		})
 		return SeatLease{}, fmt.Errorf("%w: authority rejected seat lease", domain.ErrConflict)
 	}
-
-	seatIDBytes := oplog.SeatLeaseID(resBytes, in.SeatIdx, epoch)
-	seatID := hex.EncodeToString(seatIDBytes[:])
 
 	var notAfter *int64
 	if in.NotAfter != nil && *in.NotAfter <= math.MaxInt64 {
@@ -258,7 +268,7 @@ func (s *Service) IssueSeat(ctx context.Context, sub *authz.Subject, networkID, 
 		UpdatedAt:         now.UnixMilli(),
 		OpHash:            hex.EncodeToString(opHash[:]),
 	}
-	if err := s.store.SaveSeat(ctx, networkID, lease); err != nil {
+	if err := s.store.CommitSeatReservation(ctx, networkID, lease); err != nil {
 		return SeatLease{}, err
 	}
 	if err := s.appendAudit(ctx, sub, networkID, "seat.issued", audit.OutcomeSuccess, seatID, remoteIP, map[string]any{
@@ -465,6 +475,23 @@ func decodeLowerHex(s string, minBytes, maxBytes int, field string) ([]byte, err
 		return nil, &domain.ValidationError{Field: field, Message: fmt.Sprintf("%s has invalid byte length", field)}
 	}
 	return b, nil
+}
+
+// shouldReleaseReservation returns true only when SubmitSeatLeasePut failed
+// before signing/reserving a PendingOp, so releasing the seat reservation
+// cannot allow another caller to sign a conflicting lease for the same
+// (seat_idx, lease_epoch) while a PendingOp may exist.
+func shouldReleaseReservation(err error, opHash oplog.Hash) bool {
+	if opHash != (oplog.Hash{}) {
+		return false
+	}
+	if errors.Is(err, controlplane.ErrAmbiguousSubmit) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return true
 }
 
 func mapSubmitError(err error) error {

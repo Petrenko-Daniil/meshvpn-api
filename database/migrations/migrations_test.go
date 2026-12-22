@@ -99,4 +99,58 @@ func TestMigrationsRunAndAuditLogsAreAppendOnly(t *testing.T) {
 	); err == nil {
 		t.Fatal("expected last_seq=0 with non-empty prev_op_hash to be rejected")
 	}
+
+	// Seat lease reservation uniqueness and seat_leases partial unique index.
+	if _, err := db.Exec(ctx,
+		`insert into networks (id, name, authority_node, peers_count, region, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?)`,
+		netID, "mig-net", "192.0.2.10:8443", 1, "eu-central", now, now,
+	); err != nil {
+		t.Fatalf("insert network failed: %v", err)
+	}
+	resID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	holderID := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	if _, err := db.Exec(ctx,
+		`insert into seat_lease_reservations (network_id, resource_id, seat_idx, lease_epoch, seat_id, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?)`,
+		netID, resID, 0, 1, "1111111111111111111111111111111111111111111111111111111111111111", now, now,
+	); err != nil {
+		t.Fatalf("insert valid seat_lease_reservation failed: %v", err)
+	}
+	if _, err := db.Exec(ctx,
+		`insert into seat_lease_reservations (network_id, resource_id, seat_idx, lease_epoch, seat_id, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?)`,
+		netID, resID, 0, 2, "2222222222222222222222222222222222222222222222222222222222222222", now, now,
+	); err == nil {
+		t.Fatal("expected duplicate seat_lease_reservation for same seat_idx to fail")
+	}
+
+	if _, err := db.Exec(ctx,
+		`insert into seat_leases (network_id, resource_id, seat_id, seat_idx, lease_epoch, holder_kind, holder_id, state, source_gen, op_hash, updated_at_ms, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		netID, resID, "3333333333333333333333333333333333333333333333333333333333333333", 0, 1, "node", holderID, "released", 0, opHash, 1, now, now,
+	); err != nil {
+		t.Fatalf("insert released seat lease epoch 1 failed: %v", err)
+	}
+	if _, err := db.Exec(ctx,
+		`insert into seat_leases (network_id, resource_id, seat_id, seat_idx, lease_epoch, holder_kind, holder_id, state, source_gen, op_hash, updated_at_ms, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		netID, resID, "4444444444444444444444444444444444444444444444444444444444444444", 0, 2, "node", holderID, "released", 0, opHash, 2, now, now,
+	); err != nil {
+		t.Fatalf("insert released seat lease epoch 2 failed: %v", err)
+	}
+	if _, err := db.Exec(ctx,
+		`insert into seat_leases (network_id, resource_id, seat_id, seat_idx, lease_epoch, holder_kind, holder_id, state, source_gen, op_hash, updated_at_ms, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		netID, resID, "5555555555555555555555555555555555555555555555555555555555555555", 0, 3, "node", holderID, "active", 0, opHash, 3, now, now,
+	); err != nil {
+		t.Fatalf("insert active seat lease epoch 3 failed: %v", err)
+	}
+	if _, err := db.Exec(ctx,
+		`insert into seat_leases (network_id, resource_id, seat_id, seat_idx, lease_epoch, holder_kind, holder_id, state, source_gen, op_hash, updated_at_ms, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		netID, resID, "6666666666666666666666666666666666666666666666666666666666666666", 0, 4, "node", holderID, "draining", 0, opHash, 4, now, now,
+	); err == nil {
+		t.Fatal("expected second active/draining seat lease for same seat_idx to fail")
+	}
 }
