@@ -207,7 +207,7 @@ func TestUnknownUserStillRunsHasherAndWritesAudit(t *testing.T) {
 	clk := &fixedClock{now: time.Date(2026, 12, 20, 5, 0, 0, 0, time.UTC)}
 	svc := auth.NewService(tx, store, hasher, newFakeLimiter(5, 20), authz.NewDefaultPolicy(), clk, time.Hour)
 
-	_, err := svc.Login(context.Background(), auth.LoginInput{
+	_, err := svc.Login(context.Background(), auth.LoginInput{ //nolint:gosec // fake credential fixture for unknown-user test
 		NetworkID:  "net-eu-01",
 		Handle:     "nobody",
 		Credential: "FAKE-CREDENTIAL-123",

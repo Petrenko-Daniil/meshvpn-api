@@ -30,9 +30,15 @@ type CreateOperator struct {
 	Stdin io.Reader
 }
 
-func (*CreateOperator) Name() string        { return "operator:create" }
-func (*CreateOperator) Description() string { return "Create an admin operator account (reads password from prompt or stdin)" }
+// Name returns the console command name.
+func (*CreateOperator) Name() string { return "operator:create" }
 
+// Description returns a short description of the command.
+func (*CreateOperator) Description() string {
+	return "Create an admin operator account (reads password from prompt or stdin)"
+}
+
+// Flags registers command-line flags for CreateOperator.
 func (cmd *CreateOperator) Flags(flags *flag.FlagSet) {
 	flags.StringVar(&cmd.handle, "handle", "", "Operator handle (2-64 ASCII chars)")
 	flags.StringVar(&cmd.role, "role", string(authz.RoleOwner), "Operator role (currently only 'owner')")
@@ -40,6 +46,7 @@ func (cmd *CreateOperator) Flags(flags *flag.FlagSet) {
 	flags.BoolVar(&cmd.passwordStdin, "password-stdin", false, "Read the operator password from standard input")
 }
 
+// Run executes the operator:create console command.
 func (cmd *CreateOperator) Run(ctx context.Context, c *console.Console) error {
 	handle := strings.TrimSpace(cmd.handle)
 	if handle == "" {

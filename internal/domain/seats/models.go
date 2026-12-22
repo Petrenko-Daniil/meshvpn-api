@@ -66,6 +66,7 @@ type CreateSeatLeaseInput struct {
 	LoanOfEpoch       *uint64 `json:"loanOfEpoch,omitempty"`
 }
 
+// Seat holder kinds and lifecycle states.
 const (
 	HolderKindDevice = "device"
 	HolderKindNode   = "node"

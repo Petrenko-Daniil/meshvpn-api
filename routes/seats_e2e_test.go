@@ -130,7 +130,7 @@ func (m *memSignerStore) ClearPendingOp(_ context.Context, networkID string, inc
 	return nil
 }
 
-func (m *memSignerStore) UpdateChainHead(_ context.Context, networkID string, incarnation, expectedLastSeq, newSeq uint64, prevOpHash string, updatedAt time.Time) error {
+func (m *memSignerStore) UpdateChainHead(_ context.Context, networkID string, _, _, newSeq uint64, prevOpHash string, updatedAt time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st := m.states[networkID]

@@ -1,3 +1,4 @@
+// Package auth implements operator authentication, sessions, and account creation.
 package auth
 
 import (

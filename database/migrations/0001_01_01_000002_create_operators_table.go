@@ -1,3 +1,4 @@
+// Package migrations defines the database schema migrations for the admin API.
 package migrations
 
 import (

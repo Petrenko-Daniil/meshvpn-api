@@ -368,7 +368,7 @@ func postCBOR(
 	if err != nil {
 		return 0, nil, 0, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	ct := resp.Header.Get("Content-Type")
 	mediaType, _, err := mime.ParseMediaType(ct)
@@ -439,7 +439,7 @@ func compilePeer(raw Peer, clientCert tls.Certificate) (pinnedPeer, error) {
 	if raw.SignKey != "" {
 		b, err := decodePin32(raw.SignKey)
 		if err != nil {
-			return pinnedPeer{}, fmt.Errorf("%w: sign_key: %v", ErrInvalidPin, err)
+			return pinnedPeer{}, fmt.Errorf("%w: sign_key: %w", ErrInvalidPin, err)
 		}
 		pp.hasSignKey = true
 		pp.signKey = b
@@ -447,7 +447,7 @@ func compilePeer(raw Peer, clientCert tls.Certificate) (pinnedPeer, error) {
 	if raw.NodeID != "" {
 		b, err := decodePin32(raw.NodeID)
 		if err != nil {
-			return pinnedPeer{}, fmt.Errorf("%w: node_id: %v", ErrInvalidPin, err)
+			return pinnedPeer{}, fmt.Errorf("%w: node_id: %w", ErrInvalidPin, err)
 		}
 		pp.hasNodeID = true
 		pp.nodeID = b

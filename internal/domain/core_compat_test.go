@@ -33,7 +33,7 @@ func TestWorkspaceCoreAndSpecCompat(t *testing.T) {
 		Author:    oplog.SignerID{Key: pub[:], Incarnation: 1},
 		Seq:       1,
 		TrustHead: make([]byte, 32),
-		Time:      uint64(time.Now().UTC().Unix()),
+		Time:      uint64(max(time.Now().UTC().Unix(), 0)),
 		Body: oplog.OpBody{
 			Entity: oplog.EntityRef{Type: oplog.EntityNetwork, ID: []byte("net-test-compat")},
 			Action: oplog.ActionPut,

@@ -1,3 +1,4 @@
+// Package services wires domain services and adapters into the application container.
 package services
 
 import (

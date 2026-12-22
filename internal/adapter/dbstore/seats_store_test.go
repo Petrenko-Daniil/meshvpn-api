@@ -25,7 +25,6 @@ import (
 	"meshvpn.local/admin-api/internal/domain/signing"
 	"meshvpn.local/core/chain"
 	meshcrypto "meshvpn.local/core/crypto"
-	"meshvpn.local/core/env"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
 	"meshvpn.local/core/sync"
@@ -34,15 +33,6 @@ import (
 type fixedDomainClock time.Time
 
 func (c fixedDomainClock) NowUTC(context.Context) time.Time { return time.Time(c).UTC() }
-
-type fixedSyncClock int64
-
-func (c fixedSyncClock) Now() int64                        { return int64(c) }
-func (c fixedSyncClock) AfterFunc(int64, func()) env.Timer { return noopTimer{} }
-
-type noopTimer struct{}
-
-func (noopTimer) Stop() bool { return false }
 
 func openSharedSQLiteInstance(t *testing.T, dbPath string, migrate bool) (context.Context, *db.DB) {
 	t.Helper()
@@ -334,7 +324,7 @@ func (m *memSignerStore) ClearPendingOp(_ context.Context, networkID string, inc
 	return nil
 }
 
-func (m *memSignerStore) UpdateChainHead(_ context.Context, networkID string, incarnation, expectedLastSeq, newSeq uint64, prevOpHash string, updatedAt time.Time) error {
+func (m *memSignerStore) UpdateChainHead(_ context.Context, networkID string, _, _, newSeq uint64, prevOpHash string, updatedAt time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st := m.states[networkID]

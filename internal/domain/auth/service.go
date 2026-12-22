@@ -18,6 +18,7 @@ import (
 	"meshvpn.local/admin-api/internal/domain/fleet"
 )
 
+// Validation bounds for operator credentials, handles, and network IDs.
 const (
 	MinPasswordLen   = 8
 	MaxPasswordBytes = 72

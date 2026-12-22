@@ -1,3 +1,4 @@
+// Package httpx provides HTTP middleware, routing, and JSON helpers for the admin API.
 package httpx
 
 import (
@@ -22,6 +23,7 @@ type AuthPrincipal struct {
 	Principal *domainauth.Principal
 }
 
+// AuthIdentifier returns the operator ID formatted as a decimal string.
 func (a AuthPrincipal) AuthIdentifier() string {
 	if a.Principal == nil {
 		return ""
@@ -29,7 +31,10 @@ func (a AuthPrincipal) AuthIdentifier() string {
 	return strconv.FormatInt(a.Principal.Subject.OperatorID, 10)
 }
 
-func (AuthPrincipal) AuthPassword() string      { return "" }
+// AuthPassword returns an empty string because bearer auth does not use passwords.
+func (AuthPrincipal) AuthPassword() string { return "" }
+
+// AuthRememberToken returns an empty string because API sessions are stateless.
 func (AuthPrincipal) AuthRememberToken() string { return "" }
 
 // BearerAuth is a thin named middleware wrapping go.laravel.com/auth.Via so
@@ -64,6 +69,7 @@ func NewBearerAuth(resolve func(r *web.Request) TokenAuthenticator) BearerAuth {
 	return BearerAuth{guard: guard}
 }
 
+// Handle delegates bearer token authentication to the wrapped guard middleware.
 func (m BearerAuth) Handle(r *web.Request, next web.Next) *web.Response {
 	return m.guard.Handle(r, next)
 }

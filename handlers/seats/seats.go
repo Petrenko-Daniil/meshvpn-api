@@ -1,3 +1,4 @@
+// Package seats provides HTTP handlers for resources and seat leases.
 package seats
 
 import (

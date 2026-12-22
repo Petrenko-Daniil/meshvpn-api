@@ -506,10 +506,10 @@ func shouldReleaseReservation(err error, opHash oplog.Hash) bool {
 
 func mapSubmitError(err error) error {
 	if errors.Is(err, controlplane.ErrPendingOpExists) || errors.Is(err, controlplane.ErrChainConflict) {
-		return fmt.Errorf("%w: %v", domain.ErrConflict, err)
+		return fmt.Errorf("%w: %w", domain.ErrConflict, err)
 	}
 	if errors.Is(err, controlplane.ErrAmbiguousSubmit) {
-		return fmt.Errorf("%w: %v", domain.ErrUnavailable, err)
+		return fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
 	}
 	return err
 }

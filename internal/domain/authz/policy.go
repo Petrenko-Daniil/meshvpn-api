@@ -1,3 +1,4 @@
+// Package authz implements deny-by-default role and permission authorization.
 package authz
 
 import "meshvpn.local/admin-api/internal/domain"
@@ -6,6 +7,7 @@ import "meshvpn.local/admin-api/internal/domain"
 // can be added to the policy table without changing enforcement points.
 type Role string
 
+// Built-in operator roles.
 const (
 	RoleOwner Role = "owner"
 )
@@ -14,6 +16,7 @@ const (
 // or channel.
 type Permission string
 
+// Atomic authorization permissions enforced by Policy.
 const (
 	PermSessionRead       Permission = "session:read"
 	PermSessionRevoke     Permission = "session:revoke"

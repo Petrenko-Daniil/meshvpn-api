@@ -1,3 +1,4 @@
+// Package ratelimit adapts go.laravel.com/rate to domain/auth login rate limiting.
 package ratelimit
 
 import (
@@ -30,6 +31,7 @@ func NewLoginLimiter(accountPerMinute, ipPerMinute int) *LoginLimiter {
 	}
 }
 
+// AllowLogin enforces the per-IP and per-account login rate limits.
 func (l *LoginLimiter) AllowLogin(ctx context.Context, accountKey, ipKey string) error {
 	// Enforce the per-IP limit first so a single exhausted IP cannot probe or
 	// lock out arbitrary operator accounts without consuming its own quota.
@@ -52,6 +54,7 @@ func (l *LoginLimiter) AllowLogin(ctx context.Context, accountKey, ipKey string)
 	return nil
 }
 
+// ClearAccount resets the login rate limit counter for accountKey.
 func (l *LoginLimiter) ClearAccount(ctx context.Context, accountKey string) error {
 	if accountKey == "" {
 		return nil

@@ -1,3 +1,4 @@
+// Package auth provides HTTP handlers for operator authentication and sessions.
 package auth
 
 import (

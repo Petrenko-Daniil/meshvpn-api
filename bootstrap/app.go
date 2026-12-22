@@ -1,3 +1,4 @@
+// Package bootstrap constructs and configures the admin API application.
 package bootstrap
 
 import (

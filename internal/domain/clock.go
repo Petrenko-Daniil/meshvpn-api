@@ -1,3 +1,4 @@
+// Package domain defines shared domain errors and clock abstractions.
 package domain
 
 import (
@@ -14,6 +15,7 @@ type Clock interface {
 // SystemClock returns the current system time normalized to UTC.
 type SystemClock struct{}
 
+// NowUTC returns the current system time in UTC.
 func (SystemClock) NowUTC(context.Context) time.Time {
 	return time.Now().UTC()
 }

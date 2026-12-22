@@ -122,10 +122,10 @@ func TestParseMasterKey(t *testing.T) {
 		t.Fatalf("empty ParseMasterKey: got %v, want ErrMissingMasterKey", err)
 	}
 
-	secretBad := "not-a-valid-secret-value-12345"
-	if _, err := signerresolver.ParseMasterKey(secretBad); !errors.Is(err, signerresolver.ErrInvalidMasterKey) {
+	badKeyInput := "not-a-valid-secret-value-12345"
+	if _, err := signerresolver.ParseMasterKey(badKeyInput); !errors.Is(err, signerresolver.ErrInvalidMasterKey) {
 		t.Fatalf("bad ParseMasterKey: got %v, want ErrInvalidMasterKey", err)
-	} else if strings.Contains(err.Error(), secretBad) {
+	} else if strings.Contains(err.Error(), badKeyInput) {
 		t.Fatalf("ParseMasterKey error leaked raw secret: %v", err)
 	}
 }
@@ -684,7 +684,7 @@ func (c *cycleDigestClient) SyncOps(context.Context, *sync.SyncOpsRequest) (*syn
 		}, nil
 	}
 	if c.mode == "ops_flood" {
-		if c.opsCalls > 12 {
+		if c.opsCalls < 0 || c.opsCalls > 12 {
 			return nil, errors.New("ops flood was not bounded")
 		}
 		aums := make([][]byte, 500)

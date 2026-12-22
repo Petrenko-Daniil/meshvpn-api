@@ -1,3 +1,4 @@
+// Package servers provides HTTP handlers for network server nodes.
 package servers
 
 import (

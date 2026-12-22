@@ -1,3 +1,4 @@
+// Package dbstore implements domain persistence ports using go.laravel.com/db.
 package dbstore
 
 import (
@@ -43,6 +44,7 @@ func toDomainOperator(r operatorRow) auth.Operator {
 	}
 }
 
+// FindOperatorByHandle loads an operator record by handle.
 func (AuthStore) FindOperatorByHandle(ctx context.Context, handle string) (auth.Operator, error) {
 	row, err := db.SelectOne[operatorRow](ctx,
 		"select id, handle, role, password_hash, disabled_at, created_at, updated_at from operators where handle = ?",
@@ -54,6 +56,7 @@ func (AuthStore) FindOperatorByHandle(ctx context.Context, handle string) (auth.
 	return toDomainOperator(row), nil
 }
 
+// FindOperatorByID loads an operator record by primary key.
 func (AuthStore) FindOperatorByID(ctx context.Context, id int64) (auth.Operator, error) {
 	row, err := db.SelectOne[operatorRow](ctx,
 		"select id, handle, role, password_hash, disabled_at, created_at, updated_at from operators where id = ?",
@@ -65,6 +68,7 @@ func (AuthStore) FindOperatorByID(ctx context.Context, id int64) (auth.Operator,
 	return toDomainOperator(row), nil
 }
 
+// CreateOperator inserts a new operator record and populates op.ID.
 func (AuthStore) CreateOperator(ctx context.Context, op *auth.Operator) error {
 	id, err := db.Table("operators").InsertGetID(ctx, db.Values{
 		"handle":        op.Handle,
@@ -81,6 +85,7 @@ func (AuthStore) CreateOperator(ctx context.Context, op *auth.Operator) error {
 	return nil
 }
 
+// UpdateOperatorPasswordHash updates the stored password hash for operatorID.
 func (AuthStore) UpdateOperatorPasswordHash(ctx context.Context, operatorID int64, passwordHash string, updatedAt time.Time) error {
 	_, err := db.Exec(ctx,
 		"update operators set password_hash = ?, updated_at = ? where id = ?",
@@ -89,6 +94,7 @@ func (AuthStore) UpdateOperatorPasswordHash(ctx context.Context, operatorID int6
 	return mapDBError(err)
 }
 
+// ListOperatorNetworkGrants returns the network-to-role grants for operatorID.
 func (AuthStore) ListOperatorNetworkGrants(ctx context.Context, operatorID int64) (map[string]authz.Role, error) {
 	type grantRow struct {
 		NetworkID string `db:"network_id"`
@@ -108,6 +114,7 @@ func (AuthStore) ListOperatorNetworkGrants(ctx context.Context, operatorID int64
 	return grants, nil
 }
 
+// GetNetworkForOperator loads networkID if operatorID holds a grant for it.
 func (AuthStore) GetNetworkForOperator(ctx context.Context, operatorID int64, networkID string) (fleet.Network, error) {
 	type netRow struct {
 		ID            string    `db:"id"`
@@ -138,6 +145,7 @@ func (AuthStore) GetNetworkForOperator(ctx context.Context, operatorID int64, ne
 	}, nil
 }
 
+// GrantNetworkAccess grants operatorID the given role on networkID.
 func (AuthStore) GrantNetworkAccess(ctx context.Context, operatorID int64, networkID string, role authz.Role, createdAt time.Time) error {
 	// Ensure the target network exists before creating the grant so callers get
 	// a clear ErrNotFound rather than an opaque foreign key error.
@@ -153,6 +161,7 @@ func (AuthStore) GrantNetworkAccess(ctx context.Context, operatorID int64, netwo
 	return mapDBError(err)
 }
 
+// CreateSession inserts a new operator session and populates sess.ID.
 func (AuthStore) CreateSession(ctx context.Context, sess *auth.Session) error {
 	id, err := db.Table("operator_sessions").InsertGetID(ctx, db.Values{
 		"operator_id":  sess.OperatorID,
@@ -185,6 +194,7 @@ type sessionRow struct {
 
 const sessionColumns = `id, operator_id, network_id, token_hash, expires_at, revoked_at, last_used_at, created_ip, created_at`
 
+// FindSessionByTokenHash loads a session by its hashed bearer token.
 func (AuthStore) FindSessionByTokenHash(ctx context.Context, tokenHash string) (auth.Session, error) {
 	row, err := db.SelectOne[sessionRow](ctx,
 		"select "+sessionColumns+" from operator_sessions where token_hash = ?",
@@ -248,6 +258,7 @@ func toDomainSession(row sessionRow) auth.Session {
 	}
 }
 
+// RevokeSession marks sessionID revoked if it has not already been revoked.
 func (AuthStore) RevokeSession(ctx context.Context, sessionID int64, revokedAt time.Time) error {
 	res, err := db.Exec(ctx,
 		"update operator_sessions set revoked_at = ? where id = ? and revoked_at is null",
@@ -262,6 +273,7 @@ func (AuthStore) RevokeSession(ctx context.Context, sessionID int64, revokedAt t
 	return nil
 }
 
+// AppendAudit inserts an immutable audit log entry.
 func (AuthStore) AppendAudit(ctx context.Context, entry audit.Entry) error {
 	encodedDetails, err := audit.EncodeDetails(entry.Details)
 	if err != nil {

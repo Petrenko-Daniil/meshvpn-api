@@ -1,3 +1,4 @@
+// Package audit defines immutable audit log records and detail sanitization.
 package audit
 
 import (
@@ -6,6 +7,7 @@ import (
 	"time"
 )
 
+// Audit outcome values recorded for operator actions.
 const (
 	OutcomeSuccess = "success"
 	OutcomeFailure = "failure"

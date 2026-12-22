@@ -1,3 +1,4 @@
+// Package broadcaster adapts Laravel Reverb broadcasting to domain/realtime.
 package broadcaster
 
 import (
@@ -12,6 +13,7 @@ import (
 // It publishes exclusively to private per-network channels ("private-networks.<id>").
 type ReverbPublisher struct{}
 
+// Publish validates event and broadcasts it to the private network channel.
 func (ReverbPublisher) Publish(ctx context.Context, event realtime.Event) error {
 	if err := event.Validate(); err != nil {
 		return err

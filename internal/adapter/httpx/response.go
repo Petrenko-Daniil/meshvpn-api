@@ -55,7 +55,7 @@ func DecodeJSON(r *web.Request, dst any) error {
 	if r == nil || r.Body == nil {
 		return &domain.ValidationError{Message: "invalid JSON request body"}
 	}
-	defer r.Body.Close()
+	defer func() { _ = r.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes+1))
 	if err != nil {
 		return &domain.ValidationError{Message: "invalid JSON request body"}
@@ -77,7 +77,7 @@ func DecodeJSON(r *web.Request, dst any) error {
 // Error translates domain errors into ApiError JSON responses with stable HTTP
 // status codes and headers. Unexpected errors are delegated to web.Fail so
 // Laravel logs and hides internal details outside debug mode.
-func Error(r *web.Request, err error) *web.Response {
+func Error(_ *web.Request, err error) *web.Response {
 	if err == nil {
 		return NoContent()
 	}

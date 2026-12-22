@@ -1,3 +1,4 @@
+// Package health provides the HTTP health check handler.
 package health
 
 import (

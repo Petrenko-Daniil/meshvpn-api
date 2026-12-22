@@ -1,3 +1,4 @@
+// Package routes registers HTTP API routes and realtime broadcast channels.
 package routes
 
 import (
@@ -17,6 +18,7 @@ import (
 	"meshvpn.local/admin-api/services"
 )
 
+// APIPrefix is the URL prefix under which all JSON API routes are mounted.
 const APIPrefix = "/api/v1"
 
 func resolveAuthenticator(r *web.Request) httpx.TokenAuthenticator {

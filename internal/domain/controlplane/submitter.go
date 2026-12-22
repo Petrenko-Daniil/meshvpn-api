@@ -139,7 +139,7 @@ func (s *Submitter) signReserveAndSubmit(
 func (s *Submitter) submitAndReconcile(ctx context.Context, netID [32]byte, netHex string, pending PendingOp) (*sync.SubmitOpResponse, oplog.Hash, error) {
 	h, err := parseHash32(pending.OpHash)
 	if err != nil {
-		return nil, oplog.Hash{}, fmt.Errorf("%w: pending op hash: %v", ErrChainConflict, err)
+		return nil, oplog.Hash{}, fmt.Errorf("%w: pending op hash: %w", ErrChainConflict, err)
 	}
 	if len(pending.Op) == 0 {
 		return nil, h, fmt.Errorf("%w: empty pending op bytes", ErrChainConflict)

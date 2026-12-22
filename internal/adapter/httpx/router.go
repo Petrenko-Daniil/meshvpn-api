@@ -16,10 +16,10 @@ import (
 
 // Middleware names observed on web.Route.Middleware for route authorization audits.
 var (
-	PublicRouteMiddlewareName      = middlewareTypeName(PublicRoute{})
-	BearerAuthMiddlewareName       = middlewareTypeName(BearerAuth{})
-	RequirePermMiddlewareName      = middlewareTypeName(RequirePermission{})
-	RequireNetPermMiddlewareName   = middlewareTypeName(RequireNetworkPermission{})
+	PublicRouteMiddlewareName    = middlewareTypeName(PublicRoute{})
+	BearerAuthMiddlewareName     = middlewareTypeName(BearerAuth{})
+	RequirePermMiddlewareName    = middlewareTypeName(RequirePermission{})
+	RequireNetPermMiddlewareName = middlewareTypeName(RequireNetworkPermission{})
 )
 
 func middlewareTypeName(m web.Middleware) string {
@@ -30,6 +30,7 @@ func middlewareTypeName(m web.Middleware) string {
 // PublicRoute explicitly marks a route as intentionally unauthenticated.
 type PublicRoute struct{}
 
+// Handle passes the request through unchanged for explicitly public routes.
 func (PublicRoute) Handle(r *web.Request, next web.Next) *web.Response {
 	return next(r)
 }
@@ -40,6 +41,7 @@ type RequirePermission struct {
 	Policy     func(r *web.Request) *authz.Policy
 }
 
+// Handle authorizes the authenticated principal for the configured global permission.
 func (m RequirePermission) Handle(r *web.Request, next web.Next) *web.Response {
 	principal := Principal(r)
 	if principal == nil {
@@ -63,6 +65,7 @@ type RequireNetworkPermission struct {
 	Policy     func(r *web.Request) *authz.Policy
 }
 
+// Handle authorizes the authenticated principal for the configured network permission.
 func (m RequireNetworkPermission) Handle(r *web.Request, next web.Next) *web.Response {
 	principal := Principal(r)
 	if principal == nil {
@@ -225,7 +228,7 @@ func AuditRegisteredRoutes(routes []web.Route, declared []RouteAccess, policy *a
 			errs = append(errs, fmt.Sprintf("route %v %s is marked both public and protected", r.Methods, r.URI))
 			continue
 		}
-		if !hasPublic && !(hasBearer && hasPerm) {
+		if !hasPublic && (!hasBearer || !hasPerm) {
 			errs = append(errs, fmt.Sprintf("route %v %s lacks both an explicit public mark and bearer+permission middleware (middleware=%v)", r.Methods, r.URI, r.Middleware))
 			continue
 		}

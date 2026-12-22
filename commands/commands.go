@@ -1,3 +1,4 @@
+// Package commands defines custom console commands for the admin API.
 package commands
 
 import laravel "go.laravel.com"

@@ -1,3 +1,4 @@
+// Package fleet defines network and server node domain models and ports.
 package fleet
 
 import (
@@ -24,6 +25,7 @@ type ServerReports struct {
 	Trust       TrustReport       `json:"trust"`
 }
 
+// GeoReport describes geolocation verification results for a server node.
 type GeoReport struct {
 	ClaimedRegion      string  `json:"claimedRegion"`
 	DetectedRegion     string  `json:"detectedRegion"`
@@ -34,6 +36,7 @@ type GeoReport struct {
 	CheckedAt          int64   `json:"checkedAt"`
 }
 
+// ResidentialReport describes IP classification and reputation checks for a server node.
 type ResidentialReport struct {
 	IsResidential  bool   `json:"isResidential"`
 	Classification string `json:"classification"`
@@ -43,6 +46,7 @@ type ResidentialReport struct {
 	CheckedAt      int64  `json:"checkedAt"`
 }
 
+// TrustReport describes trust scoring signals for a server node.
 type TrustReport struct {
 	Score           int      `json:"score"`
 	UptimeScore     float64  `json:"uptimeScore"`

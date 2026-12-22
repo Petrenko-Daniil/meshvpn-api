@@ -1,3 +1,4 @@
+// Package realtime defines network-scoped realtime events and the publisher port.
 package realtime
 
 import (

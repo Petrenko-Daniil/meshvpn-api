@@ -12,6 +12,7 @@ import (
 // TxRunner adapts go.laravel.com/db transactions to the domain TxRunner port.
 type TxRunner struct{}
 
+// InTx executes fn inside a database transaction.
 func (TxRunner) InTx(ctx context.Context, fn func(ctx context.Context) error) error {
 	return db.Transaction(ctx, fn)
 }

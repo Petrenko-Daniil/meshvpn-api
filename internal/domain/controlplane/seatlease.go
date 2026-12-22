@@ -284,7 +284,7 @@ func BuildSeatLeasePutOp(in SeatLeasePut) (oplog.Op, error) {
 	set := func(k uint64, v any) error {
 		raw, err := cbor.Marshal(v)
 		if err != nil {
-			return fmt.Errorf("%w: marshal field %d: %v", ErrInvalidSeatLease, k, err)
+			return fmt.Errorf("%w: marshal field %d: %w", ErrInvalidSeatLease, k, err)
 		}
 		fields[k] = raw
 		return nil

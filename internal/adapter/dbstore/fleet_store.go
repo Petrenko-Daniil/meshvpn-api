@@ -15,6 +15,7 @@ import (
 // FleetStore implements domain/fleet.Store using go.laravel.com/db.
 type FleetStore struct{}
 
+// ListNetworksForOperator returns the networks granted to operatorID.
 func (FleetStore) ListNetworksForOperator(ctx context.Context, operatorID int64) ([]fleet.Network, error) {
 	type netRow struct {
 		ID            string    `db:"id"`
@@ -141,6 +142,7 @@ const serverSelectColumns = `
 	reports_json, stream_frozen, telemetry_updated_at
 `
 
+// ListServers returns all server nodes belonging to networkID.
 func (FleetStore) ListServers(ctx context.Context, networkID string) ([]fleet.ServerNode, error) {
 	rows, err := db.Select[serverRow](ctx,
 		"select "+serverSelectColumns+" from servers where network_id = ? order by server_id asc",
@@ -160,6 +162,7 @@ func (FleetStore) ListServers(ctx context.Context, networkID string) ([]fleet.Se
 	return items, nil
 }
 
+// GetServer loads a single server node in networkID by serverID.
 func (FleetStore) GetServer(ctx context.Context, networkID, serverID string) (fleet.ServerNode, error) {
 	row, err := db.SelectOne[serverRow](ctx,
 		"select "+serverSelectColumns+" from servers where network_id = ? and server_id = ?",

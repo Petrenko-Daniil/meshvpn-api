@@ -92,7 +92,7 @@ func (m *memSeatsStore) ReserveSeat(_ context.Context, networkID, resourceID str
 	if !ok {
 		return seats.SeatReservation{}, domain.ErrNotFound
 	}
-	if r.CapacityMode == "fixed" && r.Capacity != nil && in.SeatIdx >= uint64(*r.Capacity) {
+	if r.CapacityMode == "fixed" && r.Capacity != nil && (*r.Capacity <= 0 || in.SeatIdx >= uint64(*r.Capacity)) {
 		return seats.SeatReservation{}, &domain.ValidationError{Field: "seatIdx", Message: "seatIdx exceeds fixed resource capacity"}
 	}
 	prefix := networkID + ":"

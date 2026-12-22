@@ -48,11 +48,15 @@ type ImportSigner struct {
 	Stdin io.Reader
 }
 
+// Name returns the console command name.
 func (*ImportSigner) Name() string { return "signer:import" }
+
+// Description returns a short description of the command.
 func (*ImportSigner) Description() string {
 	return "Import and seal a delegated res:lease signer key after verifying it against a pinned authority"
 }
 
+// Flags registers command-line flags for ImportSigner.
 func (cmd *ImportSigner) Flags(flags *flag.FlagSet) {
 	flags.StringVar(&cmd.networkID, "network", "", "Network ID (64 lowercase hex chars)")
 	flags.StringVar(&cmd.role, "role", "", "Delegated key role ('admin' or 'service'; never 'root' or 'recovery')")
@@ -64,6 +68,7 @@ func (cmd *ImportSigner) Flags(flags *flag.FlagSet) {
 	flags.BoolVar(&cmd.rotate, "rotate", false, "Explicitly replace an existing signer row (fails if state changed or an op is pending)")
 }
 
+// Run executes the signer:import console command.
 func (cmd *ImportSigner) Run(ctx context.Context, c *console.Console) error {
 	netHex := strings.TrimSpace(cmd.networkID)
 	netID, err := signerresolver.ParseHash32Hex(netHex)

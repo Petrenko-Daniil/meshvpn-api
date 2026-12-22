@@ -1,3 +1,4 @@
+// Package clock adapts go.laravel.com/date to domain.Clock.
 package clock
 
 import (
@@ -11,6 +12,7 @@ import (
 // and production code share a single UTC clock source.
 type LaravelClock struct{}
 
+// NowUTC returns the current UTC time from go.laravel.com/date.
 func (LaravelClock) NowUTC(ctx context.Context) time.Time {
 	return date.Now(ctx).UTC()
 }

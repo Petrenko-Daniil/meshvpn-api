@@ -1,3 +1,4 @@
+// Package networks provides HTTP handlers for listing operator networks.
 package networks
 
 import (

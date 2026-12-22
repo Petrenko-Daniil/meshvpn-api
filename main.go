@@ -1,3 +1,4 @@
+// Command api runs the MeshVPN admin HTTP and console application.
 package main
 
 import (

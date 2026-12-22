@@ -56,6 +56,7 @@ func toDomainResource(r resourceRow) (seats.Resource, error) {
 	}, nil
 }
 
+// ListResources returns all resources in networkID with active seat counts.
 func (SeatsStore) ListResources(ctx context.Context, networkID string) ([]seats.Resource, error) {
 	rows, err := db.Select[resourceRow](ctx, `
 		select r.resource_id, r.label, r.provider, r.kind, r.delivery,
@@ -83,6 +84,7 @@ func (SeatsStore) ListResources(ctx context.Context, networkID string) ([]seats.
 	return items, nil
 }
 
+// GetResource loads a single resource in networkID with its active seat count.
 func (SeatsStore) GetResource(ctx context.Context, networkID, resourceID string) (seats.Resource, error) {
 	row, err := db.SelectOne[resourceRow](ctx, `
 		select r.resource_id, r.label, r.provider, r.kind, r.delivery,
@@ -150,6 +152,7 @@ const seatSelectColumns = `
 	loan_of_epoch, op_hash, updated_at_ms
 `
 
+// ListSeats returns all seat leases for resourceID in networkID.
 func (SeatsStore) ListSeats(ctx context.Context, networkID, resourceID string) ([]seats.SeatLease, error) {
 	rows, err := db.Select[seatRow](ctx,
 		"select "+seatSelectColumns+" from seat_leases where network_id = ? and resource_id = ? order by seat_idx asc, lease_epoch asc",
@@ -165,6 +168,7 @@ func (SeatsStore) ListSeats(ctx context.Context, networkID, resourceID string) (
 	return items, nil
 }
 
+// GetSeat loads a single seat lease for resourceID in networkID.
 func (SeatsStore) GetSeat(ctx context.Context, networkID, resourceID, seatID string) (seats.SeatLease, error) {
 	row, err := db.SelectOne[seatRow](ctx,
 		"select "+seatSelectColumns+" from seat_leases where network_id = ? and resource_id = ? and seat_id = ?",
@@ -176,7 +180,11 @@ func (SeatsStore) GetSeat(ctx context.Context, networkID, resourceID, seatID str
 	return toDomainSeat(row), nil
 }
 
+// MaxSeatEpoch returns the highest lease epoch recorded for seatIdx, or 0 if none.
 func (SeatsStore) MaxSeatEpoch(ctx context.Context, networkID, resourceID string, seatIdx uint64) (uint64, error) {
+	if seatIdx > math.MaxInt64 {
+		return 0, nil
+	}
 	type maxRow struct {
 		MaxEpoch *int64 `db:"max_epoch"`
 	}
@@ -214,7 +222,12 @@ func getResourceForUpdate(ctx context.Context, networkID, resourceID string) (se
 	return toDomainResource(row)
 }
 
+// ReserveSeat atomically reserves the next lease epoch for in.SeatIdx.
 func (s SeatsStore) ReserveSeat(ctx context.Context, networkID, resourceID string, in seats.ReserveSeatInput) (seats.SeatReservation, error) {
+	if in.SeatIdx > math.MaxInt64 {
+		return seats.SeatReservation{}, &domain.ValidationError{Field: "seatIdx", Message: "seatIdx exceeds int64 range"}
+	}
+	seatIdxDB := int64(in.SeatIdx)
 	var out seats.SeatReservation
 	err := db.Transaction(ctx, func(txCtx context.Context) error {
 		res, err := getResourceForUpdate(txCtx, networkID, resourceID)
@@ -230,7 +243,7 @@ func (s SeatsStore) ReserveSeat(ctx context.Context, networkID, resourceID strin
 		}
 		active, err := db.SelectOne[countRow](txCtx,
 			"select count(*) as cnt from seat_leases where network_id = ? and resource_id = ? and seat_idx = ? and state in (?, ?)",
-			networkID, resourceID, int64(in.SeatIdx), seats.SeatStateActive, seats.SeatStateDraining,
+			networkID, resourceID, seatIdxDB, seats.SeatStateActive, seats.SeatStateDraining,
 		)
 		if err != nil {
 			return mapDBError(err)
@@ -241,7 +254,7 @@ func (s SeatsStore) ReserveSeat(ctx context.Context, networkID, resourceID strin
 
 		reserved, err := db.SelectOne[countRow](txCtx,
 			"select count(*) as cnt from seat_lease_reservations where network_id = ? and resource_id = ? and seat_idx = ?",
-			networkID, resourceID, int64(in.SeatIdx),
+			networkID, resourceID, seatIdxDB,
 		)
 		if err != nil {
 			return mapDBError(err)
@@ -267,7 +280,7 @@ func (s SeatsStore) ReserveSeat(ctx context.Context, networkID, resourceID strin
 		if _, err := db.Table("seat_lease_reservations").InsertGetID(txCtx, db.Values{
 			"network_id":  networkID,
 			"resource_id": resourceID,
-			"seat_idx":    int64(in.SeatIdx),
+			"seat_idx":    seatIdxDB,
 			"lease_epoch": int64(epoch),
 			"seat_id":     seatID,
 			"created_at":  now,
@@ -291,7 +304,13 @@ func (s SeatsStore) ReserveSeat(ctx context.Context, networkID, resourceID strin
 	return out, nil
 }
 
+// CommitSeatReservation removes the reservation row and persists seat atomically.
 func (s SeatsStore) CommitSeatReservation(ctx context.Context, networkID string, seat seats.SeatLease) error {
+	if seat.SeatIdx > math.MaxInt64 || seat.LeaseEpoch > math.MaxInt64 {
+		return &domain.ValidationError{Field: "seat", Message: "seat index or lease epoch exceeds int64 range"}
+	}
+	seatIdxDB := int64(seat.SeatIdx)
+	leaseEpochDB := int64(seat.LeaseEpoch)
 	return db.Transaction(ctx, func(txCtx context.Context) error {
 		// Lock the parent resource row in the same order as ReserveSeat so
 		// concurrent reservations never observe the reservation deleted before
@@ -301,7 +320,7 @@ func (s SeatsStore) CommitSeatReservation(ctx context.Context, networkID string,
 		}
 		res, err := db.Exec(txCtx,
 			"delete from seat_lease_reservations where network_id = ? and resource_id = ? and seat_id = ? and seat_idx = ? and lease_epoch = ?",
-			networkID, seat.ResourceID, seat.ID, int64(seat.SeatIdx), int64(seat.LeaseEpoch),
+			networkID, seat.ResourceID, seat.ID, seatIdxDB, leaseEpochDB,
 		)
 		if err != nil {
 			return mapDBError(err)
@@ -317,6 +336,7 @@ func (s SeatsStore) CommitSeatReservation(ctx context.Context, networkID string,
 	})
 }
 
+// ReserveSeatRevoke atomically creates a reservation row for revoking seatID.
 func (s SeatsStore) ReserveSeatRevoke(ctx context.Context, networkID, resourceID, seatID string, reservedAt int64) (seats.SeatLease, error) {
 	var out seats.SeatLease
 	err := db.Transaction(ctx, func(txCtx context.Context) error {
@@ -334,6 +354,9 @@ func (s SeatsStore) ReserveSeatRevoke(ctx context.Context, networkID, resourceID
 		resvEpoch := seat.LeaseEpoch
 		if resvEpoch < 1 {
 			resvEpoch = 1
+		}
+		if seat.SeatIdx > math.MaxInt64 || resvEpoch > math.MaxInt64 {
+			return &domain.ValidationError{Field: "seat", Message: "seat index or lease epoch exceeds int64 range"}
 		}
 		now := time.UnixMilli(reservedAt).UTC()
 		if _, err := db.Table("seat_lease_reservations").InsertGetID(txCtx, db.Values{
@@ -356,6 +379,7 @@ func (s SeatsStore) ReserveSeatRevoke(ctx context.Context, networkID, resourceID
 	return out, nil
 }
 
+// CommitSeatRevoke deletes the revoke reservation and marks seatID released atomically.
 func (s SeatsStore) CommitSeatRevoke(ctx context.Context, networkID, resourceID, seatID string, updatedAt int64) error {
 	return db.Transaction(ctx, func(txCtx context.Context) error {
 		if _, err := getResourceForUpdate(txCtx, networkID, resourceID); err != nil {
@@ -379,6 +403,7 @@ func (s SeatsStore) CommitSeatRevoke(ctx context.Context, networkID, resourceID,
 	})
 }
 
+// ReleaseSeatReservation deletes a pending seat reservation row.
 func (SeatsStore) ReleaseSeatReservation(ctx context.Context, networkID, resourceID, seatID string) error {
 	_, err := db.Exec(ctx,
 		"delete from seat_lease_reservations where network_id = ? and resource_id = ? and seat_id = ?",
@@ -387,10 +412,17 @@ func (SeatsStore) ReleaseSeatReservation(ctx context.Context, networkID, resourc
 	return mapDBError(err)
 }
 
+// SaveSeat inserts a committed seat lease row.
 func (SeatsStore) SaveSeat(ctx context.Context, networkID string, seat seats.SeatLease) error {
+	if seat.SeatIdx > math.MaxInt64 || seat.LeaseEpoch > math.MaxInt64 {
+		return &domain.ValidationError{Field: "seat", Message: "seat index or lease epoch exceeds int64 range"}
+	}
 	now := time.UnixMilli(seat.UpdatedAt).UTC()
 	var slot *int64
 	if seat.Slot != nil {
+		if *seat.Slot > math.MaxInt64 {
+			return &domain.ValidationError{Field: "slot", Message: "slot exceeds int64 range"}
+		}
 		v := int64(*seat.Slot)
 		slot = &v
 	}
@@ -417,6 +449,7 @@ func (SeatsStore) SaveSeat(ctx context.Context, networkID string, seat seats.Sea
 	return mapDBError(err)
 }
 
+// MarkSeatReleased transitions an unreleased seat lease to the released state.
 func (s SeatsStore) MarkSeatReleased(ctx context.Context, networkID, resourceID, seatID string, updatedAt int64) error {
 	now := time.UnixMilli(updatedAt).UTC()
 	res, err := db.Exec(ctx,

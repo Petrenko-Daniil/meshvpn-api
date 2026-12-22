@@ -248,7 +248,7 @@ func TestNewDelegatedSignerRejectsForbiddenKeys(t *testing.T) {
 				Kind:    chain.KindAddKey,
 				Prev:    netID[:],
 				Key:     keyDef(k, tc.role, 0, tc.scopes...),
-				Created: uint64(2 + i),
+				Created: uint64(max(2+i, 0)),
 			}
 			if err := add.Sign(f.root); err != nil {
 				t.Fatal(err)

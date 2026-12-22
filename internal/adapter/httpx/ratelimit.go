@@ -28,6 +28,7 @@ func NewRateLimit(bucket string, perMinute int) RateLimit {
 	}
 }
 
+// Handle enforces the configured per-minute rate limit for the request subject.
 func (m RateLimit) Handle(r *web.Request, next web.Next) *web.Response {
 	subjectKey := "ip:" + ClientIP(r)
 	if principal := Principal(r); principal != nil {

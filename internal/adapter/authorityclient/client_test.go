@@ -280,7 +280,7 @@ func TestNewValidationFailsClosed(t *testing.T) {
 		},
 		{
 			name: "userinfo in url rejected",
-			cfg:  authorityclient.Config{ClientKey: key, Peers: []authorityclient.Peer{{URL: "https://admin:topsecret@192.0.2.1:8443", SignKey: goodPin}}},
+			cfg:  authorityclient.Config{ClientKey: key, Peers: []authorityclient.Peer{{URL: "https://admin:topsecret@192.0.2.1:8443", SignKey: goodPin}}}, //nolint:gosec // test fixture verifying userinfo in URL is rejected
 			want: authorityclient.ErrInsecureScheme,
 		},
 		{

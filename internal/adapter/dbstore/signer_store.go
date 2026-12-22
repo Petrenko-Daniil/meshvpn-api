@@ -84,6 +84,7 @@ func selectPendingOp(ctx context.Context, networkID string) (*controlplane.Pendi
 	}, nil
 }
 
+// GetSigner returns the stored signer state for networkID.
 func (SignerStore) GetSigner(ctx context.Context, networkID string) (controlplane.SignerState, error) {
 	row, err := selectSigner(ctx, networkID, false)
 	if err != nil {
@@ -114,18 +115,18 @@ func (SignerStore) GetSigner(ctx context.Context, networkID string) (controlplan
 	}, nil
 }
 
-func prepareSignerWrite(st controlplane.SignerState) (peersJSON string, created, now time.Time, err error) {
+func prepareSignerWrite(st controlplane.SignerState) (peersJSON string, incarnationDB, lastSeqDB int64, created, now time.Time, err error) {
 	if st.KeyRole != "admin" && st.KeyRole != "service" {
-		return "", time.Time{}, time.Time{}, fmt.Errorf("%w: invalid key_role %q", controlplane.ErrChainConflict, st.KeyRole)
+		return "", 0, 0, time.Time{}, time.Time{}, fmt.Errorf("%w: invalid key_role %q", controlplane.ErrChainConflict, st.KeyRole)
 	}
 	if st.Incarnation < 1 || st.Incarnation > math.MaxInt64 {
-		return "", time.Time{}, time.Time{}, fmt.Errorf("%w: invalid incarnation %d", controlplane.ErrChainConflict, st.Incarnation)
+		return "", 0, 0, time.Time{}, time.Time{}, fmt.Errorf("%w: invalid incarnation %d", controlplane.ErrChainConflict, st.Incarnation)
 	}
 	if st.LastSeq > math.MaxInt64 {
-		return "", time.Time{}, time.Time{}, fmt.Errorf("%w: last_seq exceeds int64", controlplane.ErrChainConflict)
+		return "", 0, 0, time.Time{}, time.Time{}, fmt.Errorf("%w: last_seq exceeds int64", controlplane.ErrChainConflict)
 	}
 	if (st.LastSeq == 0) != (st.PrevOpHash == "") || (st.LastSeq > 0 && len(st.PrevOpHash) != 64) {
-		return "", time.Time{}, time.Time{}, controlplane.ErrInvalidChainHead
+		return "", 0, 0, time.Time{}, time.Time{}, controlplane.ErrInvalidChainHead
 	}
 	peers := st.AuthorityPeers
 	if peers == nil {
@@ -133,7 +134,7 @@ func prepareSignerWrite(st controlplane.SignerState) (peersJSON string, created,
 	}
 	rawPeers, err := json.Marshal(peers)
 	if err != nil {
-		return "", time.Time{}, time.Time{}, fmt.Errorf("encode authority_peers_json: %w", err)
+		return "", 0, 0, time.Time{}, time.Time{}, fmt.Errorf("encode authority_peers_json: %w", err)
 	}
 	now = st.UpdatedAt.UTC()
 	if now.IsZero() {
@@ -143,7 +144,7 @@ func prepareSignerWrite(st controlplane.SignerState) (peersJSON string, created,
 	if created.IsZero() {
 		created = now
 	}
-	return string(rawPeers), created, now, nil
+	return string(rawPeers), int64(st.Incarnation), int64(st.LastSeq), created, now, nil
 }
 
 // SaveSigner inserts a new signer row for st.NetworkID. It refuses to overwrite
@@ -151,7 +152,7 @@ func prepareSignerWrite(st controlplane.SignerState) (peersJSON string, created,
 // pending, or controlplane.ErrChainConflict otherwise). Use ReplaceSigner for
 // explicit conditional rotation.
 func (SignerStore) SaveSigner(ctx context.Context, st controlplane.SignerState) error {
-	peersJSON, created, now, err := prepareSignerWrite(st)
+	peersJSON, incarnationDB, lastSeqDB, created, now, err := prepareSignerWrite(st)
 	if err != nil {
 		return err
 	}
@@ -171,8 +172,8 @@ func (SignerStore) SaveSigner(ctx context.Context, st controlplane.SignerState) 
 				st.NetworkID,
 				st.KeyID,
 				st.KeyRole,
-				int64(st.Incarnation),
-				int64(st.LastSeq),
+				incarnationDB,
+				lastSeqDB,
 				st.PrevOpHash,
 				bytes.Clone(st.EncryptedPrivateKey),
 				peersJSON,
@@ -206,7 +207,7 @@ func (SignerStore) ReplaceSigner(ctx context.Context, expected, st controlplane.
 	if expected.NetworkID == "" || expected.NetworkID != st.NetworkID {
 		return fmt.Errorf("%w: expected network_id mismatch", controlplane.ErrChainConflict)
 	}
-	peersJSON, _, now, err := prepareSignerWrite(st)
+	peersJSON, incarnationDB, lastSeqDB, _, now, err := prepareSignerWrite(st)
 	if err != nil {
 		return err
 	}
@@ -266,8 +267,8 @@ func (SignerStore) ReplaceSigner(ctx context.Context, expected, st controlplane.
 		`,
 			st.KeyID,
 			st.KeyRole,
-			int64(st.Incarnation),
-			int64(st.LastSeq),
+			incarnationDB,
+			lastSeqDB,
 			st.PrevOpHash,
 			bytes.Clone(st.EncryptedPrivateKey),
 			peersJSON,
@@ -294,6 +295,7 @@ func (SignerStore) ReplaceSigner(ctx context.Context, expected, st controlplane.
 	})
 }
 
+// ReservePendingOp atomically reserves a pending oplog slot for networkID.
 func (SignerStore) ReservePendingOp(ctx context.Context, networkID string, incarnation, expectedLastSeq uint64, pending controlplane.PendingOp) error {
 	if incarnation < 1 || incarnation > math.MaxInt64 || expectedLastSeq > math.MaxInt64 {
 		return controlplane.ErrChainConflict
@@ -304,6 +306,8 @@ func (SignerStore) ReservePendingOp(ctx context.Context, networkID string, incar
 	if len(pending.OpHash) != 64 || len(pending.Op) == 0 {
 		return controlplane.ErrChainConflict
 	}
+	pendingIncDB := int64(incarnation)
+	pendingSeqDB := int64(pending.Seq)
 	created := pending.CreatedAt.UTC()
 	if created.IsZero() {
 		created = time.Now().UTC()
@@ -314,7 +318,7 @@ func (SignerStore) ReservePendingOp(ctx context.Context, networkID string, incar
 		if err != nil {
 			return err
 		}
-		if uint64(row.Incarnation) != incarnation || uint64(row.LastSeq) != expectedLastSeq {
+		if row.Incarnation < 0 || row.LastSeq < 0 || uint64(row.Incarnation) != incarnation || uint64(row.LastSeq) != expectedLastSeq {
 			return controlplane.ErrChainConflict
 		}
 		existing, err := selectPendingOp(txCtx, networkID)
@@ -330,8 +334,8 @@ func (SignerStore) ReservePendingOp(ctx context.Context, networkID string, incar
 			) values (?, ?, ?, ?, ?, ?)
 		`,
 			networkID,
-			int64(pending.Incarnation),
-			int64(pending.Seq),
+			pendingIncDB,
+			pendingSeqDB,
 			pending.OpHash,
 			bytes.Clone(pending.Op),
 			created,
@@ -345,10 +349,13 @@ func (SignerStore) ReservePendingOp(ctx context.Context, networkID string, incar
 	})
 }
 
+// CommitPendingOp deletes the matching pending op and advances the chain head atomically.
 func (SignerStore) CommitPendingOp(ctx context.Context, networkID string, incarnation, seq uint64, opHash string, updatedAt time.Time) error {
 	if incarnation < 1 || seq < 1 || incarnation > math.MaxInt64 || seq > math.MaxInt64 || len(opHash) != 64 {
 		return controlplane.ErrChainConflict
 	}
+	incarnationDB := int64(incarnation)
+	seqDB := int64(seq)
 	now := updatedAt.UTC()
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -359,12 +366,12 @@ func (SignerStore) CommitPendingOp(ctx context.Context, networkID string, incarn
 		if err != nil {
 			return err
 		}
-		if uint64(row.Incarnation) != incarnation || uint64(row.LastSeq)+1 != seq {
+		if row.Incarnation < 0 || row.LastSeq < 0 || uint64(row.Incarnation) != incarnation || uint64(row.LastSeq)+1 != seq {
 			return controlplane.ErrChainConflict
 		}
 		res, err := db.Exec(txCtx,
 			"delete from network_signer_pending_ops where network_id = ? and incarnation = ? and seq = ? and op_hash = ?",
-			networkID, int64(incarnation), int64(seq), opHash,
+			networkID, incarnationDB, seqDB, opHash,
 		)
 		if err != nil {
 			return mapDBError(err)
@@ -378,7 +385,7 @@ func (SignerStore) CommitPendingOp(ctx context.Context, networkID string, incarn
 		}
 		upd, err := db.Exec(txCtx,
 			"update network_signers set last_seq = ?, prev_op_hash = ?, updated_at = ? where network_id = ? and incarnation = ? and last_seq = ?",
-			int64(seq), opHash, now, networkID, int64(incarnation), row.LastSeq,
+			seqDB, opHash, now, networkID, incarnationDB, row.LastSeq,
 		)
 		if err != nil {
 			return mapDBError(err)
@@ -394,10 +401,13 @@ func (SignerStore) CommitPendingOp(ctx context.Context, networkID string, incarn
 	})
 }
 
+// ClearPendingOp removes a rejected pending op without advancing the chain head.
 func (SignerStore) ClearPendingOp(ctx context.Context, networkID string, incarnation, seq uint64, opHash string, updatedAt time.Time) error {
 	if incarnation < 1 || seq < 1 || incarnation > math.MaxInt64 || seq > math.MaxInt64 || len(opHash) != 64 {
 		return controlplane.ErrChainConflict
 	}
+	incarnationDB := int64(incarnation)
+	seqDB := int64(seq)
 	now := updatedAt.UTC()
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -409,7 +419,7 @@ func (SignerStore) ClearPendingOp(ctx context.Context, networkID string, incarna
 		}
 		res, err := db.Exec(txCtx,
 			"delete from network_signer_pending_ops where network_id = ? and incarnation = ? and seq = ? and op_hash = ?",
-			networkID, int64(incarnation), int64(seq), opHash,
+			networkID, incarnationDB, seqDB, opHash,
 		)
 		if err != nil {
 			return mapDBError(err)
@@ -431,6 +441,7 @@ func (SignerStore) ClearPendingOp(ctx context.Context, networkID string, incarna
 	})
 }
 
+// UpdateChainHead advances the stored last_seq and prev_op_hash with optimistic concurrency.
 func (SignerStore) UpdateChainHead(ctx context.Context, networkID string, incarnation, expectedLastSeq, newSeq uint64, prevOpHash string, updatedAt time.Time) error {
 	if incarnation < 1 || incarnation > math.MaxInt64 || expectedLastSeq > math.MaxInt64 || newSeq > math.MaxInt64 {
 		return controlplane.ErrChainConflict
@@ -460,10 +471,12 @@ func (SignerStore) UpdateChainHead(ctx context.Context, networkID string, incarn
 	return nil
 }
 
+// StartNewIncarnation advances the signer incarnation and clears sequence state and pending ops.
 func (SignerStore) StartNewIncarnation(ctx context.Context, networkID string, incarnation uint64, updatedAt time.Time) error {
 	if incarnation < 1 || incarnation > math.MaxInt64 {
 		return controlplane.ErrChainConflict
 	}
+	incarnationDB := int64(incarnation)
 	now := updatedAt.UTC()
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -474,7 +487,7 @@ func (SignerStore) StartNewIncarnation(ctx context.Context, networkID string, in
 		if err != nil {
 			return err
 		}
-		if incarnation <= uint64(row.Incarnation) {
+		if row.Incarnation < 0 || incarnation <= uint64(row.Incarnation) {
 			return controlplane.ErrChainConflict
 		}
 		if _, err := db.Exec(txCtx,
@@ -485,7 +498,7 @@ func (SignerStore) StartNewIncarnation(ctx context.Context, networkID string, in
 		}
 		if _, err := db.Exec(txCtx,
 			"update network_signers set incarnation = ?, last_seq = 0, prev_op_hash = '', updated_at = ? where network_id = ?",
-			int64(incarnation), now, networkID,
+			incarnationDB, now, networkID,
 		); err != nil {
 			return mapDBError(err)
 		}
