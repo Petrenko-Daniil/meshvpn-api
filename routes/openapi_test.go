@@ -139,16 +139,28 @@ func stripYAMLComment(s string) string {
 	return strings.TrimSpace(s)
 }
 
-func TestRegisteredRoutesDocumentedInOpenAPI(t *testing.T) {
-	doc, err := os.ReadFile("../api/openapi.yaml")
-	if err != nil {
-		t.Fatalf("read openapi.yaml: %v", err)
-	}
-	documented, err := parseOpenAPIOperations(doc)
-	if err != nil {
-		t.Fatalf("parse openapi.yaml: %v", err)
-	}
+// documentedNotRegistered lists operations that api/openapi.yaml documents but
+// that no route registers yet. Every entry must stay documented and must stay
+// unregistered; a route appearing here is removed, and a documented operation
+// missing from both sets fails the test.
+var documentedNotRegistered = map[string]string{
+	"GET /api/v1/networks/{networkId}/users":                   "users read not wired yet",
+	"POST /api/v1/networks/{networkId}/users":                  "users write BLOCKED pending delegation ADR (see info)",
+	"GET /api/v1/networks/{networkId}/users/{userId}":          "users read not wired yet",
+	"PATCH /api/v1/networks/{networkId}/users/{userId}":        "users write BLOCKED pending delegation ADR (see info)",
+	"DELETE /api/v1/networks/{networkId}/users/{userId}":       "users write BLOCKED pending delegation ADR (see info)",
+	"GET /api/v1/networks/{networkId}/users/{userId}/devices":  "devices read not wired yet",
+	"POST /api/v1/networks/{networkId}/users/{userId}/devices": "devices write BLOCKED pending delegation ADR (see info)",
+	"DELETE /api/v1/networks/{networkId}/devices/{deviceId}":   "devices write BLOCKED pending delegation ADR (see info)",
+	"POST /api/v1/networks/{networkId}/servers":                "servers write not wired yet",
+	"DELETE /api/v1/networks/{networkId}/servers/{serverId}":   "servers write not wired yet",
+}
 
+// registeredOperations boots the application with the production route set and
+// returns every "METHOD /path" it serves (HEAD mirrors GET and the built-in
+// fallback is excluded).
+func registeredOperations(t *testing.T) map[string]struct{} {
+	t.Helper()
 	opts, _ := bootstrap.BuildOptions()
 	var appRef *laravel.App
 	opts.Services = laravel.BuildServices(func(e *config.Env, app *laravel.App) services.Services {
@@ -168,9 +180,7 @@ func TestRegisteredRoutesDocumentedInOpenAPI(t *testing.T) {
 	if len(registered) == 0 {
 		t.Fatal("expected registered routes, got none")
 	}
-
-	var missing []string
-	checked := 0
+	ops := make(map[string]struct{})
 	for _, r := range registered {
 		// Built-in JSON 404 fallback mounted under APIPrefix serves no resource.
 		if r.Handler == "go.laravel.com.notFound" {
@@ -180,19 +190,70 @@ func TestRegisteredRoutesDocumentedInOpenAPI(t *testing.T) {
 			if method == http.MethodHead && slices.Contains(r.Methods, http.MethodGet) {
 				continue
 			}
-			key := method + " " + r.URI
-			checked++
-			if _, ok := documented[key]; !ok {
-				missing = append(missing, key)
-			}
+			ops[method+" "+r.URI] = struct{}{}
 		}
 	}
-	if checked == 0 {
+	if len(ops) == 0 {
 		t.Fatal("no non-fallback routes were checked")
+	}
+	return ops
+}
+
+func TestRegisteredRoutesDocumentedInOpenAPI(t *testing.T) {
+	doc, err := os.ReadFile("../api/openapi.yaml")
+	if err != nil {
+		t.Fatalf("read openapi.yaml: %v", err)
+	}
+	documented, err := parseOpenAPIOperations(doc)
+	if err != nil {
+		t.Fatalf("parse openapi.yaml: %v", err)
+	}
+	registered := registeredOperations(t)
+
+	var missing []string
+	for key := range registered {
+		if _, ok := documented[key]; !ok {
+			missing = append(missing, key)
+		}
 	}
 	if len(missing) > 0 {
 		sort.Strings(missing)
 		t.Fatalf("registered routes missing from api/openapi.yaml:\n- %s", strings.Join(missing, "\n- "))
+	}
+
+	// Reverse direction: a documented operation must be served, or be named in
+	// documentedNotRegistered with a reason. Stale allowlist entries fail too.
+	var undocumentedServed, unlisted, stale []string
+	for key := range documented {
+		_, isRegistered := registered[key]
+		_, isListed := documentedNotRegistered[key]
+		switch {
+		case !isRegistered && !isListed:
+			unlisted = append(unlisted, key)
+		case isRegistered && isListed:
+			undocumentedServed = append(undocumentedServed, key)
+		}
+	}
+	for key := range documentedNotRegistered {
+		if _, ok := documented[key]; !ok {
+			stale = append(stale, key+" (not documented)")
+			continue
+		}
+		if _, ok := registered[key]; ok {
+			stale = append(stale, key+" (now registered; remove from allowlist)")
+		}
+	}
+	if len(unlisted) > 0 {
+		sort.Strings(unlisted)
+		t.Errorf("documented operations neither registered nor listed in documentedNotRegistered:\n- %s", strings.Join(unlisted, "\n- "))
+	}
+	if len(stale) > 0 {
+		sort.Strings(stale)
+		t.Errorf("stale documentedNotRegistered entries:\n- %s", strings.Join(stale, "\n- "))
+	}
+	if len(undocumentedServed) > 0 {
+		sort.Strings(undocumentedServed)
+		t.Errorf("operations listed as unregistered but registered:\n- %s", strings.Join(undocumentedServed, "\n- "))
 	}
 }
 

@@ -176,6 +176,11 @@ func (s *Service) IssueSeat(ctx context.Context, sub *authz.Subject, networkID, 
 	if err != nil {
 		return SeatLease{}, err
 	}
+	// Unknown resources are 404 regardless of signer availability, so the
+	// lookup runs before the submitter is resolved.
+	if _, err := s.store.GetResource(ctx, networkID, resourceID); err != nil {
+		return SeatLease{}, err
+	}
 
 	submitter, err := s.resolveSubmitter(ctx, networkID)
 	if err != nil {
@@ -299,6 +304,10 @@ func (s *Service) RevokeSeat(ctx context.Context, sub *authz.Subject, networkID,
 		return err
 	}
 	if _, err := decodeLowerHex(seatID, seatIDLen, seatIDLen, "seatId"); err != nil {
+		return err
+	}
+	// Unknown seats are 404 regardless of signer availability.
+	if _, err := s.store.GetSeat(ctx, networkID, resourceID, seatID); err != nil {
 		return err
 	}
 	submitter, err := s.resolveSubmitter(ctx, networkID)
