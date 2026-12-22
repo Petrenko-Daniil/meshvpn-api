@@ -19,10 +19,19 @@ type fixedClock struct{ now time.Time }
 
 func (c *fixedClock) NowUTC(context.Context) time.Time { return c.now.UTC() }
 
-type fakeTx struct{ txCount int }
+type fakeTx struct {
+	txCount int
+	// before, when set, runs once ahead of the next transaction, standing in
+	// for a concurrent commit.
+	before func()
+}
 
 func (f *fakeTx) InTx(ctx context.Context, fn func(ctx context.Context) error) error {
 	f.txCount++
+	if hook := f.before; hook != nil {
+		f.before = nil
+		hook()
+	}
 	return fn(ctx)
 }
 
@@ -146,6 +155,10 @@ func (m *memStore) CreateOperator(_ context.Context, op *auth.Operator) error {
 	m.nextOpID++
 	m.operators[op.ID] = *op
 	return nil
+}
+
+func (m *memStore) LockOperator(ctx context.Context, id int64) (auth.Operator, error) {
+	return m.FindOperatorByID(ctx, id)
 }
 
 func (m *memStore) UpdateOperatorPasswordHash(_ context.Context, operatorID int64, passwordHash string, updatedAt time.Time) error {

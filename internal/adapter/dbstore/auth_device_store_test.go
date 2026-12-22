@@ -1,6 +1,7 @@
 package dbstore_test
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -108,5 +109,28 @@ func TestAuthStoreDeviceLifecycle(t *testing.T) {
 		if (err == nil) != want.kept {
 			t.Fatalf("%s device: kept=%v, want %v (%v)", name, err == nil, want.kept, err)
 		}
+	}
+}
+
+func TestAuthStoreLockOperator(t *testing.T) {
+	ctx, _ := openSharedSQLiteInstance(t, filepath.Join(t.TempDir(), "lock.sqlite"), true)
+	store := dbstore.AuthStore{}
+	now := time.Unix(1_700_000_000, 0).UTC()
+	op := auth.Operator{Handle: "alice", Role: authz.RoleOwner, PasswordHash: "x", CreatedAt: now, UpdatedAt: now}
+	if err := store.CreateOperator(ctx, &op); err != nil {
+		t.Fatal(err)
+	}
+	err := dbstore.TxRunner{}.InTx(ctx, func(txCtx context.Context) error {
+		got, err := store.LockOperator(txCtx, op.ID)
+		if err != nil || got.PasswordHash != "x" || got.DisabledAt != nil {
+			t.Fatalf("lock: %+v, %v", got, err)
+		}
+		if _, err := store.LockOperator(txCtx, op.ID+1); !errors.Is(err, domain.ErrNotFound) {
+			t.Fatalf("missing operator: got %v, want ErrNotFound", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

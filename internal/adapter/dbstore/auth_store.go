@@ -68,6 +68,21 @@ func (AuthStore) FindOperatorByID(ctx context.Context, id int64) (auth.Operator,
 	return toDomainOperator(row), nil
 }
 
+// LockOperator loads an operator inside a transaction, locking its row.
+func (AuthStore) LockOperator(ctx context.Context, id int64) (auth.Operator, error) {
+	query := "select id, handle, role, password_hash, disabled_at, created_at, updated_at from operators where id = ?"
+	// PostgreSQL runs at READ COMMITTED, so lock the row. SQLite opens write
+	// transactions with BEGIN IMMEDIATE, which already excludes other writers.
+	if db.From(ctx).Dialect() == db.Postgres {
+		query += " for update"
+	}
+	row, err := db.SelectOne[operatorRow](ctx, query, id)
+	if err != nil {
+		return auth.Operator{}, mapDBError(err)
+	}
+	return toDomainOperator(row), nil
+}
+
 // CreateOperator inserts a new operator record and populates op.ID.
 func (AuthStore) CreateOperator(ctx context.Context, op *auth.Operator) error {
 	id, err := db.Table("operators").InsertGetID(ctx, db.Values{

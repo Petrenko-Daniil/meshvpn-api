@@ -56,6 +56,9 @@ type LoginRateLimiter interface {
 type Store interface {
 	FindOperatorByHandle(ctx context.Context, handle string) (Operator, error)
 	FindOperatorByID(ctx context.Context, id int64) (Operator, error)
+	// LockOperator reads the operator inside a transaction and blocks
+	// concurrent updates of it until that transaction ends.
+	LockOperator(ctx context.Context, id int64) (Operator, error)
 	CreateOperator(ctx context.Context, op *Operator) error
 	UpdateOperatorPasswordHash(ctx context.Context, operatorID int64, passwordHash string, updatedAt time.Time) error
 	// DisableOperator marks operatorID disabled; an already disabled operator
@@ -282,7 +285,23 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 		}
 	}
 
+	// The password was checked outside the transaction: a disable or password
+	// change may have committed since, after revoking the existing sessions.
+	var staleReason string
 	err = s.tx.InTx(ctx, func(txCtx context.Context) error {
+		current, err := s.store.LockOperator(txCtx, op.ID)
+		if err != nil {
+			return err
+		}
+		switch {
+		case current.DisabledAt != nil:
+			staleReason = "operator_disabled"
+		case current.PasswordHash != op.PasswordHash:
+			staleReason = "password_changed"
+		}
+		if staleReason != "" {
+			return domain.ErrInvalidCredentials
+		}
 		if known != nil {
 			if err := s.store.TouchDevice(txCtx, known.ID, now); err != nil {
 				return err
@@ -319,6 +338,20 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 			Details:         map[string]any{"session_id": sess.ID},
 		})
 	})
+	if staleReason != "" {
+		if err := s.recordAuditInTx(ctx, audit.Entry{
+			OccurredAt:      now,
+			ActorOperatorID: actorID,
+			ActorHandle:     handle,
+			Action:          "auth.login.failed",
+			Outcome:         audit.OutcomeFailure,
+			NetworkID:       strPtr(networkID),
+			RemoteIP:        optStrPtr(remoteIP),
+			Details:         map[string]any{"reason": staleReason},
+		}); err != nil {
+			return LoginResult{}, err
+		}
+	}
 	if err != nil {
 		return LoginResult{}, err
 	}

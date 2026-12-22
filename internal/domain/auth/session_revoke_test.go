@@ -166,3 +166,52 @@ func TestRevokeRejectsInvalidSessionIDAndNilPrincipal(t *testing.T) {
 	f.assertLive(t, f.aliceTok, true)
 	f.assertLive(t, f.bobTok, true)
 }
+
+// A disable or password change that commits after the password check but
+// before the session transaction must leave no new session or device.
+func TestLoginRefusedWhenOperatorChangesMidway(t *testing.T) {
+	cases := map[string]func(svc *auth.Service, operatorID int64) error{
+		"operator_disabled": func(svc *auth.Service, _ int64) error {
+			_, err := svc.DisableOperator(context.Background(), "alice-op")
+			return err
+		},
+		"password_changed": func(svc *auth.Service, operatorID int64) error {
+			return svc.ChangePassword(context.Background(), auth.ChangePasswordInput{
+				OperatorID: operatorID, Current: revokeTestPassword, New: "fake-new-password-456",
+			})
+		},
+	}
+	for reason, change := range cases {
+		t.Run(reason, func(t *testing.T) {
+			ctx := context.Background()
+			store, tx := newMemStore(), &fakeTx{}
+			clk := &fixedClock{now: time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC)}
+			svc := auth.NewService(tx, store, &fakeHasher{}, newFakeLimiter(50, 200), authz.NewDefaultPolicy(), clk, time.Hour)
+			op, err := svc.CreateOperator(ctx, auth.CreateOperatorInput{
+				Handle: "alice-op", Password: revokeTestPassword, GrantNetworkID: "net-eu-01",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx.before = func() {
+				if err := change(svc, op.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			_, err = svc.Login(ctx, auth.LoginInput{
+				NetworkID: "net-eu-01", Handle: "alice-op", Credential: revokeTestPassword, RemoteIP: "192.0.2.20",
+			})
+			if !errors.Is(err, domain.ErrInvalidCredentials) {
+				t.Fatalf("got %v, want ErrInvalidCredentials", err)
+			}
+			if len(store.sessions) != 0 || len(store.devices) != 0 {
+				t.Fatalf("got %d sessions and %d devices, want none", len(store.sessions), len(store.devices))
+			}
+			last := store.audits[len(store.audits)-1]
+			if last.Action != "auth.login.failed" || last.Details["reason"] != reason {
+				t.Fatalf("last audit = %s %v", last.Action, last.Details)
+			}
+		})
+	}
+}
