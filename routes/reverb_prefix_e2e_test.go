@@ -70,7 +70,10 @@ func startReverb(t *testing.T, extraEnv map[string]string) (*laravel.App, string
 		cancel()
 		_ = output.Close()
 		select {
-		case <-ran:
+		case err := <-ran:
+			if err != nil {
+				t.Log("reverb:start:", err)
+			}
 		case <-time.After(10 * time.Second):
 			t.Error("reverb:start did not stop")
 		}
