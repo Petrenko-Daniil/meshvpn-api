@@ -32,6 +32,16 @@ type Submitter struct {
 	store  SignerStore
 	client AuthorityClient
 	clock  domain.Clock
+
+	// cacheMu guards verified snapshot/chain state so unchanged trust-chain heads
+	// and unchanged (ChainHead, OpsDigest, OpCount, Authors) summaries avoid
+	// redundant SyncOps traffic against rate-limited authorities while still
+	// checking live DigestSummary on every call.
+	cacheMu         gosync.RWMutex
+	cachedChainHead chain.Hash
+	cachedChain     *chain.Chain
+	cachedSnap      *OplogSnapshot
+	cachedWM        *ProjectionWatermark
 }
 
 // NewSubmitter constructs a Submitter backed by signer, store, client, and clock.
@@ -65,14 +75,80 @@ func (s *Submitter) KeyDef() chain.KeyDef { return s.signer.KeyDef() }
 // SyncOplog fetches the network's verified trust chain and full op set from
 // the configured authority without modifying local signer state.
 func (s *Submitter) SyncOplog(ctx context.Context) (*OplogSnapshot, error) {
-	return SyncNetworkOplog(ctx, s.client, s.signer.NetworkID())
+	return s.SyncOplogWithWatermark(ctx, nil)
 }
 
 // SyncOplogWithWatermark fetches the network's verified trust chain and full
 // op set, failing closed if the authority summary or collected ops do not
 // cover minWatermark.
 func (s *Submitter) SyncOplogWithWatermark(ctx context.Context, minWatermark *ProjectionWatermark) (*OplogSnapshot, error) {
-	return SyncNetworkOplogWithWatermark(ctx, s.client, s.signer.NetworkID(), minWatermark)
+	if s.client == nil {
+		return nil, fmt.Errorf("%w: %w", ErrOplogSyncFailed, ErrNilClient)
+	}
+	if minWatermark != nil {
+		if err := minWatermark.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrOplogSyncFailed, err)
+		}
+	}
+	netID := s.signer.NetworkID()
+	head, opsDigest, opCount, frontiers, err := collectDigestSummary(ctx, s.client, netID)
+	if err != nil {
+		return nil, err
+	}
+	if err := CheckSummaryCoversWatermark(opCount, opsDigest, frontiers, minWatermark); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrOplogSyncFailed, err)
+	}
+
+	s.cacheMu.RLock()
+	var cachedC *chain.Chain
+	if s.cachedChain != nil && s.cachedChainHead == head {
+		cachedC = s.cachedChain
+	}
+	var hitSnap *OplogSnapshot
+	var hitWM *ProjectionWatermark
+	if s.cachedSnap != nil &&
+		s.cachedWM != nil &&
+		s.cachedSnap.ChainHead == head &&
+		s.cachedSnap.OpCount == opCount &&
+		bytes.Equal(s.cachedSnap.OpsDigest, opsDigest) &&
+		frontiersEqual(s.cachedSnap.Authors, frontiers) {
+		hitSnap = s.cachedSnap
+		hitWM = s.cachedWM
+	}
+	s.cacheMu.RUnlock()
+
+	if hitSnap != nil {
+		if err := CheckWatermarkCovers(hitWM, minWatermark); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrOplogSyncFailed, err)
+		}
+		return cloneOplogSnapshot(hitSnap), nil
+	}
+
+	c := cachedC
+	if c == nil {
+		var gotHead chain.Hash
+		c, gotHead, err = LoadChain(ctx, s.client, netID)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrOplogSyncFailed, err)
+		}
+		if gotHead != head {
+			return nil, fmt.Errorf("%w: chain head changed during oplog sync", ErrOplogSyncFailed)
+		}
+	}
+
+	snap, wm, err := fetchSnapshotFromSummary(ctx, s.client, netID, c, head, opsDigest, opCount, frontiers, minWatermark)
+	if err != nil {
+		return nil, err
+	}
+
+	s.cacheMu.Lock()
+	s.cachedChainHead = head
+	s.cachedChain = c
+	s.cachedSnap = snap
+	s.cachedWM = wm
+	s.cacheMu.Unlock()
+
+	return cloneOplogSnapshot(snap), nil
 }
 
 // SubmitSeatLeasePut reserves the next chain slot with the signed
