@@ -254,6 +254,10 @@ func TestPollNetworkFiltersErrorsMergesURLsDerivesPinnedIDAndClampsHost(t *testi
 
 	baseTime := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
 	nowMs := baseTime.UnixMilli()
+	if nowMs < 0 {
+		t.Fatalf("unexpected negative timestamp: %d", nowMs)
+	}
+	nowMsU64 := uint64(nowMs)
 	nowHLC := hlc.New(nowMs, 0)
 
 	c := chain.New()
@@ -342,7 +346,7 @@ func TestPollNetworkFiltersErrorsMergesURLsDerivesPinnedIDAndClampsHost(t *testi
 				OK:          true,
 				NetworkID:   netID[:],
 				AuthorityID: spoof,
-				TimeHLC:     uint64(nowMs),
+				TimeHLC:     nowMsU64,
 				ChainHead:   bytes.Repeat([]byte{0x12}, 32),
 				OpsDigest:   bytes.Repeat([]byte{0x34}, 32),
 				ProtoMin:    1,
@@ -372,7 +376,7 @@ func TestPollNetworkFiltersErrorsMergesURLsDerivesPinnedIDAndClampsHost(t *testi
 			OK:          true,
 			NetworkID:   netID[:],
 			AuthorityID: bytes.Repeat([]byte{0xee}, 32),
-			TimeHLC:     uint64(nowMs),
+			TimeHLC:     nowMsU64,
 			ChainHead:   bytes.Repeat([]byte{0x12}, 32),
 			OpsDigest:   bytes.Repeat([]byte{0x34}, 32),
 			ProtoMin:    1,
@@ -391,7 +395,7 @@ func TestPollNetworkFiltersErrorsMergesURLsDerivesPinnedIDAndClampsHost(t *testi
 			OK:          true,
 			NetworkID:   otherNet,
 			AuthorityID: wrongNetID[:],
-			TimeHLC:     uint64(nowMs),
+			TimeHLC:     nowMsU64,
 			ChainHead:   bytes.Repeat([]byte{0x12}, 32),
 			OpsDigest:   bytes.Repeat([]byte{0x34}, 32),
 			ProtoMin:    1,
@@ -408,7 +412,7 @@ func TestPollNetworkFiltersErrorsMergesURLsDerivesPinnedIDAndClampsHost(t *testi
 	})
 
 	// Anonymous health peer omits mTLS metadata fields.
-	anonSrv := startServer(anonAuthKey, func(w http.ResponseWriter, r *http.Request) {
+	anonSrv := startServer(anonAuthKey, func(w http.ResponseWriter, _ *http.Request) {
 		_ = ed25519.PublicKey(nil)
 		b, _ := (&sync.HealthResponse{
 			Version: sync.ProtocolVersion,

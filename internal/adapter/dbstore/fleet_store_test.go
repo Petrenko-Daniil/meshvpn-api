@@ -2,8 +2,9 @@ package dbstore_test
 
 import (
 	"errors"
-	"path/filepath"
+	"fmt"
 	"strings"
+	gosync "sync"
 	"testing"
 	"time"
 
@@ -12,15 +13,16 @@ import (
 	"meshvpn.local/admin-api/internal/adapter/dbstore"
 	"meshvpn.local/admin-api/internal/domain"
 	"meshvpn.local/admin-api/internal/domain/fleet"
+	"meshvpn.local/admin-api/internal/testenv"
 )
 
 func TestFleetStorePollPreserveStaleSweepAndTraffic(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "fleet-store.sqlite")
-	ctx, _ := openSharedSQLiteInstance(t, dbPath, true)
+	dbURL, _ := testenv.NewIsolatedDB(t, "fleet_store")
+	ctx, _ := openSharedDBInstance(t, dbURL, true)
 	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
 
 	netID := strings.Repeat("a1", 32)
-	if _, err := db.Table("networks").InsertGetID(ctx, db.Values{
+	if err := db.Table("networks").Insert(ctx, db.Values{
 		"id":             netID,
 		"name":           "fleet-db-net",
 		"authority_node": "192.0.2.10:8443",
@@ -245,12 +247,12 @@ func TestFleetStorePollPreserveStaleSweepAndTraffic(t *testing.T) {
 }
 
 func TestFleetStoreMonotonicityLongHostAndRemovedAuthorityPruning(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "fleet-store-prune.sqlite")
-	ctx, _ := openSharedSQLiteInstance(t, dbPath, true)
+	dbURL, _ := testenv.NewIsolatedDB(t, "fleet_prune")
+	ctx, _ := openSharedDBInstance(t, dbURL, true)
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 
 	netID := strings.Repeat("b2", 32)
-	if _, err := db.Table("networks").InsertGetID(ctx, db.Values{
+	if err := db.Table("networks").Insert(ctx, db.Values{
 		"id":             netID,
 		"name":           "fleet-prune-net",
 		"authority_node": "192.0.2.10:8443",
@@ -397,4 +399,187 @@ func TestFleetStoreMonotonicityLongHostAndRemovedAuthorityPruning(t *testing.T) 
 	if opExit, err := store.GetServer(ctx, netID, opExitID); err != nil || opExit.PollManaged {
 		t.Fatalf("expected operator-seeded exit preserved with PollManaged=false, got %+v err=%v", opExit, err)
 	}
+}
+
+func TestFleetStoreConcurrentPollVsSweepAcrossInstances(t *testing.T) {
+	dbURL, _ := testenv.NewIsolatedDB(t, "fleet_poll_sweep")
+	ctxA, _ := openSharedDBInstance(t, dbURL, true)
+	ctxB, _ := openSharedDBInstance(t, dbURL, false)
+
+	store := dbstore.FleetStore{}
+	policy := fleet.FreshnessPolicy{
+		StaleAfter:   60 * time.Second,
+		DownAfter:    120 * time.Second,
+		DownFailures: 2,
+	}
+	baseNow := time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC)
+
+	// Subtest 1: Fresh poll vs sweep race across separate DB pools.
+	// Regardless of which transaction commits first, the server must end fresh
+	// (stale=false) with zero deadlocks or errors.
+	t.Run("fresh poll vs sweep", func(t *testing.T) {
+		for round := range 5 {
+			netID := fmt.Sprintf("a%063x", round+1)
+			authID := fmt.Sprintf("b%063x", round+1)
+			tContact := baseNow.Add(time.Duration(round) * time.Minute)
+			tRace := tContact.Add(75 * time.Second)
+
+			if err := db.Table("networks").Insert(ctxA, db.Values{
+				"id": netID, "name": "race-net", "authority_node": "192.0.2.10:8443",
+				"peers_count": 1, "region": "eu-central", "created_at": tContact, "updated_at": tContact,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ApplyNetworkPoll(ctxA, fleet.NetworkPollResult{
+				NetworkID:              netID,
+				HasConfiguredPeers:     true,
+				ConfiguredAuthorityIDs: []string{authID},
+				Reports: []fleet.NodeReport{{
+					ServerID: authID, Name: "auth-1", Address: "192.0.2.10", Role: "authority",
+					Reachable: true, Healthy: true, ObservedAt: tContact,
+					Authority: &fleet.AuthorityHealth{OK: true, NetworkID: netID, AuthorityID: authID, ChainHead: strings.Repeat("aa", 32), OpsDigest: strings.Repeat("bb", 32)},
+				}},
+			}, tContact, policy); err != nil {
+				t.Fatal(err)
+			}
+
+			start := make(chan struct{})
+			var wg gosync.WaitGroup
+			errCh := make(chan error, 2)
+
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, err := store.ApplyNetworkPoll(ctxA, fleet.NetworkPollResult{
+					NetworkID:              netID,
+					HasConfiguredPeers:     true,
+					ConfiguredAuthorityIDs: []string{authID},
+					Reports: []fleet.NodeReport{{
+						ServerID: authID, Name: "auth-1", Address: "192.0.2.10", Role: "authority",
+						Reachable: true, Healthy: true, ObservedAt: tRace,
+						Authority: &fleet.AuthorityHealth{OK: true, NetworkID: netID, AuthorityID: authID, ChainHead: strings.Repeat("aa", 32), OpsDigest: strings.Repeat("bb", 32)},
+					}},
+				}, tRace, policy)
+				errCh <- err
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_, err := store.SweepStaleServers(ctxB, tRace, policy)
+				errCh <- err
+			}()
+			close(start)
+			wg.Wait()
+			close(errCh)
+			for err := range errCh {
+				if err != nil {
+					t.Fatalf("round %d error: %v", round, err)
+				}
+			}
+
+			got, err := store.GetServer(ctxA, netID, authID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Freshness != fleet.FreshnessFresh || got.Stale {
+				t.Fatalf("round %d: expected fresh/non-stale after fresh poll vs sweep, got %+v", round, got)
+			}
+		}
+	})
+
+	// Subtest 2: Failing poll vs sweep race across separate DB pools.
+	// Across both operations combined, exactly one fresh -> stale transition is
+	// emitted (never duplicated, never missed).
+	t.Run("failing poll vs sweep", func(t *testing.T) {
+		for round := range 5 {
+			netID := fmt.Sprintf("c%063x", round+1)
+			authID := fmt.Sprintf("d%063x", round+1)
+			tContact := baseNow.Add(time.Duration(round+10) * time.Minute)
+			tRace := tContact.Add(75 * time.Second)
+
+			if err := db.Table("networks").Insert(ctxA, db.Values{
+				"id": netID, "name": "race-fail-net", "authority_node": "192.0.2.10:8443",
+				"peers_count": 1, "region": "eu-central", "created_at": tContact, "updated_at": tContact,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ApplyNetworkPoll(ctxA, fleet.NetworkPollResult{
+				NetworkID:              netID,
+				HasConfiguredPeers:     true,
+				ConfiguredAuthorityIDs: []string{authID},
+				Reports: []fleet.NodeReport{{
+					ServerID: authID, Name: "auth-1", Address: "192.0.2.10", Role: "authority",
+					Reachable: true, Healthy: true, ObservedAt: tContact,
+					Authority: &fleet.AuthorityHealth{OK: true, NetworkID: netID, AuthorityID: authID, ChainHead: strings.Repeat("aa", 32), OpsDigest: strings.Repeat("bb", 32)},
+				}},
+			}, tContact, policy); err != nil {
+				t.Fatal(err)
+			}
+
+			start := make(chan struct{})
+			var wg gosync.WaitGroup
+			errCh := make(chan error, 2)
+			staleCount := make(chan int, 2)
+
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				res, err := store.ApplyNetworkPoll(ctxA, fleet.NetworkPollResult{
+					NetworkID:              netID,
+					HasConfiguredPeers:     true,
+					ConfiguredAuthorityIDs: []string{authID},
+					Reports: []fleet.NodeReport{{
+						ServerID: authID, Role: "authority", Reachable: false,
+						ObservedAt: tRace, Err: errors.New("timeout"),
+					}},
+				}, tRace, policy)
+				n := 0
+				for _, tr := range res.Transitions {
+					if tr.ServerID == authID && tr.NewFreshness == fleet.FreshnessStale {
+						n++
+					}
+				}
+				staleCount <- n
+				errCh <- err
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				trs, err := store.SweepStaleServers(ctxB, tRace, policy)
+				n := 0
+				for _, tr := range trs {
+					if tr.ServerID == authID && tr.NewFreshness == fleet.FreshnessStale {
+						n++
+					}
+				}
+				staleCount <- n
+				errCh <- err
+			}()
+			close(start)
+			wg.Wait()
+			close(errCh)
+			close(staleCount)
+			for err := range errCh {
+				if err != nil {
+					t.Fatalf("round %d error: %v", round, err)
+				}
+			}
+			totalStale := 0
+			for n := range staleCount {
+				totalStale += n
+			}
+			if totalStale != 1 {
+				t.Fatalf("round %d: expected strictly 1 fresh->stale transition across poll+sweep, got %d", round, totalStale)
+			}
+			got, err := store.GetServer(ctxA, netID, authID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Freshness != fleet.FreshnessStale || !got.Stale {
+				t.Fatalf("round %d: expected stale after failing poll vs sweep, got %+v", round, got)
+			}
+		}
+	})
 }

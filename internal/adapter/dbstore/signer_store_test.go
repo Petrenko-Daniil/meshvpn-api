@@ -3,7 +3,6 @@ package dbstore_test
 import (
 	"bytes"
 	"errors"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -11,11 +10,12 @@ import (
 	"meshvpn.local/admin-api/internal/adapter/dbstore"
 	"meshvpn.local/admin-api/internal/domain"
 	"meshvpn.local/admin-api/internal/domain/controlplane"
+	"meshvpn.local/admin-api/internal/testenv"
 )
 
 func TestSignerStoreLifecycle(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "signer.sqlite")
-	ctx, _ := openSharedSQLiteInstance(t, dbPath, true)
+	dbURL, _ := testenv.NewIsolatedDB(t, "signer")
+	ctx, _ := openSharedDBInstance(t, dbURL, true)
 
 	store := dbstore.SignerStore{}
 	now := time.Unix(1_700_000_000, 0).UTC()

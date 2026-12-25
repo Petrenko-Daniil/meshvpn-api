@@ -33,6 +33,7 @@ import (
 	"meshvpn.local/admin-api/internal/domain/controlplane"
 	"meshvpn.local/admin-api/internal/domain/seats"
 	"meshvpn.local/admin-api/internal/domain/signing"
+	"meshvpn.local/admin-api/internal/testenv"
 	"meshvpn.local/admin-api/services"
 	"meshvpn.local/core/cbor"
 	"meshvpn.local/core/chain"
@@ -471,14 +472,7 @@ func TestResourcesAndSeatsEndToEndWithoutRootKey(t *testing.T) {
 		return svcs
 	})
 
-	client := laraveltest.New(t, opts, laraveltest.Env(map[string]string{
-		"APP_ENV":              "testing",
-		"DATABASE_URL":         "sqlite::memory:",
-		"CACHE_STORE":          "memory",
-		"QUEUE_CONNECTION":     "sync",
-		"BROADCAST_CONNECTION": "discard",
-		"OTEL_SDK_DISABLED":    "true",
-	}), laraveltest.RefreshDatabase)
+	client := laraveltest.New(t, opts, laraveltest.Env(testenv.AppEnv(nil)), laraveltest.RefreshDatabase)
 
 	// Verify all registered routes satisfy explicit authz audit.
 	if err := httpx.AuditRegisteredRoutes(appRef.Routes(), declaredRoutes(), authz.NewDefaultPolicy()); err != nil {
@@ -490,8 +484,8 @@ func TestResourcesAndSeatsEndToEndWithoutRootKey(t *testing.T) {
 	resIDHex := hex.EncodeToString(resID)
 	nodeIDHex := hex.EncodeToString(nodeIDBytes)
 
-	// Seed network, resource, and operator into API SQLite DB.
-	if _, err := db.Table("networks").InsertGetID(ctx, db.Values{
+	// Seed network, resource, and operator into API DB.
+	if err := db.Table("networks").Insert(ctx, db.Values{
 		"id":             netIDHex,
 		"name":           "e2e-net",
 		"authority_node": "192.0.2.10:8443",

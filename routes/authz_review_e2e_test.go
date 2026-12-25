@@ -14,6 +14,7 @@ import (
 	"meshvpn.local/admin-api/bootstrap"
 	"meshvpn.local/admin-api/internal/domain/auth"
 	"meshvpn.local/admin-api/internal/domain/authz"
+	"meshvpn.local/admin-api/internal/testenv"
 	"meshvpn.local/admin-api/services"
 )
 
@@ -230,11 +231,7 @@ func TestAuthzReviewTenantIsolationAndBodyIDRejection(t *testing.T) {
 // POST /api/v1/broadcasting/auth.
 func TestAuthzReviewBroadcastingAuthChannelAuthorizationAndRateLimit(t *testing.T) {
 	opts, _ := bootstrap.BuildOptions()
-	client := laraveltest.New(t, opts, laraveltest.Env(map[string]string{
-		"APP_ENV":              "testing",
-		"DATABASE_URL":         "sqlite::memory:",
-		"CACHE_STORE":          "memory",
-		"QUEUE_CONNECTION":     "sync",
+	client := laraveltest.New(t, opts, laraveltest.Env(testenv.AppEnv(map[string]string{
 		"BROADCAST_CONNECTION": "reverb",
 		"REVERB_APP_ID":        "testapp",
 		"REVERB_APP_KEY":       "testkey",
@@ -242,15 +239,14 @@ func TestAuthzReviewBroadcastingAuthChannelAuthorizationAndRateLimit(t *testing.
 		"REVERB_HOST":          "127.0.0.1",
 		"REVERB_PORT":          "18280",
 		"REVERB_SCHEME":        "http",
-		"OTEL_SDK_DISABLED":    "true",
-	}), laraveltest.RefreshDatabase)
+	})), laraveltest.RefreshDatabase)
 
 	ctx := client.Context()
 	now := time.Now().UTC()
 	netA := strings.Repeat("aa", 32)
 	netB := strings.Repeat("bb", 32)
 	for _, id := range []string{netA, netB} {
-		if _, err := db.Table("networks").InsertGetID(ctx, db.Values{
+		if err := db.Table("networks").Insert(ctx, db.Values{
 			"id": id, "name": "net-" + id[:4], "authority_node": "192.0.2.10:8443",
 			"peers_count": 1, "region": "eu-central", "created_at": now, "updated_at": now,
 		}); err != nil {

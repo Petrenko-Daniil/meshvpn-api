@@ -183,28 +183,36 @@ type watermarkSyncer interface {
 }
 
 func (s *Service) projectFromSubmitter(ctx context.Context, networkID string, submitter Submitter) (*Projection, error) {
-	wm, err := s.store.GetProjectionWatermark(ctx, networkID)
-	if err != nil {
+	const maxProjectionAttempts = 3
+	for attempt := range maxProjectionAttempts {
+		wm, err := s.store.GetProjectionWatermark(ctx, networkID)
+		if err != nil {
+			return nil, err
+		}
+		var snap *controlplane.OplogSnapshot
+		if ws, ok := submitter.(watermarkSyncer); ok {
+			snap, err = ws.SyncOplogWithWatermark(ctx, wm)
+		} else {
+			snap, err = submitter.SyncOplog(ctx)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
+		}
+		proj, err := EvaluateProjection(snap, s.clock.NowUTC(ctx))
+		if err != nil {
+			return nil, err
+		}
+		err = s.store.ApplyProjection(ctx, networkID, proj)
+		if err == nil {
+			s.advanceHLC(proj.MaxHLC)
+			return proj, nil
+		}
+		if errors.Is(err, ErrStaleProjection) && attempt+1 < maxProjectionAttempts {
+			continue
+		}
 		return nil, err
 	}
-	var snap *controlplane.OplogSnapshot
-	if ws, ok := submitter.(watermarkSyncer); ok {
-		snap, err = ws.SyncOplogWithWatermark(ctx, wm)
-	} else {
-		snap, err = submitter.SyncOplog(ctx)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
-	}
-	proj, err := EvaluateProjection(snap, s.clock.NowUTC(ctx))
-	if err != nil {
-		return nil, err
-	}
-	if err := s.store.ApplyProjection(ctx, networkID, proj); err != nil {
-		return nil, err
-	}
-	s.advanceHLC(proj.MaxHLC)
-	return proj, nil
+	return nil, ErrStaleProjection
 }
 
 // ListUsers returns users in networkID from the projected store, optionally

@@ -6,25 +6,18 @@ import (
 
 	laravel "go.laravel.com"
 	"go.laravel.com/db"
-	"go.laravel.com/db/sqlite"
 	"go.laravel.com/laraveltest"
 	"go.laravel.com/schema"
 
 	"meshvpn.local/admin-api/database/migrations"
+	"meshvpn.local/admin-api/internal/testenv"
 )
 
 func TestMigrationsRunAndAuditLogsAreAppendOnly(t *testing.T) {
 	client := laraveltest.New(t, laravel.Options{
-		Drivers:    []db.Driver{sqlite.Driver},
+		Drivers:    testenv.Drivers(),
 		Migrations: migrations.All,
-	}, laraveltest.Env(map[string]string{
-		"APP_ENV":              "testing",
-		"DATABASE_URL":         "sqlite::memory:",
-		"CACHE_STORE":          "memory",
-		"QUEUE_CONNECTION":     "sync",
-		"BROADCAST_CONNECTION": "discard",
-		"OTEL_SDK_DISABLED":    "true",
-	}), laraveltest.RefreshDatabase)
+	}, laraveltest.Env(testenv.AppEnv(nil)), laraveltest.RefreshDatabase)
 
 	ctx := client.Context()
 	now := time.Now().UTC()
@@ -102,11 +95,15 @@ func TestMigrationsRunAndAuditLogsAreAppendOnly(t *testing.T) {
 	}
 
 	// Seat lease reservation uniqueness and seat_leases partial unique index.
-	if _, err := db.Exec(ctx,
-		`insert into networks (id, name, authority_node, peers_count, region, created_at, updated_at)
-		 values (?, ?, ?, ?, ?, ?, ?)`,
-		netID, "mig-net", "192.0.2.10:8443", 1, "eu-central", now, now,
-	); err != nil {
+	if err := db.Table("networks").Insert(ctx, db.Values{
+		"id":             netID,
+		"name":           "mig-net",
+		"authority_node": "192.0.2.10:8443",
+		"peers_count":    1,
+		"region":         "eu-central",
+		"created_at":     now,
+		"updated_at":     now,
+	}); err != nil {
 		t.Fatalf("insert network failed: %v", err)
 	}
 	resID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -366,6 +363,60 @@ func TestMigrationsRunAndAuditLogsAreAppendOnly(t *testing.T) {
 	}
 }
 
+func TestMigrationsFromScratchAndRerun(t *testing.T) {
+	dbURL, drivers := testenv.NewIsolatedDB(t, "mig_fresh")
+	conn, err := db.Open(db.Config{URL: dbURL}, drivers...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	ctx := t.Context()
+	migrator := db.Migrator{DB: conn, Migrations: migrations.All}
+	ran, err := migrator.Migrate(ctx)
+	if err != nil {
+		t.Fatalf("initial migrate from scratch: %v", err)
+	}
+	if ran != len(migrations.All) {
+		t.Fatalf("initial migrate ran %d migrations, want %d", ran, len(migrations.All))
+	}
+
+	ranAgain, err := migrator.Migrate(ctx)
+	if err != nil {
+		t.Fatalf("second migrate run: %v", err)
+	}
+	if ranAgain != 0 {
+		t.Fatalf("second migrate ran %d migrations, want 0", ranAgain)
+	}
+
+	dbCtx := conn.Context(ctx)
+	for _, tbl := range []string{
+		"operators",
+		"networks",
+		"operator_sessions",
+		"operator_network_grants",
+		"servers",
+		"audit_logs",
+		"network_signers",
+		"resources",
+		"seat_leases",
+		"seat_lease_reservations",
+		"network_signer_pending_ops",
+		"operator_devices",
+		"users",
+		"devices",
+		"device_slot_reservations",
+		"entity_mutation_reservations",
+		"oplog_projection_watermarks",
+		"oplog_projection_watermark_ops",
+	} {
+		has, err := schema.HasTable(dbCtx, tbl)
+		if err != nil || !has {
+			t.Fatalf("expected table %s to exist: ok=%v err=%v", tbl, has, err)
+		}
+	}
+}
+
 func TestMigration000014RetrySafeAfterMidwayFailure(t *testing.T) {
 	const targetName = "0001_01_01_000014_add_user_device_mutation_reservations"
 
@@ -468,7 +519,8 @@ func TestMigration000014RetrySafeAfterMidwayFailure(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			conn, err := db.Open(db.Config{URL: "sqlite::memory:"}, sqlite.Driver)
+			dbURL, drivers := testenv.NewIsolatedDB(t, "mig14")
+			conn, err := db.Open(db.Config{URL: dbURL}, drivers...)
 			if err != nil {
 				t.Fatal(err)
 			}

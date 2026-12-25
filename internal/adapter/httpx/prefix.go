@@ -50,7 +50,7 @@ func (m *SecretPrefix) Handle(r *web.Request, next web.Next) *web.Response {
 	if !canonical || (p != m.prefix && !strings.HasPrefix(p, m.prefix+"/")) {
 		return web.WrapHandler(http.HandlerFunc(plainNotFound))(r)
 	}
-	hr := r.Request.Clone(r.Context())
+	hr := r.Clone(r.Context())
 	hr.URL.Path = "/" + strings.TrimPrefix(strings.TrimPrefix(p, m.prefix), "/")
 	hr.URL.RawPath = ""
 	res := next(r.WithHTTP(hr))

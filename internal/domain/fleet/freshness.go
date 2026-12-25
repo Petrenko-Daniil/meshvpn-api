@@ -343,12 +343,12 @@ func BuildAuthorityDigestSummary(nodes []ServerNode) AuthorityDigestSummary {
 	return out
 }
 
-// BuildSummary constructs the full FleetSummary for networkID from nodes at now.
-func BuildSummary(networkID string, nodes []ServerNode, now time.Time, policy FreshnessPolicy) FleetSummary {
+// BuildSummary constructs the full Summary for networkID from nodes at now.
+func BuildSummary(networkID string, nodes []ServerNode, now time.Time, policy FreshnessPolicy) Summary {
 	policy = policy.Normalized()
 	nowUTC := now.UTC()
 
-	counts := FleetStatusCounts{Total: len(nodes)}
+	counts := StatusCounts{Total: len(nodes)}
 	var (
 		reportedNodes int
 		newestContact int64
@@ -396,7 +396,7 @@ func BuildSummary(networkID string, nodes []ServerNode, now time.Time, policy Fr
 		dataSource = "authority_health"
 	}
 
-	traffic := FleetTrafficSummary{
+	traffic := TrafficSummary{
 		Status:        TrafficUnavailable,
 		ReportedNodes: trafficNodes,
 		TotalNodes:    counts.Total,
@@ -415,13 +415,13 @@ func BuildSummary(networkID string, nodes []ServerNode, now time.Time, policy Fr
 		}
 	}
 
-	return FleetSummary{
+	return Summary{
 		NetworkID:    networkID,
 		GeneratedAt:  nowUTC.UnixMilli(),
 		UpdatedAt:    newestContact,
 		StaleAfterMs: policy.StaleAfter.Milliseconds(),
 		StatusCounts: counts,
-		Coverage: FleetCoverage{
+		Coverage: Coverage{
 			TotalNodes:    counts.Total,
 			ReportedNodes: reportedNodes,
 			FreshNodes:    counts.Fresh,

@@ -5,14 +5,14 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"path/filepath"
+	"fmt"
 	gosync "sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/db"
-	"go.laravel.com/db/sqlite"
 	"go.laravel.com/laraveltest"
 
 	"meshvpn.local/admin-api/database/migrations"
@@ -22,6 +22,7 @@ import (
 	"meshvpn.local/admin-api/internal/domain/controlplane"
 	"meshvpn.local/admin-api/internal/domain/signing"
 	"meshvpn.local/admin-api/internal/domain/users"
+	"meshvpn.local/admin-api/internal/testenv"
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/compile"
 	meshcrypto "meshvpn.local/core/crypto"
@@ -289,7 +290,7 @@ func (a *dbTestAuthority) makeSubmitter(ctx context.Context, t *testing.T) *cont
 
 func seedUsersNetwork(ctx context.Context, t *testing.T, netID string, now time.Time) {
 	t.Helper()
-	if _, err := db.Table("networks").InsertGetID(ctx, db.Values{
+	if err := db.Table("networks").Insert(ctx, db.Values{
 		"id":             netID,
 		"name":           "users-shared-net",
 		"authority_node": "192.0.2.10:8443",
@@ -319,16 +320,9 @@ func (r *deterministicSeqReader) Read(p []byte) (int, error) {
 
 func TestUsersStoreApplyProjectionIdempotentAndSlotReservations(t *testing.T) {
 	client := laraveltest.New(t, laravel.Options{
-		Drivers:    []db.Driver{sqlite.Driver},
+		Drivers:    testenv.Drivers(),
 		Migrations: migrations.All,
-	}, laraveltest.Env(map[string]string{
-		"APP_ENV":              "testing",
-		"DATABASE_URL":         "sqlite::memory:",
-		"CACHE_STORE":          "memory",
-		"QUEUE_CONNECTION":     "sync",
-		"BROADCAST_CONNECTION": "discard",
-		"OTEL_SDK_DISABLED":    "true",
-	}), laraveltest.RefreshDatabase)
+	}, laraveltest.Env(testenv.AppEnv(nil)), laraveltest.RefreshDatabase)
 
 	ctx := client.Context()
 	now := time.Unix(1_700_000_000, 0).UTC()
@@ -461,9 +455,9 @@ func TestUsersStoreApplyProjectionIdempotentAndSlotReservations(t *testing.T) {
 }
 
 func TestUsersEndToEndSharedSQLiteConvergenceAndClockSkew(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "users-proj.sqlite")
-	ctxA, _ := openSharedSQLiteInstance(t, dbPath, true)
-	ctxB, _ := openSharedSQLiteInstance(t, dbPath, false)
+	dbURL, _ := testenv.NewIsolatedDB(t, "users_proj")
+	ctxA, _ := openSharedDBInstance(t, dbURL, true)
+	ctxB, _ := openSharedDBInstance(t, dbURL, false)
 
 	now := time.Unix(1_700_000_000, 0).UTC()
 	auth := newDBTestAuthority(t, now)
@@ -514,9 +508,9 @@ func TestUsersEndToEndSharedSQLiteConvergenceAndClockSkew(t *testing.T) {
 }
 
 func TestUsersStoreApplyProjectionRejectsReverseOrderAndUnrevoke(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "users-watermark.sqlite")
-	ctxA, _ := openSharedSQLiteInstance(t, dbPath, true)
-	ctxB, _ := openSharedSQLiteInstance(t, dbPath, false)
+	dbURL, _ := testenv.NewIsolatedDB(t, "users_wm")
+	ctxA, _ := openSharedDBInstance(t, dbURL, true)
+	ctxB, _ := openSharedDBInstance(t, dbURL, false)
 
 	now := time.Unix(1_700_000_000, 0).UTC()
 	auth := newDBTestAuthority(t, now)
@@ -691,5 +685,224 @@ func TestUsersStoreApplyProjectionRejectsReverseOrderAndUnrevoke(t *testing.T) {
 	gotU, err = store.GetUser(ctxA, auth.netHex, u1Hex)
 	if err != nil || !gotU.Revoked {
 		t.Fatalf("revoked user must remain after rejected divergent snapshot: %+v err=%v", gotU, err)
+	}
+}
+
+func TestUsersStoreConcurrentReserveDeviceSlotAcrossInstances(t *testing.T) {
+	dbURL, _ := testenv.NewIsolatedDB(t, "users_slot_conc")
+	ctxA, _ := openSharedDBInstance(t, dbURL, true)
+	ctxB, _ := openSharedDBInstance(t, dbURL, false)
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	auth := newDBTestAuthority(t, now)
+	seedUsersNetwork(ctxA, t, auth.netHex, now)
+	store := dbstore.UsersStore{}
+
+	u1 := bytes.Repeat([]byte{0x51}, 16)
+	u1Hex := hex.EncodeToString(u1)
+	alice := "alice-conc"
+	putU1, err := controlplane.BuildUserPutOp(controlplane.UserPut{
+		UserID: u1, DisplayName: &alice, Status: controlplane.UserStatusActive,
+		Time: hlc.New(now.UnixMilli()+10, 0).Uint64(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth.submitRootOp(putU1)
+	proj1, err := users.EvaluateProjection(auth.snapshot(), now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ApplyProjection(ctxA, auth.netHex, proj1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Race 6 ReserveDeviceSlot calls across both DB pools concurrently.
+	const workers = 6
+	start := make(chan struct{})
+	var wg gosync.WaitGroup
+	slotsCh := make(chan uint64, workers)
+	errsCh := make(chan error, workers)
+	for i := range workers {
+		wg.Add(1)
+		ctx := ctxA
+		if i%2 == 1 {
+			ctx = ctxB
+		}
+		devID := fmt.Sprintf("dd%030x", i+1)
+		go func() {
+			defer wg.Done()
+			<-start
+			resv, err := store.ReserveDeviceSlot(ctx, auth.netHex, u1Hex, devID, now.UnixMilli()+int64(i))
+			if err != nil {
+				errsCh <- err
+				return
+			}
+			slotsCh <- resv.Slot
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(slotsCh)
+	close(errsCh)
+	for err := range errsCh {
+		t.Fatalf("concurrent ReserveDeviceSlot failed: %v", err)
+	}
+	seen := make(map[uint64]bool, workers)
+	for s := range slotsCh {
+		if seen[s] {
+			t.Fatalf("duplicate slot allocated: %d", s)
+		}
+		seen[s] = true
+	}
+	for want := range uint64(workers) {
+		if !seen[want] {
+			t.Fatalf("missing contiguous slot %d in %v", want, seen)
+		}
+	}
+
+	// Race ReserveDeviceSlot against ApplyProjection (active user update) across
+	// separate DB pools: ReserveDeviceSlot must never observe a transient
+	// ErrNotFound from DELETE+INSERT replacement on PostgreSQL READ COMMITTED.
+	aliceRenamed := "alice-conc-v2"
+	updU1, err := controlplane.BuildUserPutOp(controlplane.UserPut{
+		UserID: u1, DisplayName: &aliceRenamed, Status: controlplane.UserStatusActive,
+		Time: hlc.New(now.UnixMilli()+20, 0).Uint64(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth.submitRootOp(updU1)
+	proj2, err := users.EvaluateProjection(auth.snapshot(), now.Add(2*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	raceStart := make(chan struct{})
+	var raceWG gosync.WaitGroup
+	raceErrs := make(chan error, 4)
+	raceWG.Add(4)
+	go func() {
+		defer raceWG.Done()
+		<-raceStart
+		if err := store.ApplyProjection(ctxA, auth.netHex, proj2); err != nil {
+			raceErrs <- fmt.Errorf("ApplyProjection: %w", err)
+		}
+	}()
+	for i := range 3 {
+		ctx := ctxB
+		if i%2 == 1 {
+			ctx = ctxA
+		}
+		devID := fmt.Sprintf("ee%030x", i+1)
+		go func() {
+			defer raceWG.Done()
+			<-raceStart
+			resv, err := store.ReserveDeviceSlot(ctx, auth.netHex, u1Hex, devID, now.UnixMilli()+100+int64(i))
+			if err != nil {
+				raceErrs <- fmt.Errorf("ReserveDeviceSlot(%s): %w", devID, err)
+				return
+			}
+			if resv.Slot < uint64(workers) {
+				raceErrs <- fmt.Errorf("slot %d collided with existing reservations", resv.Slot)
+			}
+		}()
+	}
+	close(raceStart)
+	raceWG.Wait()
+	close(raceErrs)
+	for err := range raceErrs {
+		t.Fatal(err)
+	}
+}
+
+func TestUsersStoreConcurrentMutationsAcrossInstances(t *testing.T) {
+	dbURL, _ := testenv.NewIsolatedDB(t, "users_mut_conc")
+	ctxA, _ := openSharedDBInstance(t, dbURL, true)
+	ctxB, _ := openSharedDBInstance(t, dbURL, false)
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	auth := newDBTestAuthority(t, now)
+	seedUsersNetwork(ctxA, t, auth.netHex, now)
+
+	subA := auth.makeSubmitter(ctxA, t)
+	subB := auth.makeSubmitter(ctxB, t)
+	policy := authz.NewDefaultPolicy()
+	owner := &authz.Subject{
+		OperatorID: 1, Handle: "owner", GlobalRole: authz.RoleOwner,
+		NetworkRoles: map[string]authz.Role{auth.netHex: authz.RoleOwner},
+	}
+
+	svcA := users.NewService(dbstore.UsersStore{}, nil, func(context.Context, string) (users.Submitter, error) { return subA, nil }, policy, fixedDomainClock(now), &deterministicSeqReader{b: 1})
+	svcB := users.NewService(dbstore.UsersStore{}, nil, func(context.Context, string) (users.Submitter, error) { return subB, nil }, policy, fixedDomainClock(now), &deterministicSeqReader{b: 100})
+
+	alice, err := svcA.CreateUser(ctxA, owner, auth.netHex, users.CreateUserInput{DisplayName: "alice"}, "192.0.2.1")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	const workers = 4
+	start := make(chan struct{})
+	var wg gosync.WaitGroup
+	var wins, conflicts atomic.Int64
+	errs := make(chan error, workers)
+	slots := make(chan uint64, workers)
+
+	for i := range workers {
+		wg.Add(1)
+		svc := svcA
+		ctx := ctxA
+		if i%2 == 1 {
+			svc = svcB
+			ctx = ctxB
+		}
+		label := fmt.Sprintf("dev-%d", i)
+		go func() {
+			defer wg.Done()
+			<-start
+			dev, err := svc.CreateDevice(ctx, owner, auth.netHex, alice.ID, users.CreateDeviceInput{
+				Kind: users.DeviceKindLinux, Label: label, Manual: true,
+			}, "192.0.2.10")
+			if err == nil {
+				wins.Add(1)
+				slots <- dev.Slot
+				return
+			}
+			if errors.Is(err, domain.ErrConflict) {
+				conflicts.Add(1)
+				return
+			}
+			errs <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	close(slots)
+	for err := range errs {
+		t.Fatalf("unexpected concurrent CreateDevice error: %v", err)
+	}
+	if wins.Load() < 1 || wins.Load()+conflicts.Load() != workers {
+		t.Fatalf("wins=%d conflicts=%d, want wins>=1 and total=%d", wins.Load(), conflicts.Load(), workers)
+	}
+	seenSlots := make(map[uint64]bool)
+	for s := range slots {
+		if seenSlots[s] {
+			t.Fatalf("duplicate device slot %d across concurrent CreateDevice calls", s)
+		}
+		seenSlots[s] = true
+	}
+
+	// Verify DB devices match compiled oplog state with zero slot collisions.
+	devs, err := (dbstore.UsersStore{}).ListDevices(ctxA, auth.netHex, alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int64(len(devs)) != wins.Load() {
+		t.Fatalf("projected devices count=%d, want %d", len(devs), wins.Load())
+	}
+	_, cst := auth.eval(t, now.Add(5*time.Second))
+	if len(cst.Users) != 1 || hex.EncodeToString(cst.Users[0].ID) != alice.ID || int64(len(cst.Devices)) != wins.Load() {
+		t.Fatalf("compiled users=%d devices=%d, want 1 user (%s) and %d devices", len(cst.Users), len(cst.Devices), alice.ID, wins.Load())
 	}
 }

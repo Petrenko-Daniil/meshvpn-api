@@ -748,6 +748,12 @@ func insertWatermarkOpHashes(ctx context.Context, networkID string, opHexes []st
 func (UsersStore) ReserveDeviceSlot(ctx context.Context, networkID, userID, deviceID string, reservedAt int64) (users.DeviceSlotReservation, error) {
 	var out users.DeviceSlotReservation
 	err := db.Transaction(ctx, func(txCtx context.Context) error {
+		// Lock the parent network row in the same order as ApplyProjection so
+		// PostgreSQL READ COMMITTED cannot observe a concurrently replaced
+		// users row as deleted during DELETE+INSERT projection swaps.
+		if err := lockNetworkRow(txCtx, networkID); err != nil {
+			return err
+		}
 		u, err := getUserForUpdate(txCtx, networkID, userID)
 		if err != nil {
 			return err
