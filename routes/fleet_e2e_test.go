@@ -203,7 +203,7 @@ func TestFleetMonitoringHealthPollingSummaryStaleTimerAndReverbEndToEnd(t *testi
 	head, _ := addKey.Hash()
 	aums := [][]byte{gRaw, aRaw}
 
-	secretBasePath := "/SecretApiPath-0123456789ab"
+	secretBasePath := "/SecretApiPath-0123456789ab" //nolint:gosec // test URL path fixture for ADR-0043 secret base path, not a credential
 	peer1 := startFleetAuthorityPeer(t, netID, aums, auth1Key, svcKey.Public(), "", nowMs)
 	peer2 := startFleetAuthorityPeer(t, netID, aums, auth2Key, svcKey.Public(), secretBasePath, nowMs)
 
@@ -334,7 +334,7 @@ func TestFleetMonitoringHealthPollingSummaryStaleTimerAndReverbEndToEnd(t *testi
 	sumBody := client.WithHeader("Authorization", authA).
 		Get("/api/v1/networks/" + netIDHex + "/fleet/summary").
 		AssertStatus(http.StatusOK).Body
-	var sum fleet.FleetSummary
+	var sum fleet.Summary
 	if err := json.Unmarshal([]byte(sumBody), &sum); err != nil {
 		t.Fatalf("decode summary: %v", err)
 	}
@@ -403,7 +403,7 @@ func TestFleetMonitoringHealthPollingSummaryStaleTimerAndReverbEndToEnd(t *testi
 	divBody := client.WithHeader("Authorization", authA).
 		Get("/api/v1/networks/" + netIDHex + "/fleet/summary").
 		AssertStatus(http.StatusOK).Body
-	var divSum fleet.FleetSummary
+	var divSum fleet.Summary
 	if err := json.Unmarshal([]byte(divBody), &divSum); err != nil {
 		t.Fatal(err)
 	}
@@ -467,7 +467,7 @@ func TestFleetMonitoringHealthPollingSummaryStaleTimerAndReverbEndToEnd(t *testi
 	downSumBody := client.WithHeader("Authorization", authA).
 		Get("/api/v1/networks/" + netIDHex + "/fleet/summary").
 		AssertStatus(http.StatusOK).Body
-	var downSum fleet.FleetSummary
+	var downSum fleet.Summary
 	if err := json.Unmarshal([]byte(downSumBody), &downSum); err != nil {
 		t.Fatal(err)
 	}

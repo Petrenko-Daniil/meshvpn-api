@@ -836,7 +836,7 @@ func TestHealthAllUsesPinnedIdentityAndPerPeerObservedAt(t *testing.T) {
 	// Peer 2 stalls before sending response headers so ResponseHeaderTimeout / RequestTimeout triggers.
 	slowUnblock := make(chan struct{})
 	t.Cleanup(func() { close(slowUnblock) })
-	slowSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	slowSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 		case <-slowUnblock:

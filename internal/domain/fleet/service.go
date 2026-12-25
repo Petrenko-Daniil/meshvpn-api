@@ -192,13 +192,13 @@ func (s *Service) GetServer(ctx context.Context, sub *authz.Subject, networkID, 
 
 // GetSummary returns the fleet monitoring summary for networkID if sub is
 // granted access to networkID with PermServersRead.
-func (s *Service) GetSummary(ctx context.Context, sub *authz.Subject, networkID string) (FleetSummary, error) {
+func (s *Service) GetSummary(ctx context.Context, sub *authz.Subject, networkID string) (Summary, error) {
 	if err := s.policy.AuthorizeNetwork(sub, networkID, authz.PermServersRead); err != nil {
-		return FleetSummary{}, err
+		return Summary{}, err
 	}
 	items, err := s.store.ListServers(ctx, networkID)
 	if err != nil {
-		return FleetSummary{}, err
+		return Summary{}, err
 	}
 	return BuildSummary(networkID, items, s.currentTime(ctx), s.freshness), nil
 }

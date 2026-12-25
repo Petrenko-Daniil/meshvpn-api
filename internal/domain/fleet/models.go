@@ -21,6 +21,7 @@ const (
 // Freshness describes a node's reporting and liveness state.
 type Freshness string
 
+// Freshness values describe a node's reporting and liveness state.
 const (
 	FreshnessNeverReported Freshness = "never_reported"
 	FreshnessFresh         Freshness = "fresh"
@@ -169,8 +170,8 @@ type ServerListResponse struct {
 	UpdatedAt int64        `json:"updatedAt"`
 }
 
-// FleetStatusCounts reports node counts broken down by liveness/freshness state.
-type FleetStatusCounts struct {
+// StatusCounts reports node counts broken down by liveness/freshness state.
+type StatusCounts struct {
 	Total         int `json:"total"`
 	Fresh         int `json:"fresh"`
 	Stale         int `json:"stale"`
@@ -178,8 +179,8 @@ type FleetStatusCounts struct {
 	NeverReported int `json:"neverReported"`
 }
 
-// FleetCoverage summarizes how many fleet nodes have any reported contact data.
-type FleetCoverage struct {
+// Coverage summarizes how many fleet nodes have any reported contact data.
+type Coverage struct {
 	TotalNodes    int     `json:"totalNodes"`
 	ReportedNodes int     `json:"reportedNodes"`
 	FreshNodes    int     `json:"freshNodes"`
@@ -217,9 +218,9 @@ type AuthorityDigestSummary struct {
 	Authorities     []AuthorityNodeDigest `json:"authorities"`
 }
 
-// FleetTrafficSummary reports aggregate fleet traffic or explicitly indicates
+// TrafficSummary reports aggregate fleet traffic or explicitly indicates
 // unavailability without fabricating zeros.
-type FleetTrafficSummary struct {
+type TrafficSummary struct {
 	Status        string   `json:"status"`
 	RxMbps        *float64 `json:"rxMbps"`
 	TxMbps        *float64 `json:"txMbps"`
@@ -228,16 +229,16 @@ type FleetTrafficSummary struct {
 	Reason        string   `json:"reason,omitempty"`
 }
 
-// FleetSummary matches GET /networks/{networkId}/fleet/summary.
-type FleetSummary struct {
+// Summary matches GET /networks/{networkId}/fleet/summary.
+type Summary struct {
 	NetworkID       string                 `json:"networkId"`
 	GeneratedAt     int64                  `json:"generatedAt"`
 	UpdatedAt       int64                  `json:"updatedAt"`
 	StaleAfterMs    int64                  `json:"staleAfterMs"`
-	StatusCounts    FleetStatusCounts      `json:"statusCounts"`
-	Coverage        FleetCoverage          `json:"coverage"`
+	StatusCounts    StatusCounts           `json:"statusCounts"`
+	Coverage        Coverage               `json:"coverage"`
 	AuthorityDigest AuthorityDigestSummary `json:"authorityDigest"`
-	Traffic         FleetTrafficSummary    `json:"traffic"`
+	Traffic         TrafficSummary         `json:"traffic"`
 }
 
 // NodeReport is a single observation returned by a ReportSource.

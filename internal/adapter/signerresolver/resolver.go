@@ -375,7 +375,7 @@ func (r *Resolver) ResolveUsers(ctx context.Context, networkID string) (users.Su
 		return nil, err
 	}
 	kd := sub.KeyDef()
-	if !kd.HasScope(usersCreateScope) && !(kd.Role == chain.RoleAdmin && kd.HasScope(usersWriteScope)) {
+	if !kd.HasScope(usersCreateScope) && (kd.Role != chain.RoleAdmin || !kd.HasScope(usersWriteScope)) {
 		return nil, fmt.Errorf("%w: %w: need %q or admin %q", domain.ErrUnavailable, signing.ErrMissingScope, usersCreateScope, usersWriteScope)
 	}
 	return sub, nil
