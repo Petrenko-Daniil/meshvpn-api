@@ -39,13 +39,13 @@ import (
 )
 
 const (
-	cborMediaType            = "application/cbor"
-	defaultRequestTimeout    = 15 * time.Second
-	defaultSyncOpsTimeout    = 30 * time.Second
-	defaultHandshakeTimeout  = 10 * time.Second
-	defaultIdleConnTimeout   = 90 * time.Second
-	maxSubmitOpResponseSize  = 64 << 10
-	maxHealthResponseSize    = 64 << 10
+	cborMediaType           = "application/cbor"
+	defaultRequestTimeout   = 15 * time.Second
+	defaultSyncOpsTimeout   = 30 * time.Second
+	defaultHandshakeTimeout = 10 * time.Second
+	defaultIdleConnTimeout  = 90 * time.Second
+	maxSubmitOpResponseSize = 64 << 10
+	maxHealthResponseSize   = 64 << 10
 )
 
 var (
