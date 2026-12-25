@@ -76,9 +76,8 @@ func BuildOptions() (laravel.Options, func() []httpx.RouteAccess) {
 			}
 		},
 		Middleware: func(m *laravel.Middleware, _ *config.Config) {
-			if len(trustedProxies) > 0 {
-				m.Proxies = trustedProxies
-			}
+			// Always assigned, so that a platform default cannot trust every peer.
+			m.Proxies = trustedProxies
 			if prefix := httpx.NewSecretPrefix(pathPrefix); prefix != nil {
 				// First, so that nothing else (security headers, host checks,
 				// CORS) runs or answers for a request outside the prefix.
