@@ -173,7 +173,7 @@ func toDomainServer(r serverRow) (fleet.ServerNode, error) {
 		Version:             r.Version,
 		UpdatedAt:           r.TelemetryUpdatedAt.UTC().UnixMilli(),
 		StreamFrozen:        r.StreamFrozen,
-		RoutingWeight:     r.RoutingWeight,
+		RoutingWeight:       r.RoutingWeight,
 		BandwidthCapMbps:    r.BandwidthCapMbps,
 		Protocols:           protocols,
 		PubKeyFingerprint:   r.PubKeyFingerprint,

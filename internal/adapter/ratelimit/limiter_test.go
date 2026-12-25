@@ -151,3 +151,59 @@ func TestLoginLimiterTreatsIPv4MappedAsIPv4(t *testing.T) {
 		t.Fatalf("another mapped address shared the bucket: %v", err)
 	}
 }
+
+func TestLoginLimiterIPBucketGroupsIPv6PrefixAndNormalizesIPv4Mapped(t *testing.T) {
+	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(map[string]string{
+		"APP_ENV":     "testing",
+		"CACHE_STORE": "memory",
+	}))
+	ctx := client.Context()
+	limiter := ratelimit.NewLoginLimiter(60, 2)
+
+	// Distinct addresses within one /64 targeting distinct handles must still
+	// share the per-source limit so rotating the lower 64 bits cannot bypass it.
+	if err := limiter.AllowLogin(ctx, "alice", "2001:db8:1:2::1"); err != nil {
+		t.Fatalf("attempt 1 failed: %v", err)
+	}
+	if err := limiter.AllowLogin(ctx, "bob", "2001:db8:1:2::2"); err != nil {
+		t.Fatalf("attempt 2 failed: %v", err)
+	}
+	var rlErr *domain.RateLimitedError
+	if err := limiter.AllowLogin(ctx, "carol", "2001:db8:1:2::abcd"); !errors.As(err, &rlErr) {
+		t.Fatalf("same /64 bypassed ip limit: got %v, want RateLimitedError", err)
+	}
+	// A different /64 remains unaffected.
+	if err := limiter.AllowLogin(ctx, "carol", "2001:db8:1:3::1"); err != nil {
+		t.Fatalf("separate /64 was limited: %v", err)
+	}
+
+	// IPv4-mapped IPv6 and plain IPv4 must share the same per-source bucket.
+	if err := limiter.AllowLogin(ctx, "alice", "::ffff:192.0.2.77"); err != nil {
+		t.Fatalf("mapped attempt 1 failed: %v", err)
+	}
+	if err := limiter.AllowLogin(ctx, "bob", "192.0.2.77"); err != nil {
+		t.Fatalf("plain attempt 2 failed: %v", err)
+	}
+	if err := limiter.AllowLogin(ctx, "carol", "[::ffff:192.0.2.77]"); !errors.As(err, &rlErr) {
+		t.Fatalf("IPv4-mapped form bypassed ip limit: got %v, want RateLimitedError", err)
+	}
+}
+
+func TestLoginLimiterBlockListMatchesAlternateAddressForms(t *testing.T) {
+	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(map[string]string{
+		"APP_ENV":     "testing",
+		"CACHE_STORE": "memory",
+	}))
+	ctx := client.Context()
+	limiter := ratelimit.NewLoginLimiter(60, 20)
+	limiter.SetBlocked([]string{"::ffff:203.0.113.9", "::ffff:198.51.100.0/120", "[2001:db8:bad::5]"})
+
+	for _, source := range []string{
+		"203.0.113.9", "203.0.113.9:1234", " 198.51.100.7 ",
+		"2001:db8:bad::5%eth0", "[2001:db8:bad::5]:443",
+	} {
+		if err := limiter.AllowLogin(ctx, "alice", source); err == nil {
+			t.Errorf("blocked source %q was allowed", source)
+		}
+	}
+}
