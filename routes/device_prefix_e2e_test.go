@@ -17,6 +17,7 @@ import (
 	"meshvpn.local/admin-api/internal/adapter/dbstore"
 	"meshvpn.local/admin-api/internal/domain/auth"
 	"meshvpn.local/admin-api/internal/domain/authz"
+	"meshvpn.local/admin-api/internal/testenv"
 	"meshvpn.local/admin-api/services"
 )
 
@@ -29,21 +30,10 @@ const (
 func newDeviceClient(t *testing.T, extraEnv map[string]string) *laraveltest.Client {
 	t.Helper()
 	opts, _ := bootstrap.BuildOptions()
-	env := map[string]string{
-		"APP_ENV":              "testing",
-		"DATABASE_URL":         "sqlite::memory:",
-		"CACHE_STORE":          "memory",
-		"QUEUE_CONNECTION":     "sync",
-		"BROADCAST_CONNECTION": "discard",
-		"OTEL_SDK_DISABLED":    "true",
-	}
-	for k, v := range extraEnv {
-		env[k] = v
-	}
-	client := laraveltest.New(t, opts, laraveltest.Env(env), laraveltest.RefreshDatabase)
+	client := laraveltest.New(t, opts, laraveltest.Env(testenv.AppEnv(extraEnv)), laraveltest.RefreshDatabase)
 	ctx := client.Context()
 	now := time.Now().UTC()
-	if _, err := db.Table("networks").InsertGetID(ctx, db.Values{
+	if err := db.Table("networks").Insert(ctx, db.Values{
 		"id": devNetwork, "name": "dev-net", "authority_node": "192.0.2.10:8443",
 		"peers_count": 1, "region": "eu-central", "created_at": now, "updated_at": now,
 	}); err != nil {

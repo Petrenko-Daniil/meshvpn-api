@@ -15,6 +15,7 @@ import (
 	"meshvpn.local/admin-api/internal/adapter/httpx"
 	domainauth "meshvpn.local/admin-api/internal/domain/auth"
 	"meshvpn.local/admin-api/internal/domain/authz"
+	"meshvpn.local/admin-api/internal/testenv"
 )
 
 func TestDecodeJSONHandlesNilBodyAndRejectsOversizedPayload(t *testing.T) {
@@ -85,10 +86,7 @@ func TestDecodeOptionalJSON(t *testing.T) {
 }
 
 func TestRateLimitMiddlewareReturns429WithRetryAfter(t *testing.T) {
-	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(map[string]string{
-		"APP_ENV":     "testing",
-		"CACHE_STORE": "memory",
-	}))
+	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(testenv.CacheOnlyEnv(nil)))
 	bearer := httpx.NewBearerAuth(func(*web.Request) httpx.TokenAuthenticator {
 		return func(_ context.Context, tok string) (*domainauth.Principal, error) {
 			id := int64(1)

@@ -3,8 +3,8 @@ package dbstore_test
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"strings"
+	gosync "sync"
 	"testing"
 	"time"
 
@@ -12,10 +12,12 @@ import (
 	"meshvpn.local/admin-api/internal/domain"
 	"meshvpn.local/admin-api/internal/domain/auth"
 	"meshvpn.local/admin-api/internal/domain/authz"
+	"meshvpn.local/admin-api/internal/testenv"
 )
 
 func TestAuthStoreDeviceLifecycle(t *testing.T) {
-	ctx, _ := openSharedSQLiteInstance(t, filepath.Join(t.TempDir(), "devices.sqlite"), true)
+	dbURL, _ := testenv.NewIsolatedDB(t, "auth_devices")
+	ctx, _ := openSharedDBInstance(t, dbURL, true)
 	store := dbstore.AuthStore{}
 	now := time.Unix(1_700_000_000, 0).UTC()
 
@@ -113,7 +115,8 @@ func TestAuthStoreDeviceLifecycle(t *testing.T) {
 }
 
 func TestAuthStoreLockOperator(t *testing.T) {
-	ctx, _ := openSharedSQLiteInstance(t, filepath.Join(t.TempDir(), "lock.sqlite"), true)
+	dbURL, _ := testenv.NewIsolatedDB(t, "auth_lock")
+	ctx, _ := openSharedDBInstance(t, dbURL, true)
 	store := dbstore.AuthStore{}
 	now := time.Unix(1_700_000_000, 0).UTC()
 	op := auth.Operator{Handle: "alice", Role: authz.RoleOwner, PasswordHash: "x", CreatedAt: now, UpdatedAt: now}
@@ -132,5 +135,68 @@ func TestAuthStoreLockOperator(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAuthStoreConcurrentLockOperatorAcrossInstances(t *testing.T) {
+	dbURL, _ := testenv.NewIsolatedDB(t, "auth_lock_conc")
+	ctxA, _ := openSharedDBInstance(t, dbURL, true)
+	ctxB, _ := openSharedDBInstance(t, dbURL, false)
+
+	store := dbstore.AuthStore{}
+	now := time.Unix(1_700_000_000, 0).UTC()
+	op := auth.Operator{Handle: "alice-lock", Role: authz.RoleOwner, PasswordHash: "v1", CreatedAt: now, UpdatedAt: now}
+	if err := store.CreateOperator(ctxA, &op); err != nil {
+		t.Fatal(err)
+	}
+
+	lockedA := make(chan struct{})
+	releaseA := make(chan struct{})
+	errA := make(chan error, 1)
+	go func() {
+		errA <- dbstore.TxRunner{}.InTx(ctxA, func(txCtx context.Context) error {
+			if _, err := store.LockOperator(txCtx, op.ID); err != nil {
+				return err
+			}
+			close(lockedA)
+			<-releaseA
+			return store.UpdateOperatorPasswordHash(txCtx, op.ID, "v2", now.Add(time.Second))
+		})
+	}()
+	<-lockedA
+
+	type resB struct {
+		hash string
+		err  error
+	}
+	outB := make(chan resB, 1)
+	var wg gosync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var hash string
+		err := dbstore.TxRunner{}.InTx(ctxB, func(txCtx context.Context) error {
+			got, err := store.LockOperator(txCtx, op.ID)
+			if err != nil {
+				return err
+			}
+			hash = got.PasswordHash
+			return nil
+		})
+		outB <- resB{hash: hash, err: err}
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	close(releaseA)
+	if err := <-errA; err != nil {
+		t.Fatalf("tx A failed: %v", err)
+	}
+	wg.Wait()
+	gotB := <-outB
+	if gotB.err != nil {
+		t.Fatalf("tx B failed: %v", gotB.err)
+	}
+	if gotB.hash != "v2" {
+		t.Fatalf("tx B saw hash=%q, want v2 after lock release", gotB.hash)
 	}
 }

@@ -26,6 +26,7 @@ import (
 	"meshvpn.local/admin-api/internal/domain/fleet"
 	"meshvpn.local/admin-api/internal/domain/seats"
 	"meshvpn.local/admin-api/internal/domain/users"
+	"meshvpn.local/admin-api/internal/testenv"
 	"meshvpn.local/admin-api/services"
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/oplog"
@@ -153,21 +154,15 @@ func newNegFixture(t *testing.T, o negOptions) *negFixture {
 		return svcs
 	})
 
-	f.client = laraveltest.New(t, opts, laraveltest.Env(map[string]string{
-		"APP_ENV":                             "testing",
-		"DATABASE_URL":                        "sqlite::memory:",
-		"CACHE_STORE":                         "memory",
-		"QUEUE_CONNECTION":                    "sync",
-		"BROADCAST_CONNECTION":                "discard",
-		"OTEL_SDK_DISABLED":                   "true",
+	f.client = laraveltest.New(t, opts, laraveltest.Env(testenv.AppEnv(map[string]string{
 		"LOGIN_RATE_LIMIT_ACCOUNT_PER_MINUTE": "100000",
 		"LOGIN_RATE_LIMIT_IP_PER_MINUTE":      "100000",
-	}), laraveltest.RefreshDatabase)
+	})), laraveltest.RefreshDatabase)
 
 	ctx := f.client.Context()
 	now := time.Now().UTC()
 	for _, n := range []struct{ id, name string }{{f.netA, "neg-net-a"}, {f.netB, "neg-net-b"}} {
-		if _, err := db.Table("networks").InsertGetID(ctx, db.Values{
+		if err := db.Table("networks").Insert(ctx, db.Values{
 			"id":             n.id,
 			"name":           n.name,
 			"authority_node": "192.0.2.10:8443",

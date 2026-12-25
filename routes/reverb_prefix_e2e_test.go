@@ -17,6 +17,7 @@ import (
 
 	"meshvpn.local/admin-api/bootstrap"
 	"meshvpn.local/admin-api/internal/domain/realtime"
+	"meshvpn.local/admin-api/internal/testenv"
 	"meshvpn.local/admin-api/services"
 )
 
@@ -32,11 +33,9 @@ func startReverb(t *testing.T, extraEnv map[string]string) (*laravel.App, string
 	if err := probe.Close(); err != nil {
 		t.Fatal(err)
 	}
-	env := map[string]string{
-		"APP_ENV":              "testing",
-		"DATABASE_URL":         "sqlite::memory:",
-		"CACHE_STORE":          "memory",
-		"QUEUE_CONNECTION":     "sync",
+	dbURL, _ := testenv.NewIsolatedDB(t, "reverb")
+	env := testenv.AppEnv(map[string]string{
+		"DATABASE_URL":         dbURL,
 		"BROADCAST_CONNECTION": "reverb",
 		"REVERB_APP_ID":        "testapp",
 		"REVERB_APP_KEY":       "testkey",
@@ -46,8 +45,7 @@ func startReverb(t *testing.T, extraEnv map[string]string) (*laravel.App, string
 		"REVERB_HOST":          "127.0.0.1",
 		"REVERB_PORT":          strconv.Itoa(port),
 		"REVERB_SCHEME":        "http",
-		"OTEL_SDK_DISABLED":    "true",
-	}
+	})
 	for k, v := range extraEnv {
 		env[k] = v
 	}

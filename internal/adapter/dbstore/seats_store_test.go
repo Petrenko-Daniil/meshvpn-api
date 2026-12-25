@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 	gosync "sync"
 	"sync/atomic"
@@ -14,7 +13,6 @@ import (
 	"time"
 
 	"go.laravel.com/db"
-	"go.laravel.com/db/sqlite"
 
 	"meshvpn.local/admin-api/database/migrations"
 	"meshvpn.local/admin-api/internal/adapter/dbstore"
@@ -23,6 +21,7 @@ import (
 	"meshvpn.local/admin-api/internal/domain/controlplane"
 	"meshvpn.local/admin-api/internal/domain/seats"
 	"meshvpn.local/admin-api/internal/domain/signing"
+	"meshvpn.local/admin-api/internal/testenv"
 	"meshvpn.local/core/chain"
 	meshcrypto "meshvpn.local/core/crypto"
 	"meshvpn.local/core/hlc"
@@ -34,19 +33,13 @@ type fixedDomainClock time.Time
 
 func (c fixedDomainClock) NowUTC(context.Context) time.Time { return time.Time(c).UTC() }
 
-func openSharedSQLiteInstance(t *testing.T, dbPath string, migrate bool) (context.Context, *db.DB) {
+func openSharedDBInstance(t *testing.T, dbURL string, migrate bool) (context.Context, *db.DB) {
 	t.Helper()
-	conn, err := db.Open(db.Config{
-		URL: "sqlite:" + dbPath,
-	}, sqlite.Driver)
-	if err != nil {
-		t.Fatalf("open sqlite %s: %v", dbPath, err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
+	conn := testenv.OpenDB(t, dbURL)
 	ctx := conn.Context(context.Background())
 	if migrate {
 		if _, err := (db.Migrator{DB: conn, Migrations: migrations.All}).Migrate(ctx); err != nil {
-			t.Fatalf("migrate sqlite: %v", err)
+			t.Fatalf("migrate %s: %v", dbURL, err)
 		}
 	}
 	return ctx, conn
@@ -84,9 +77,9 @@ func (b *blockingSubmitter) SubmitSeatLeaseTombstone(context.Context, controlpla
 }
 
 func TestSeatsStoreConcurrentIssueAcrossInstances(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "shared.sqlite")
-	ctxA, _ := openSharedSQLiteInstance(t, dbPath, true)
-	ctxB, _ := openSharedSQLiteInstance(t, dbPath, false)
+	dbURL, _ := testenv.NewIsolatedDB(t, "seats_issue")
+	ctxA, _ := openSharedDBInstance(t, dbURL, true)
+	ctxB, _ := openSharedDBInstance(t, dbURL, false)
 
 	now := time.Unix(1_700_000_000, 0).UTC()
 	netID := strings.Repeat("11", 32)
@@ -94,7 +87,7 @@ func TestSeatsStoreConcurrentIssueAcrossInstances(t *testing.T) {
 	holderA := strings.Repeat("aa", 32)
 	holderB := strings.Repeat("bb", 32)
 
-	if _, err := db.Table("networks").InsertGetID(ctxA, db.Values{
+	if err := db.Table("networks").Insert(ctxA, db.Values{
 		"id":             netID,
 		"name":           "shared-net",
 		"authority_node": "192.0.2.10:8443",
@@ -461,13 +454,13 @@ func TestSeatReservationDoesNotBreakPendingOpRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dbPath := filepath.Join(t.TempDir(), "retry.sqlite")
-	ctx, _ := openSharedSQLiteInstance(t, dbPath, true)
+	dbURL, _ := testenv.NewIsolatedDB(t, "seats_retry")
+	ctx, _ := openSharedDBInstance(t, dbURL, true)
 	resID := strings.Repeat("aa", 16)
 	nodeA := strings.Repeat("bb", 32)
 	nodeB := strings.Repeat("cc", 32)
 
-	if _, err := db.Table("networks").InsertGetID(ctx, db.Values{
+	if err := db.Table("networks").Insert(ctx, db.Values{
 		"id":             netHex,
 		"name":           "retry-net",
 		"authority_node": "192.0.2.10:8443",
@@ -563,9 +556,9 @@ func (b *blockingRevokeSubmitter) SubmitSeatLeaseTombstone(_ context.Context, in
 }
 
 func TestSeatsStoreConcurrentRevokeAndNegativeCapacity(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "revoke.sqlite")
-	ctxA, _ := openSharedSQLiteInstance(t, dbPath, true)
-	ctxB, _ := openSharedSQLiteInstance(t, dbPath, false)
+	dbURL, _ := testenv.NewIsolatedDB(t, "seats_revoke")
+	ctxA, _ := openSharedDBInstance(t, dbURL, true)
+	ctxB, _ := openSharedDBInstance(t, dbURL, false)
 
 	now := time.Unix(1_700_000_000, 0).UTC()
 	netID := strings.Repeat("33", 32)
@@ -573,7 +566,7 @@ func TestSeatsStoreConcurrentRevokeAndNegativeCapacity(t *testing.T) {
 	negResID := strings.Repeat("55", 16)
 	holder := strings.Repeat("aa", 32)
 
-	if _, err := db.Table("networks").InsertGetID(ctxA, db.Values{
+	if err := db.Table("networks").Insert(ctxA, db.Values{
 		"id":             netID,
 		"name":           "revoke-net",
 		"authority_node": "192.0.2.10:8443",

@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,7 +17,6 @@ import (
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
 	"go.laravel.com/db"
-	"go.laravel.com/db/sqlite"
 	"go.laravel.com/laraveltest"
 
 	"meshvpn.local/admin-api/bootstrap"
@@ -30,6 +28,7 @@ import (
 	"meshvpn.local/admin-api/internal/domain/authz"
 	"meshvpn.local/admin-api/internal/domain/controlplane"
 	"meshvpn.local/admin-api/internal/domain/users"
+	"meshvpn.local/admin-api/internal/testenv"
 	"meshvpn.local/admin-api/services"
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/compile"
@@ -216,8 +215,8 @@ func (h *usersAuthorityHarness) compileState(t *testing.T) (*oplog.State, *compi
 
 func bootWiredUsersClient(t *testing.T, netIDHex, kekHex string) (*laraveltest.Client, string) {
 	t.Helper()
-	dbPath := filepath.Join(t.TempDir(), "users-e2e.sqlite")
-	initConn, err := db.Open(db.Config{URL: "sqlite:" + dbPath}, sqlite.Driver)
+	dbURL, drivers := testenv.NewIsolatedDB(t, "users_e2e")
+	initConn, err := db.Open(db.Config{URL: dbURL}, drivers...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,15 +235,10 @@ func bootWiredUsersClient(t *testing.T, netIDHex, kekHex string) (*laraveltest.C
 	})
 	_ = origServices
 
-	client := laraveltest.New(t, opts, laraveltest.Env(map[string]string{
-		"APP_ENV":                   "testing",
-		"DATABASE_URL":              "sqlite:" + dbPath,
-		"CACHE_STORE":               "memory",
-		"QUEUE_CONNECTION":          "sync",
-		"BROADCAST_CONNECTION":      "discard",
-		"OTEL_SDK_DISABLED":         "true",
+	client := laraveltest.New(t, opts, laraveltest.Env(testenv.AppEnv(map[string]string{
+		"DATABASE_URL":              dbURL,
 		signerresolver.EnvMasterKey: kekHex,
-	}))
+	})))
 	t.Cleanup(func() { services.From(client.Context()).Signers.Close() })
 
 	if err := httpx.AuditRegisteredRoutes(appRef.Routes(), declaredRoutes(), authz.NewDefaultPolicy()); err != nil {
@@ -253,7 +247,7 @@ func bootWiredUsersClient(t *testing.T, netIDHex, kekHex string) (*laraveltest.C
 
 	ctx := client.Context()
 	now := time.Now().UTC()
-	if _, err := db.Table("networks").InsertGetID(ctx, db.Values{
+	if err := db.Table("networks").Insert(ctx, db.Values{
 		"id":             netIDHex,
 		"name":           "users-e2e-net",
 		"authority_node": "192.0.2.10:8443",

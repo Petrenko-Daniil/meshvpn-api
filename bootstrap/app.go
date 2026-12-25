@@ -24,6 +24,10 @@ import (
 // path prefix. When set, every request outside it is answered with a plain 404.
 const PathPrefixEnv = httpx.PathPrefixEnv
 
+// TrustedProxiesEnv names the optional environment variable holding trusted
+// reverse proxy IPs or CIDRs (comma-separated). Empty trusts no proxies.
+const TrustedProxiesEnv = httpx.TrustedProxiesEnv
+
 // Options returns the Laravel for Go application configuration.
 func Options() laravel.Options {
 	opts, _ := BuildOptions()
@@ -49,11 +53,13 @@ const FleetStaleTickName = "fleet-sweep-stale"
 func BuildOptions() (laravel.Options, func() []httpx.RouteAccess) {
 	var declared []httpx.RouteAccess
 	var pathPrefix string
+	var trustedProxies []string
 
 	opts := laravel.Options{
 		Configure: func(cfg *config.Config, env *config.Env) {
 			// Optional secret path prefix; empty leaves the application as is.
 			pathPrefix = env.String(PathPrefixEnv, "")
+			trustedProxies = httpx.ParseTrustedProxies(env.String(TrustedProxiesEnv, ""))
 			if httpx.NormalizeSecretPrefix(pathPrefix) != "" {
 				// The framework answers debug endpoints before any middleware,
 				// which would reveal the application outside the prefix.
@@ -70,6 +76,9 @@ func BuildOptions() (laravel.Options, func() []httpx.RouteAccess) {
 			}
 		},
 		Middleware: func(m *laravel.Middleware, _ *config.Config) {
+			if len(trustedProxies) > 0 {
+				m.Proxies = trustedProxies
+			}
 			if prefix := httpx.NewSecretPrefix(pathPrefix); prefix != nil {
 				// First, so that nothing else (security headers, host checks,
 				// CORS) runs or answers for a request outside the prefix.

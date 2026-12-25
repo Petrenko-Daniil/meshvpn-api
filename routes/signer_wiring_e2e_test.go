@@ -11,14 +11,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"go.laravel.com/console"
 	"go.laravel.com/db"
-	"go.laravel.com/db/sqlite"
 	"go.laravel.com/laraveltest"
 
 	"meshvpn.local/admin-api/bootstrap"
@@ -32,6 +30,7 @@ import (
 	"meshvpn.local/admin-api/internal/domain/controlplane"
 	"meshvpn.local/admin-api/internal/domain/seats"
 	"meshvpn.local/admin-api/internal/domain/signing"
+	"meshvpn.local/admin-api/internal/testenv"
 	"meshvpn.local/admin-api/services"
 	"meshvpn.local/core/cbor"
 	"meshvpn.local/core/chain"
@@ -315,26 +314,21 @@ func TestSeatsRuntimeWiringEndToEnd(t *testing.T) {
 	}
 	peersJSON := string(peersRaw)
 
-	// Shared SQLite DB migrated directly so we can test full restarts with fresh
+	// Shared DB migrated directly so we can test full restarts with fresh
 	// services.New instances (laraveltest.RefreshDatabase rewrites sqlite: to :memory:).
-	dbPath := filepath.Join(t.TempDir(), "wired.sqlite")
+	dbURL, drivers := testenv.NewIsolatedDB(t, "signer_wired")
 	bootExisting := func(masterKey string) *laraveltest.Client {
 		opts := bootstrap.Options() // REAL services.New wiring, NO override!
-		envMap := map[string]string{
-			"APP_ENV":              "testing",
-			"DATABASE_URL":         "sqlite:" + dbPath,
-			"CACHE_STORE":          "memory",
-			"QUEUE_CONNECTION":     "sync",
-			"BROADCAST_CONNECTION": "discard",
-			"OTEL_SDK_DISABLED":    "true",
+		extra := map[string]string{
+			"DATABASE_URL": dbURL,
 		}
 		if masterKey != "" {
-			envMap[signerresolver.EnvMasterKey] = masterKey
+			extra[signerresolver.EnvMasterKey] = masterKey
 		}
-		return laraveltest.New(t, opts, laraveltest.Env(envMap))
+		return laraveltest.New(t, opts, laraveltest.Env(testenv.AppEnv(extra)))
 	}
 
-	initConn, err := db.Open(db.Config{URL: "sqlite:" + dbPath}, sqlite.Driver)
+	initConn, err := db.Open(db.Config{URL: dbURL}, drivers...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,7 +344,7 @@ func TestSeatsRuntimeWiringEndToEnd(t *testing.T) {
 	now := time.Now().UTC()
 
 	// Seed network, resource, and owner operator.
-	if _, err := db.Table("networks").InsertGetID(ctx, db.Values{
+	if err := db.Table("networks").Insert(ctx, db.Values{
 		"id":             netIDHex,
 		"name":           "wired-net",
 		"authority_node": "192.0.2.10:8443",

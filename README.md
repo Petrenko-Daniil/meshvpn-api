@@ -54,6 +54,12 @@ The prefix also covers `reverb:start`: WebSocket clients connect to
 `ACCESS_PATH_PREFIX`: the API then publishes events to the prefixed URL itself,
 immediately rather than through the queue.
 
+**Trusted reverse proxies (optional).** `TRUSTED_PROXIES` accepts a
+comma-separated list of proxy IPs or CIDR ranges (or `*`) whose
+`X-Forwarded-For` and `X-Forwarded-Proto` headers are trusted for client IP
+resolution (rate limits, blocklists, audit logs) and scheme detection; leave it
+empty (default) to trust no proxies.
+
 ## Importing a delegated signer key
 
 Signed control-plane mutations (seat leases under

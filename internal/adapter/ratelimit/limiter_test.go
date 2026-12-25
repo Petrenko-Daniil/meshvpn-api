@@ -3,6 +3,9 @@ package ratelimit_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	laravel "go.laravel.com"
@@ -10,13 +13,11 @@ import (
 
 	"meshvpn.local/admin-api/internal/adapter/ratelimit"
 	"meshvpn.local/admin-api/internal/domain"
+	"meshvpn.local/admin-api/internal/testenv"
 )
 
 func TestLoginLimiterChecksIPBeforeAccount(t *testing.T) {
-	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(map[string]string{
-		"APP_ENV":     "testing",
-		"CACHE_STORE": "memory",
-	}))
+	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(testenv.CacheOnlyEnv(nil)))
 	ctx := client.Context()
 
 	// Account limit 1/min, IP limit 2/min.
@@ -46,7 +47,7 @@ func TestLoginLimiterChecksIPBeforeAccount(t *testing.T) {
 }
 
 func TestLoginLimiterSeparatesHandleAndSourceAndIPv6Prefix(t *testing.T) {
-	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(map[string]string{"APP_ENV": "testing", "CACHE_STORE": "memory"}))
+	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(testenv.CacheOnlyEnv(nil)))
 	limiter := ratelimit.NewLoginLimiter(60, 100)
 	ctx := client.Context()
 	for i := 0; i < 5; i++ {
@@ -64,7 +65,7 @@ func TestLoginLimiterSeparatesHandleAndSourceAndIPv6Prefix(t *testing.T) {
 
 func newDeviceLimiterContext(t *testing.T) (*ratelimit.LoginLimiter, context.Context) {
 	t.Helper()
-	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(map[string]string{"APP_ENV": "testing", "CACHE_STORE": "memory"}))
+	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(testenv.CacheOnlyEnv(nil)))
 	return ratelimit.NewLoginLimiter(60, 100), client.Context()
 }
 
@@ -109,7 +110,7 @@ func TestDeviceLoginStaysBlockedForBlockedAddresses(t *testing.T) {
 }
 
 func TestDeviceLoginIgnoresStrangersPerIPLimit(t *testing.T) {
-	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(map[string]string{"APP_ENV": "testing", "CACHE_STORE": "memory"}))
+	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(testenv.CacheOnlyEnv(nil)))
 	limiter := ratelimit.NewLoginLimiter(60, 3)
 	ctx := client.Context()
 	for i := range 3 {
@@ -153,10 +154,7 @@ func TestLoginLimiterTreatsIPv4MappedAsIPv4(t *testing.T) {
 }
 
 func TestLoginLimiterIPBucketGroupsIPv6PrefixAndNormalizesIPv4Mapped(t *testing.T) {
-	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(map[string]string{
-		"APP_ENV":     "testing",
-		"CACHE_STORE": "memory",
-	}))
+	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(testenv.CacheOnlyEnv(nil)))
 	ctx := client.Context()
 	limiter := ratelimit.NewLoginLimiter(60, 2)
 
@@ -190,10 +188,7 @@ func TestLoginLimiterIPBucketGroupsIPv6PrefixAndNormalizesIPv4Mapped(t *testing.
 }
 
 func TestLoginLimiterBlockListMatchesAlternateAddressForms(t *testing.T) {
-	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(map[string]string{
-		"APP_ENV":     "testing",
-		"CACHE_STORE": "memory",
-	}))
+	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(testenv.CacheOnlyEnv(nil)))
 	ctx := client.Context()
 	limiter := ratelimit.NewLoginLimiter(60, 20)
 	limiter.SetBlocked([]string{"::ffff:203.0.113.9", "::ffff:198.51.100.0/120", "[2001:db8:bad::5]"})
@@ -205,5 +200,84 @@ func TestLoginLimiterBlockListMatchesAlternateAddressForms(t *testing.T) {
 		if err := limiter.AllowLogin(ctx, "alice", source); err == nil {
 			t.Errorf("blocked source %q was allowed", source)
 		}
+	}
+}
+
+func TestLoginLimiterConcurrentBurstAcrossSharedCache(t *testing.T) {
+	sharedPrefix := testenv.NextCachePrefix()
+	clientA := laraveltest.New(t, laravel.Options{}, laraveltest.Env(testenv.CacheOnlyEnv(map[string]string{
+		"CACHE_PREFIX": sharedPrefix,
+	})))
+	clientB := clientA
+	if testenv.CacheStore() != "memory" && testenv.CacheStore() != "discard" {
+		// Non-memory stores (e.g. Redis) are shared across independent app instances.
+		clientB = laraveltest.New(t, laravel.Options{}, laraveltest.Env(testenv.CacheOnlyEnv(map[string]string{
+			"CACHE_PREFIX": sharedPrefix,
+		})))
+	}
+
+	limiterA := ratelimit.NewLoginLimiter(60, 5)
+	limiterB := ratelimit.NewLoginLimiter(60, 5)
+	ctxA := clientA.Context()
+	ctxB := clientB.Context()
+
+	const total = 12
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var allowed, limited atomic.Int64
+	errs := make(chan error, total)
+
+	for i := range total {
+		wg.Add(1)
+		lim := limiterA
+		ctx := ctxA
+		if i%2 == 1 {
+			lim = limiterB
+			ctx = ctxB
+		}
+		account := fmt.Sprintf("user-%d", i)
+		go func() {
+			defer wg.Done()
+			<-start
+			err := lim.AllowLogin(ctx, account, "198.51.100.55")
+			if err == nil {
+				allowed.Add(1)
+				return
+			}
+			var rlErr *domain.RateLimitedError
+			if errors.As(err, &rlErr) {
+				limited.Add(1)
+				return
+			}
+			errs <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("unexpected limiter error under concurrency: %v", err)
+	}
+	if allowed.Load() != 5 || limited.Load() != total-5 {
+		t.Fatalf("allowed=%d limited=%d, want allowed=5 limited=%d", allowed.Load(), limited.Load(), total-5)
+	}
+
+	// Account bucket exhaustion and ClearAccount propagate across shared cache.
+	accLimiterA := ratelimit.NewLoginLimiter(2, 100)
+	accLimiterB := ratelimit.NewLoginLimiter(2, 100)
+	for i := range 2 {
+		if err := accLimiterA.AllowLogin(ctxA, "shared-op", fmt.Sprintf("192.0.2.%d", 10+i)); err != nil {
+			t.Fatalf("account attempt %d: %v", i, err)
+		}
+	}
+	var rlErr *domain.RateLimitedError
+	if err := accLimiterB.AllowLogin(ctxB, "shared-op", "192.0.2.30"); !errors.As(err, &rlErr) {
+		t.Fatalf("instance B did not observe exhausted account bucket: got %v", err)
+	}
+	if err := accLimiterA.ClearAccount(ctxA, "shared-op"); err != nil {
+		t.Fatalf("ClearAccount: %v", err)
+	}
+	if err := accLimiterB.AllowLogin(ctxB, "shared-op", "192.0.2.31"); err != nil {
+		t.Fatalf("instance B still limited after ClearAccount: %v", err)
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"go.laravel.com/laraveltest"
 
 	"meshvpn.local/admin-api/bootstrap"
+	"meshvpn.local/admin-api/internal/testenv"
 	"meshvpn.local/admin-api/services"
 )
 
@@ -159,14 +160,7 @@ func registeredOperations(t *testing.T) map[string]struct{} {
 		appRef = app
 		return services.New(e, app)
 	})
-	_ = laraveltest.New(t, opts, laraveltest.Env(map[string]string{
-		"APP_ENV":              "testing",
-		"DATABASE_URL":         "sqlite::memory:",
-		"CACHE_STORE":          "memory",
-		"QUEUE_CONNECTION":     "sync",
-		"BROADCAST_CONNECTION": "discard",
-		"OTEL_SDK_DISABLED":    "true",
-	}))
+	_ = laraveltest.New(t, opts, laraveltest.Env(testenv.AppEnv(nil)))
 
 	registered := appRef.Routes()
 	if len(registered) == 0 {
