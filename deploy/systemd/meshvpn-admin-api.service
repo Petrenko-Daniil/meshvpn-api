@@ -1,0 +1,52 @@
+[Unit]
+Description=MeshVPN Admin API Server
+Documentation=file:///opt/meshvpn-admin-api/current/deploy/README.md
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=meshvpn-api
+Group=meshvpn-api
+WorkingDirectory=/var/lib/meshvpn-admin-api
+StateDirectory=meshvpn-admin-api
+EnvironmentFile=/etc/meshvpn-admin-api/env
+ExecStart=/opt/meshvpn-admin-api/current/bin/meshvpn-admin-api serve
+
+# Graceful shutdown aligned with SERVER_SHUTDOWN_TIMEOUT (default 20s).
+TimeoutStopSec=30s
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65536
+UMask=0077
+
+# Process and filesystem hardening.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @obsolete @mount @debug @raw-io @reboot @swap @cpu-emulation
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=meshvpn-admin-api
+
+[Install]
+WantedBy=multi-user.target
