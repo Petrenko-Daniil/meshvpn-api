@@ -1,10 +1,12 @@
 package routes_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,7 +25,9 @@ import (
 	"meshvpn.local/admin-api/internal/domain/controlplane"
 	"meshvpn.local/admin-api/internal/domain/fleet"
 	"meshvpn.local/admin-api/internal/domain/seats"
+	"meshvpn.local/admin-api/internal/domain/users"
 	"meshvpn.local/admin-api/services"
+	"meshvpn.local/core/chain"
 	"meshvpn.local/core/oplog"
 	"meshvpn.local/core/sync"
 )
@@ -35,6 +39,8 @@ const (
 	negUnknownResource = "cccccccccccccccccccccccccccccccc" // 16 bytes
 	negUnknownServer   = "abababababababababababababababababababababababababababababababab"
 	negUnknownSeat     = "dededededededededededededededededededededededededededededededede"
+	negUnknownUser     = "abababababababababababababababab" // 16 bytes
+	negUnknownDevice   = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd" // 16 bytes
 )
 
 // stubSubmitter stands in for the delegated res:lease signer. Negative requests
@@ -52,6 +58,33 @@ func (s stubSubmitter) SubmitSeatLeaseTombstone(context.Context, controlplane.Se
 	return nil, oplog.Hash{}, errors.New("negative test reached submit")
 }
 
+type stubUsersSubmitter struct{ calls *atomic.Int64 }
+
+func (s stubUsersSubmitter) KeyID() chain.KeyID { return chain.KeyID{} }
+func (s stubUsersSubmitter) KeyDef() chain.KeyDef {
+	return chain.KeyDef{Role: chain.RoleAdmin, Scopes: []string{"users:write"}}
+}
+func (s stubUsersSubmitter) SubmitUserPut(context.Context, controlplane.UserPut) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	s.calls.Add(1)
+	return nil, oplog.Hash{}, errors.New("negative test reached user submit")
+}
+func (s stubUsersSubmitter) SubmitUserTombstone(context.Context, controlplane.UserTombstone) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	s.calls.Add(1)
+	return nil, oplog.Hash{}, errors.New("negative test reached user tombstone")
+}
+func (s stubUsersSubmitter) SubmitDevicePut(context.Context, controlplane.DevicePut) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	s.calls.Add(1)
+	return nil, oplog.Hash{}, errors.New("negative test reached device submit")
+}
+func (s stubUsersSubmitter) SubmitDeviceTombstone(context.Context, controlplane.DeviceTombstone) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	s.calls.Add(1)
+	return nil, oplog.Hash{}, errors.New("negative test reached device tombstone")
+}
+func (s stubUsersSubmitter) SubmitDeviceRevoke(context.Context, controlplane.DeviceRevoke) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	s.calls.Add(1)
+	return nil, oplog.Hash{}, errors.New("negative test reached device revoke")
+}
+
 type negFixture struct {
 	client  *laraveltest.Client
 	netA    string
@@ -59,6 +92,10 @@ type negFixture struct {
 	resA    string
 	resB    string
 	seatA   string
+	userA   string
+	userB   string
+	devA    string
+	devB    string
 	tokenA  string // "Bearer <token>" for operator granted network A only
 	tokenB  string // "Bearer <token>" for operator granted network B only
 	submits *atomic.Int64
@@ -79,6 +116,10 @@ func newNegFixture(t *testing.T, o negOptions) *negFixture {
 		resA:    strings.Repeat("c1", 16),
 		resB:    strings.Repeat("c2", 16),
 		seatA:   strings.Repeat("d1", 32),
+		userA:   strings.Repeat("a1", 16),
+		userB:   strings.Repeat("b1", 16),
+		devA:    strings.Repeat("a2", 16),
+		devB:    strings.Repeat("b2", 16),
 		submits: new(atomic.Int64),
 	}
 
@@ -98,7 +139,14 @@ func newNegFixture(t *testing.T, o negOptions) *negFixture {
 			}
 			return stubSubmitter{calls: f.submits}, nil
 		}
+		usersResolver := func(context.Context, string) (users.Submitter, error) {
+			if o.signerDown {
+				return nil, domain.ErrUnavailable
+			}
+			return stubUsersSubmitter{calls: f.submits}, nil
+		}
 		svcs.Seats = seats.NewService(dbstore.SeatsStore{}, dbstore.AuthStore{}, resolver, pol, nil)
+		svcs.Users = users.NewService(dbstore.UsersStore{}, dbstore.AuthStore{}, usersResolver, pol, nil, nil)
 		return svcs
 	})
 
@@ -166,6 +214,51 @@ func newNegFixture(t *testing.T, o negOptions) *negFixture {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Seed one user and one device per network so user/device negative paths have real targets.
+	for _, u := range []struct{ net, uid, did string }{
+		{f.netA, f.userA, f.devA},
+		{f.netB, f.userB, f.devB},
+	} {
+		if _, err := db.Table("users").InsertGetID(ctx, db.Values{
+			"network_id":     u.net,
+			"user_id":        u.uid,
+			"display_name":   "neg-" + u.uid[:4],
+			"status":         "active",
+			"cred_gen":       0,
+			"groups_json":    "[]",
+			"tags_json":      "[]",
+			"revoked":        false,
+			"creator_key":    "",
+			"id_nonce":       "",
+			"create_op_hash": "",
+			"op_hash":        "",
+			"updated_at_ms":  now.UnixMilli(),
+			"created_at":     now,
+			"updated_at":     now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Table("devices").InsertGetID(ctx, db.Values{
+			"network_id":    u.net,
+			"device_id":     u.did,
+			"user_id":       u.uid,
+			"kind":          "linux",
+			"label":         "neg-dev",
+			"box_key":       strings.Repeat("55", 32),
+			"slot":          0,
+			"slot_gen":      0,
+			"manual":        false,
+			"revoked":       false,
+			"creator_key":   "",
+			"id_nonce":      "",
+			"op_hash":       "",
+			"updated_at_ms": now.UnixMilli(),
+			"created_at":    now,
+			"updated_at":    now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	auth := services.From(ctx).Auth
 	for _, op := range []struct {
@@ -219,9 +312,19 @@ func (f *negFixture) run(t *testing.T, c negCase) {
 	case http.MethodGet:
 		body = cl.Get(c.path).AssertStatus(c.want).Body
 	case http.MethodDelete:
-		body = cl.Delete(c.path).AssertStatus(c.want).Body
+		if len(c.body) > 0 || c.ctype != "" {
+			req := httptest.NewRequest(http.MethodDelete, c.path, bytes.NewReader(c.body))
+			if c.ctype != "" {
+				req.Header.Set("Content-Type", c.ctype)
+			}
+			body = cl.Do(req).AssertStatus(c.want).Body
+		} else {
+			body = cl.Delete(c.path).AssertStatus(c.want).Body
+		}
 	case http.MethodPost:
 		body = cl.PostBody(c.path, c.ctype, c.body).AssertStatus(c.want).Body
+	case http.MethodPatch:
+		body = cl.PatchBody(c.path, c.ctype, c.body).AssertStatus(c.want).Body
 	default:
 		t.Fatalf("unsupported method %s", c.method)
 	}
@@ -325,6 +428,43 @@ func TestNegativeRoutesNoAuthWrongRoleAndForeignTenant(t *testing.T) {
 		{name: "broadcast auth no auth", method: http.MethodPost, path: "/api/v1/broadcasting/auth", ctype: "application/x-www-form-urlencoded", body: []byte("socket_id=1.1&channel_name=private-networks." + f.netA), want: 401, code: "unauthorized"},
 		{name: "broadcast auth foreign network channel", method: http.MethodPost, path: "/api/v1/broadcasting/auth", auth: f.tokenB, ctype: "application/x-www-form-urlencoded", body: []byte("socket_id=1.1&channel_name=private-networks." + f.netA), want: 403},
 
+		// Users & devices endpoints: auth, tenant isolation, and input validation.
+		{name: "users index no auth", method: http.MethodGet, path: "/api/v1/networks/" + f.netA + "/users", want: 401, code: "unauthorized"},
+		{name: "users index foreign network", method: http.MethodGet, path: "/api/v1/networks/" + f.netB + "/users", auth: f.tokenA, want: 404, code: "not_found"},
+		{name: "users index bad status filter", method: http.MethodGet, path: "/api/v1/networks/" + f.netA + "/users?status=deleted", auth: f.tokenA, want: 422, code: "validation_error"},
+		{name: "users create no auth", method: http.MethodPost, path: "/api/v1/networks/" + f.netA + "/users", ctype: jsonCType, body: []byte(`{"displayName":"alice"}`), want: 401, code: "unauthorized"},
+		{name: "users create foreign network", method: http.MethodPost, path: "/api/v1/networks/" + f.netB + "/users", auth: f.tokenA, ctype: jsonCType, body: []byte(`{"displayName":"alice"}`), want: 404, code: "not_found"},
+		{name: "users create malformed json", method: http.MethodPost, path: "/api/v1/networks/" + f.netA + "/users", auth: f.tokenA, ctype: jsonCType, body: []byte(`{"displayName":`), want: 400, code: "bad_request"},
+		{name: "users create unknown field", method: http.MethodPost, path: "/api/v1/networks/" + f.netA + "/users", auth: f.tokenA, ctype: jsonCType, body: []byte(`{"displayName":"alice","unknownField":true}`), want: 422, code: "validation_error"},
+		{name: "users create oversized body", method: http.MethodPost, path: "/api/v1/networks/" + f.netA + "/users", auth: f.tokenA, ctype: jsonCType, body: oversizedBody(), want: 422, code: "validation_error"},
+		{name: "users show no auth", method: http.MethodGet, path: "/api/v1/networks/" + f.netA + "/users/" + f.userA, want: 401, code: "unauthorized"},
+		{name: "users show foreign network", method: http.MethodGet, path: "/api/v1/networks/" + f.netB + "/users/" + f.userB, auth: f.tokenA, want: 404, code: "not_found"},
+		{name: "users show user of other network", method: http.MethodGet, path: "/api/v1/networks/" + f.netA + "/users/" + f.userB, auth: f.tokenA, want: 404, code: "not_found"},
+		{name: "users show malformed id", method: http.MethodGet, path: "/api/v1/networks/" + f.netA + "/users/NOT-HEX", auth: f.tokenA, want: 422, code: "validation_error"},
+		{name: "users update no auth", method: http.MethodPatch, path: "/api/v1/networks/" + f.netA + "/users/" + f.userA, ctype: jsonCType, body: []byte(`{"status":"suspended"}`), want: 401, code: "unauthorized"},
+		{name: "users update foreign network", method: http.MethodPatch, path: "/api/v1/networks/" + f.netB + "/users/" + f.userB, auth: f.tokenA, ctype: jsonCType, body: []byte(`{"status":"suspended"}`), want: 404, code: "not_found"},
+		{name: "users update empty patch", method: http.MethodPatch, path: "/api/v1/networks/" + f.netA + "/users/" + f.userA, auth: f.tokenA, ctype: jsonCType, body: []byte(`{}`), want: 422, code: "validation_error"},
+		{name: "users update credGrace without bump", method: http.MethodPatch, path: "/api/v1/networks/" + f.netA + "/users/" + f.userA, auth: f.tokenA, ctype: jsonCType, body: []byte(`{"credGraceSec":60}`), want: 422, code: "validation_error"},
+		{name: "users update unknown user", method: http.MethodPatch, path: "/api/v1/networks/" + f.netA + "/users/" + negUnknownUser, auth: f.tokenA, ctype: jsonCType, body: []byte(`{"status":"suspended"}`), want: 404, code: "not_found"},
+		{name: "users revoke no auth", method: http.MethodDelete, path: "/api/v1/networks/" + f.netA + "/users/" + f.userA, want: 401, code: "unauthorized"},
+		{name: "users revoke foreign network", method: http.MethodDelete, path: "/api/v1/networks/" + f.netB + "/users/" + f.userB, auth: f.tokenA, want: 404, code: "not_found"},
+		{name: "users revoke unknown user", method: http.MethodDelete, path: "/api/v1/networks/" + f.netA + "/users/" + negUnknownUser, auth: f.tokenA, want: 404, code: "not_found"},
+		{name: "users revoke malformed id", method: http.MethodDelete, path: "/api/v1/networks/" + f.netA + "/users/ZZ", auth: f.tokenA, want: 422, code: "validation_error"},
+		{name: "devices index no auth", method: http.MethodGet, path: "/api/v1/networks/" + f.netA + "/users/" + f.userA + "/devices", want: 401, code: "unauthorized"},
+		{name: "devices index foreign network", method: http.MethodGet, path: "/api/v1/networks/" + f.netB + "/users/" + f.userB + "/devices", auth: f.tokenA, want: 404, code: "not_found"},
+		{name: "devices index unknown user", method: http.MethodGet, path: "/api/v1/networks/" + f.netA + "/users/" + negUnknownUser + "/devices", auth: f.tokenA, want: 404, code: "not_found"},
+		{name: "devices create no auth", method: http.MethodPost, path: "/api/v1/networks/" + f.netA + "/users/" + f.userA + "/devices", ctype: jsonCType, body: []byte(`{"kind":"linux","label":"box","manual":true}`), want: 401, code: "unauthorized"},
+		{name: "devices create foreign network", method: http.MethodPost, path: "/api/v1/networks/" + f.netB + "/users/" + f.userB + "/devices", auth: f.tokenA, ctype: jsonCType, body: []byte(`{"kind":"linux","label":"box","manual":true}`), want: 404, code: "not_found"},
+		{name: "devices create native missing boxKey", method: http.MethodPost, path: "/api/v1/networks/" + f.netA + "/users/" + f.userA + "/devices", auth: f.tokenA, ctype: jsonCType, body: []byte(`{"kind":"linux","label":"box"}`), want: 422, code: "validation_error"},
+		{name: "devices create manual with boxKey", method: http.MethodPost, path: "/api/v1/networks/" + f.netA + "/users/" + f.userA + "/devices", auth: f.tokenA, ctype: jsonCType, body: []byte(`{"kind":"linux","label":"box","manual":true,"boxKey":"` + strings.Repeat("55", 32) + `"}`), want: 422, code: "validation_error"},
+		{name: "devices create unknown user", method: http.MethodPost, path: "/api/v1/networks/" + f.netA + "/users/" + negUnknownUser + "/devices", auth: f.tokenA, ctype: jsonCType, body: []byte(`{"kind":"linux","label":"box","manual":true}`), want: 404, code: "not_found"},
+		{name: "devices revoke no auth", method: http.MethodDelete, path: "/api/v1/networks/" + f.netA + "/devices/" + f.devA, want: 401, code: "unauthorized"},
+		{name: "devices revoke foreign network", method: http.MethodDelete, path: "/api/v1/networks/" + f.netB + "/devices/" + f.devB, auth: f.tokenA, want: 404, code: "not_found"},
+		{name: "devices revoke device of other network", method: http.MethodDelete, path: "/api/v1/networks/" + f.netA + "/devices/" + f.devB, auth: f.tokenA, want: 404, code: "not_found"},
+		{name: "devices revoke unknown device", method: http.MethodDelete, path: "/api/v1/networks/" + f.netA + "/devices/" + negUnknownDevice, auth: f.tokenA, want: 404, code: "not_found"},
+		{name: "devices revoke bad mode", method: http.MethodDelete, path: "/api/v1/networks/" + f.netA + "/devices/" + f.devA, auth: f.tokenA, ctype: jsonCType, body: []byte(`{"mode":"drop"}`), want: 422, code: "validation_error"},
+		{name: "devices revoke unknown field", method: http.MethodDelete, path: "/api/v1/networks/" + f.netA + "/devices/" + f.devA, auth: f.tokenA, ctype: jsonCType, body: []byte(`{"mode":"revoke","force":true}`), want: 422, code: "validation_error"},
+
 		// Unknown paths and wrong methods never reach a handler.
 		{name: "unknown api path", method: http.MethodGet, path: "/api/v1/does-not-exist", auth: f.tokenA, want: 404},
 		{name: "wrong method on networks", method: http.MethodPost, path: "/api/v1/networks", auth: f.tokenA, want: 405},
@@ -360,6 +500,14 @@ func TestNegativeRoutesWrongRoleIsForbidden(t *testing.T) {
 		{name: "seats without seats:read", method: http.MethodGet, path: "/api/v1/networks/" + f.netA + "/resources/" + f.resA + "/seats", auth: f.tokenA, want: 403, code: "forbidden"},
 		{name: "seat create without seats:create", method: http.MethodPost, path: "/api/v1/networks/" + f.netA + "/resources/" + f.resA + "/seats", auth: f.tokenA, ctype: jsonCType, body: seatBody(""), want: 403, code: "forbidden"},
 		{name: "seat revoke without seats:revoke", method: http.MethodDelete, path: "/api/v1/networks/" + f.netA + "/resources/" + f.resA + "/seats/" + f.seatA, auth: f.tokenA, want: 403, code: "forbidden"},
+		{name: "users list without users:read", method: http.MethodGet, path: "/api/v1/networks/" + f.netA + "/users", auth: f.tokenA, want: 403, code: "forbidden"},
+		{name: "users create without users:create", method: http.MethodPost, path: "/api/v1/networks/" + f.netA + "/users", auth: f.tokenA, ctype: jsonCType, body: []byte(`{"displayName":"alice"}`), want: 403, code: "forbidden"},
+		{name: "users show without users:read", method: http.MethodGet, path: "/api/v1/networks/" + f.netA + "/users/" + f.userA, auth: f.tokenA, want: 403, code: "forbidden"},
+		{name: "users update without users:update", method: http.MethodPatch, path: "/api/v1/networks/" + f.netA + "/users/" + f.userA, auth: f.tokenA, ctype: jsonCType, body: []byte(`{"status":"suspended"}`), want: 403, code: "forbidden"},
+		{name: "users revoke without users:revoke", method: http.MethodDelete, path: "/api/v1/networks/" + f.netA + "/users/" + f.userA, auth: f.tokenA, want: 403, code: "forbidden"},
+		{name: "devices list without devices:read", method: http.MethodGet, path: "/api/v1/networks/" + f.netA + "/users/" + f.userA + "/devices", auth: f.tokenA, want: 403, code: "forbidden"},
+		{name: "devices create without devices:create", method: http.MethodPost, path: "/api/v1/networks/" + f.netA + "/users/" + f.userA + "/devices", auth: f.tokenA, ctype: jsonCType, body: []byte(`{"kind":"linux","label":"box","manual":true}`), want: 403, code: "forbidden"},
+		{name: "devices revoke without devices:revoke", method: http.MethodDelete, path: "/api/v1/networks/" + f.netA + "/devices/" + f.devA, auth: f.tokenA, want: 403, code: "forbidden"},
 		{name: "broadcast without realtime:subscribe", method: http.MethodPost, path: "/api/v1/broadcasting/auth", auth: f.tokenA, ctype: "application/x-www-form-urlencoded", body: []byte("socket_id=1.1&channel_name=private-networks." + f.netA), want: 403},
 	}
 	for _, c := range cases {
@@ -415,6 +563,26 @@ func TestNegativeSeatCreateWhenSignerUnavailable(t *testing.T) {
 	f.run(t, negCase{
 		name: "revoke unknown seat with signer down", method: http.MethodDelete,
 		path: "/api/v1/networks/" + f.netA + "/resources/" + f.resA + "/seats/" + negUnknownSeat,
+		auth: f.tokenA, want: 404, code: "not_found",
+	})
+	f.run(t, negCase{
+		name: "update unknown user with signer down", method: http.MethodPatch,
+		path: "/api/v1/networks/" + f.netA + "/users/" + negUnknownUser,
+		auth: f.tokenA, ctype: jsonCType, body: []byte(`{"status":"suspended"}`), want: 404, code: "not_found",
+	})
+	f.run(t, negCase{
+		name: "revoke unknown user with signer down", method: http.MethodDelete,
+		path: "/api/v1/networks/" + f.netA + "/users/" + negUnknownUser,
+		auth: f.tokenA, want: 404, code: "not_found",
+	})
+	f.run(t, negCase{
+		name: "create device for unknown user with signer down", method: http.MethodPost,
+		path: "/api/v1/networks/" + f.netA + "/users/" + negUnknownUser + "/devices",
+		auth: f.tokenA, ctype: jsonCType, body: []byte(`{"kind":"linux","label":"box","manual":true}`), want: 404, code: "not_found",
+	})
+	f.run(t, negCase{
+		name: "revoke unknown device with signer down", method: http.MethodDelete,
+		path: "/api/v1/networks/" + f.netA + "/devices/" + negUnknownDevice,
 		auth: f.tokenA, want: 404, code: "not_found",
 	})
 }

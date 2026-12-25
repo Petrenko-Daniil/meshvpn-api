@@ -53,16 +53,19 @@ immediately rather than through the queue.
 
 ## Importing a delegated signer key
 
-Seat-lease issuance and revocation (`POST/DELETE /api/v1/networks/{networkId}/resources/{resourceId}/seats`)
-require a 32-byte master key in `SIGNER_MASTER_KEY` (64 hex chars or
-`base64:<32-byte key>`) and an encrypted delegated `res:lease` signer key in
-`network_signers`. When either is absent or invalid, seat mutations fail closed
-with HTTP 503.
+Signed control-plane mutations (seat leases under
+`/api/v1/networks/{networkId}/resources/{resourceId}/seats` and users/devices
+under `/api/v1/networks/{networkId}/users` and `.../devices`) require a 32-byte
+master key in `SIGNER_MASTER_KEY` (64 hex chars or `base64:<32-byte key>`) and
+an encrypted delegated signer key in `network_signers`. When either is absent or
+invalid, mutations fail closed with HTTP 503.
 
 1. Set `SIGNER_MASTER_KEY` in the runtime environment or `.env` (never commit it).
-2. Pipe the 32-byte Ed25519 seed (64 hex chars) of an active `admin` or `service`
-   key that carries `res:lease` (never a `root` or `recovery` key, and never a key
-   carrying `users:write` or `chain:*`) into `signer:import`:
+2. Pipe the 32-byte Ed25519 seed (64 hex chars) of an active delegated `service`
+   or `admin` key into `signer:import` (never a `root` or `recovery` key, never
+   any key carrying `chain:*`, and never a `service` key carrying `users:write`;
+   hosted `service` keys use `res:lease` and `users:create` per ADR-0041, while
+   delegated non-root `admin` keys may also hold `users:write`):
 
 ```sh
 printf '%s\n' "$DELEGATED_KEY_SEED_HEX" | go run . signer:import \

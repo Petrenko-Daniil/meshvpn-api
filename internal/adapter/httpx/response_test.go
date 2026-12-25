@@ -43,6 +43,47 @@ func TestDecodeJSONHandlesNilBodyAndRejectsOversizedPayload(t *testing.T) {
 	})
 }
 
+func TestDecodeOptionalJSON(t *testing.T) {
+	type req struct {
+		Mode string `json:"mode"`
+	}
+	t.Run("empty body is allowed", func(t *testing.T) {
+		raw := httptest.NewRequest(http.MethodDelete, "/test", bytes.NewBufferString("   "))
+		var dst req
+		if err := httpx.DecodeOptionalJSON(web.NewRequest(raw), &dst); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if dst.Mode != "" {
+			t.Fatalf("expected empty mode, got %q", dst.Mode)
+		}
+	})
+	t.Run("valid body decodes", func(t *testing.T) {
+		raw := httptest.NewRequest(http.MethodDelete, "/test", bytes.NewBufferString(`{"mode":"tombstone"}`))
+		var dst req
+		if err := httpx.DecodeOptionalJSON(web.NewRequest(raw), &dst); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if dst.Mode != "tombstone" {
+			t.Fatalf("got %q, want tombstone", dst.Mode)
+		}
+	})
+	t.Run("unknown field rejected", func(t *testing.T) {
+		raw := httptest.NewRequest(http.MethodDelete, "/test", bytes.NewBufferString(`{"mode":"revoke","extra":1}`))
+		var dst req
+		if err := httpx.DecodeOptionalJSON(web.NewRequest(raw), &dst); err == nil {
+			t.Fatal("expected error for unknown field")
+		}
+	})
+	t.Run("oversized body rejected", func(t *testing.T) {
+		big := `{"mode":"` + strings.Repeat("a", 70*1024) + `"}`
+		raw := httptest.NewRequest(http.MethodDelete, "/test", bytes.NewBufferString(big))
+		var dst req
+		if err := httpx.DecodeOptionalJSON(web.NewRequest(raw), &dst); err == nil {
+			t.Fatal("expected error for oversized body")
+		}
+	})
+}
+
 func TestRateLimitMiddlewareReturns429WithRetryAfter(t *testing.T) {
 	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(map[string]string{
 		"APP_ENV":     "testing",

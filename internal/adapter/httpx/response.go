@@ -63,6 +63,30 @@ func DecodeJSON(r *web.Request, dst any) error {
 	if len(raw) > maxJSONBodyBytes {
 		return &domain.ValidationError{Message: "request body too large"}
 	}
+	return decodeStrictJSON(raw, dst)
+}
+
+// DecodeOptionalJSON decodes an optional JSON object from the request body into
+// dst, leaving dst untouched when the body is absent or empty.
+func DecodeOptionalJSON(r *web.Request, dst any) error {
+	if r == nil || r.Body == nil {
+		return nil
+	}
+	defer func() { _ = r.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes+1))
+	if err != nil {
+		return &domain.ValidationError{Message: "invalid JSON request body"}
+	}
+	if len(raw) > maxJSONBodyBytes {
+		return &domain.ValidationError{Message: "request body too large"}
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	return decodeStrictJSON(raw, dst)
+}
+
+func decodeStrictJSON(raw []byte, dst any) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {

@@ -6,10 +6,11 @@ info:
     General-purpose MeshVPN control API; the admin UI is one of its clients.
     JSON request bodies are capped at 64 KiB and reject unknown fields with
     422 `validation_error`. Malformed or trailing JSON is rejected with
-    400 `bad_request` before the handler runs. Operations requiring a
-    users:write oplog signature (users, devices, and groups writes) are BLOCKED
-    pending the delegation ADR because ADR-0034 section 4 and ADR-0037 reserve
-    those signatures for people using root keys.
+    400 `bad_request` before the handler runs. Signed control-plane mutations
+    use core/oplog with delegated keys only (never root or recovery keys and
+    never `chain:*`): hosted `service` keys may carry `res:lease` and
+    `users:create` (ADR-0041 addendum), while delegated `admin` keys may
+    additionally carry `users:write`.
 servers:
   - url: http://127.0.0.1:18200
     description: Local development server (example)
@@ -190,8 +191,8 @@ paths:
       operationId: usersIndex
       summary: List users in a network.
       description: >-
-        Requires permission `users:read`. Read-only; does not require a
-        users:write oplog signature.
+        Requires permission `users:read`. Read-only; optionally filters by
+        `status` (`active` or `suspended`).
       parameters:
         - $ref: "#/components/parameters/NetworkId"
         - $ref: "#/components/parameters/UserStatusFilter"
@@ -208,14 +209,18 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
     post:
       operationId: usersCreate
       summary: Create a user in a network.
       description: >-
-        Requires permission `users:create`. BLOCKED pending the delegation ADR:
-        this operation requires a `users:write` oplog signature (EntityUser
-        Put), which ADR-0034 section 4 and ADR-0037 reserve for people signing
-        with root keys. Delegated backend keys reject `users:write`.
+        Requires permission `users:create`. Rate-limited per operator on the
+        shared `users:mutate` bucket (60 requests/min). Signs and submits a
+        creator-derived `EntityUser` Put op using a delegated `users:create`
+        (ADR-0041 addendum) or non-root `admin` `users:write` key. Fails closed
+        with 503 if the delegated signer is unconfigured, expired, revoked,
+        lacks the required scope, or if authority submission is ambiguous.
       parameters:
         - $ref: "#/components/parameters/NetworkId"
       requestBody:
@@ -231,6 +236,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/User"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -241,13 +248,15 @@ paths:
           $ref: "#/components/responses/Conflict"
         "422":
           $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /api/v1/networks/{networkId}/users/{userId}:
     get:
       operationId: usersShow
       summary: Show one user in a network.
-      description: >-
-        Requires permission `users:read`. Read-only; does not require a
-        users:write oplog signature.
+      description: Requires permission `users:read`. Read-only.
       parameters:
         - $ref: "#/components/parameters/NetworkId"
         - $ref: "#/components/parameters/UserId"
@@ -264,14 +273,18 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
     patch:
       operationId: usersUpdate
       summary: Update, suspend (block), or activate a user in a network.
       description: >-
-        Requires permission `users:update`. BLOCKED pending the delegation ADR:
-        this operation requires a `users:write` oplog signature (EntityUser
-        Put), which ADR-0034 section 4 and ADR-0037 reserve for people signing
-        with root keys. Delegated backend keys reject `users:write`.
+        Requires permission `users:update`. Rate-limited per operator on the
+        shared `users:mutate` bucket (60 requests/min). Signs and submits an
+        `EntityUser` Put op. Under a `users:create`-only service key (ADR-0041
+        addendum), only users created by that same key may be amended; foreign
+        users fail closed with 503. Under a delegated `admin` `users:write`
+        key, any unrevoked user may be amended.
       parameters:
         - $ref: "#/components/parameters/NetworkId"
         - $ref: "#/components/parameters/UserId"
@@ -288,6 +301,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/User"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -298,14 +313,19 @@ paths:
           $ref: "#/components/responses/Conflict"
         "422":
           $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
     delete:
       operationId: usersRevoke
       summary: Revoke (tombstone) a user in a network.
       description: >-
-        Requires permission `users:revoke`. BLOCKED pending the delegation ADR:
-        this operation requires a `users:write` oplog signature (EntityUser
-        Tombstone), which ADR-0034 section 4 and ADR-0037 reserve for people
-        signing with root keys. Delegated backend keys reject `users:write`.
+        Requires permission `users:revoke`. Rate-limited per operator on the
+        shared `users:mutate` bucket (60 requests/min). Signs and submits an
+        `EntityUser` Tombstone op (`users:write` oplog scope, permitted only on
+        delegated non-root `admin` keys; `users:create`-only service keys fail
+        closed with 503 per ADR-0041 addendum).
       parameters:
         - $ref: "#/components/parameters/NetworkId"
         - $ref: "#/components/parameters/UserId"
@@ -320,13 +340,17 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /api/v1/networks/{networkId}/users/{userId}/devices:
     get:
       operationId: devicesIndex
       summary: List devices registered to a user.
-      description: >-
-        Requires permission `devices:read`. Read-only; does not require a
-        users:write oplog signature.
+      description: Requires permission `devices:read`. Read-only.
       parameters:
         - $ref: "#/components/parameters/NetworkId"
         - $ref: "#/components/parameters/UserId"
@@ -343,15 +367,22 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
     post:
       operationId: devicesCreate
-      summary: Register a device for a user and issue invite payload data.
+      summary: Register a device for a user.
       description: >-
-        Requires permission `devices:create`. BLOCKED pending the delegation
-        ADR: this operation requires a `users:write` oplog signature
-        (EntityDevice Put), which ADR-0034 section 4 and ADR-0037 reserve for
-        people signing with root keys. Delegated backend keys reject
-        `users:write`.
+        Requires permission `devices:create`. Rate-limited per operator on the
+        shared `devices:mutate` bucket (60 requests/min). Atomically allocates
+        the next per-user device slot and signs/submits a creator-derived
+        `EntityDevice` Put op. Enforces ADR-0036 `boxKey` rules (`boxKey` is
+        required for `manual=false` devices and forbidden for `manual=true`).
+        Under a `users:create`-only service key, the target user must have been
+        created by the same key; otherwise fails closed with 503. Enrollment
+        invite tokens (`bundle_token`) are not minted here because
+        `sub_secret[g]` (`users:secrets`) is never held by the API backend
+        (ADR-0041 section 4).
       parameters:
         - $ref: "#/components/parameters/NetworkId"
         - $ref: "#/components/parameters/UserId"
@@ -363,11 +394,13 @@ paths:
               $ref: "#/components/schemas/CreateDeviceRequest"
       responses:
         "201":
-          description: Device created with one-time invite payload.
+          description: Device created.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/DeviceCreateResponse"
+                $ref: "#/components/schemas/Device"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -378,16 +411,21 @@ paths:
           $ref: "#/components/responses/Conflict"
         "422":
           $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /api/v1/networks/{networkId}/devices/{deviceId}:
     delete:
       operationId: devicesRevoke
       summary: Revoke or tombstone a device in a network.
       description: >-
-        Requires permission `devices:revoke`. BLOCKED pending the delegation
-        ADR: this operation requires a `users:write` oplog signature
-        (EntityDevice Tombstone or Revoke), which ADR-0034 section 4 and
-        ADR-0037 reserve for people signing with root keys. Delegated backend
-        keys reject `users:write`.
+        Requires permission `devices:revoke`. Rate-limited per operator on the
+        shared `devices:mutate` bucket (60 requests/min). Signs and submits an
+        `EntityDevice` Revoke (default, permanent) or Tombstone op
+        (`users:write` oplog scope, permitted only on delegated non-root
+        `admin` keys; `users:create`-only service keys fail closed with 503 per
+        ADR-0041 addendum).
       parameters:
         - $ref: "#/components/parameters/NetworkId"
         - $ref: "#/components/parameters/DeviceId"
@@ -400,6 +438,8 @@ paths:
       responses:
         "204":
           description: Device revoked.
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -410,6 +450,10 @@ paths:
           $ref: "#/components/responses/Conflict"
         "422":
           $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /api/v1/networks/{networkId}/servers:
     get:
       operationId: serversIndex
@@ -964,6 +1008,7 @@ components:
         - credGen
         - groups
         - tags
+        - revoked
         - updatedAt
       properties:
         id:
@@ -1161,61 +1206,13 @@ components:
           maxLength: 255
         boxKey:
           type: string
-          description: Hex-encoded 32-byte X25519 public box key; omitted when `manual=true`.
+          description: >-
+            Hex-encoded 32-byte X25519 public box key (non-zero). Required when
+            `manual=false`; must be omitted when `manual=true` (ADR-0036).
           pattern: "^[0-9a-f]{64}$"
         manual:
           type: boolean
           default: false
-        inviteTtlSec:
-          type: integer
-          format: int64
-          minimum: 60
-          maximum: 604800
-          default: 86400
-          description: Lifetime of the returned invite payload in seconds.
-    InvitePayload:
-      type: object
-      additionalProperties: false
-      required:
-        - token
-        - expiresAt
-        - networkId
-        - deviceId
-        - authorityEndpoints
-      properties:
-        token:
-          type: string
-          description: One-time enrollment invite token (never stored in plaintext).
-        uri:
-          type: string
-          description: Deep-link enrollment URI using the invite token.
-          examples:
-            - "meshvpn://enroll?network=example-net&token=FAKE_INVITE_TOKEN"
-        expiresAt:
-          type: integer
-          format: int64
-          description: Unix timestamp (seconds) when the invite expires.
-        networkId:
-          type: string
-        deviceId:
-          type: string
-        authorityEndpoints:
-          type: array
-          items:
-            type: string
-          examples:
-            - - "https://192.0.2.10:8443"
-    DeviceCreateResponse:
-      type: object
-      additionalProperties: false
-      required:
-        - device
-        - invite
-      properties:
-        device:
-          $ref: "#/components/schemas/Device"
-        invite:
-          $ref: "#/components/schemas/InvitePayload"
     RevokeDeviceRequest:
       type: object
       additionalProperties: false

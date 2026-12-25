@@ -144,16 +144,8 @@ func stripYAMLComment(s string) string {
 // unregistered; a route appearing here is removed, and a documented operation
 // missing from both sets fails the test.
 var documentedNotRegistered = map[string]string{
-	"GET /api/v1/networks/{networkId}/users":                   "users read not wired yet",
-	"POST /api/v1/networks/{networkId}/users":                  "users write BLOCKED pending delegation ADR (see info)",
-	"GET /api/v1/networks/{networkId}/users/{userId}":          "users read not wired yet",
-	"PATCH /api/v1/networks/{networkId}/users/{userId}":        "users write BLOCKED pending delegation ADR (see info)",
-	"DELETE /api/v1/networks/{networkId}/users/{userId}":       "users write BLOCKED pending delegation ADR (see info)",
-	"GET /api/v1/networks/{networkId}/users/{userId}/devices":  "devices read not wired yet",
-	"POST /api/v1/networks/{networkId}/users/{userId}/devices": "devices write BLOCKED pending delegation ADR (see info)",
-	"DELETE /api/v1/networks/{networkId}/devices/{deviceId}":   "devices write BLOCKED pending delegation ADR (see info)",
-	"POST /api/v1/networks/{networkId}/servers":                "servers write not wired yet",
-	"DELETE /api/v1/networks/{networkId}/servers/{serverId}":   "servers write not wired yet",
+	"POST /api/v1/networks/{networkId}/servers":              "servers write not wired yet",
+	"DELETE /api/v1/networks/{networkId}/servers/{serverId}": "servers write not wired yet",
 }
 
 // registeredOperations boots the application with the production route set and

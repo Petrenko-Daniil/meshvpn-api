@@ -21,6 +21,7 @@ import (
 	"meshvpn.local/admin-api/internal/domain/fleet"
 	"meshvpn.local/admin-api/internal/domain/realtime"
 	"meshvpn.local/admin-api/internal/domain/seats"
+	"meshvpn.local/admin-api/internal/domain/users"
 )
 
 // Services holds the application's wired domain services and adapters.
@@ -29,6 +30,7 @@ type Services struct {
 	Auth     *domainauth.Service
 	Fleet    *fleet.Service
 	Seats    *seats.Service
+	Users    *users.Service
 	Signers  *signerresolver.Resolver
 	Realtime realtime.Publisher
 }
@@ -66,6 +68,7 @@ func New(env *config.Env, app *laravel.App) Services {
 	signerResolver := signerresolver.New(env.String(signerresolver.EnvMasterKey, ""), dbstore.SignerStore{}, clk)
 	fleetSvc := fleet.NewService(dbstore.FleetStore{}, policy)
 	seatsSvc := seats.NewService(dbstore.SeatsStore{}, authStore, signerResolver.Resolve, policy, clk)
+	usersSvc := users.NewService(dbstore.UsersStore{}, authStore, signerResolver.ResolveUsers, policy, clk, nil)
 
 	// Behind a secret path prefix the framework's publisher cannot reach the
 	// Reverb server, so publish over a connection that adds the prefix.
@@ -80,6 +83,7 @@ func New(env *config.Env, app *laravel.App) Services {
 		Auth:     authSvc,
 		Fleet:    fleetSvc,
 		Seats:    seatsSvc,
+		Users:    usersSvc,
 		Signers:  signerResolver,
 		Realtime: publisher,
 	}

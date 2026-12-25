@@ -13,6 +13,7 @@ import (
 	"meshvpn.local/admin-api/handlers/networks"
 	"meshvpn.local/admin-api/handlers/seats"
 	"meshvpn.local/admin-api/handlers/servers"
+	"meshvpn.local/admin-api/handlers/users"
 	"meshvpn.local/admin-api/internal/adapter/httpx"
 	"meshvpn.local/admin-api/internal/domain/authz"
 	"meshvpn.local/admin-api/services"
@@ -52,6 +53,18 @@ func RegisterAPI(declared *[]httpx.RouteAccess) func(route *routing.Router, cfg 
 		r.Protected(http.MethodGet, "/networks", authz.PermNetworksList, networks.Index).Name("networks.index")
 		r.NetworkProtected(http.MethodGet, "/networks/{networkId}/servers", "networkId", authz.PermServersRead, servers.Index).Name("servers.index")
 		r.NetworkProtected(http.MethodGet, "/networks/{networkId}/servers/{serverId}", "networkId", authz.PermServersRead, servers.Show).Name("servers.show")
+
+		// Users and devices management endpoints.
+		userMutateLimit := httpx.NewRateLimit("users:mutate", 60)
+		deviceMutateLimit := httpx.NewRateLimit("devices:mutate", 60)
+		r.NetworkProtected(http.MethodGet, "/networks/{networkId}/users", "networkId", authz.PermUsersRead, users.Index).Name("users.index")
+		r.NetworkProtected(http.MethodPost, "/networks/{networkId}/users", "networkId", authz.PermUsersCreate, users.Create, userMutateLimit).Name("users.create")
+		r.NetworkProtected(http.MethodGet, "/networks/{networkId}/users/{userId}", "networkId", authz.PermUsersRead, users.Show).Name("users.show")
+		r.NetworkProtected(http.MethodPatch, "/networks/{networkId}/users/{userId}", "networkId", authz.PermUsersUpdate, users.Update, userMutateLimit).Name("users.update")
+		r.NetworkProtected(http.MethodDelete, "/networks/{networkId}/users/{userId}", "networkId", authz.PermUsersRevoke, users.Revoke, userMutateLimit).Name("users.revoke")
+		r.NetworkProtected(http.MethodGet, "/networks/{networkId}/users/{userId}/devices", "networkId", authz.PermDevicesRead, users.DevicesIndex).Name("devices.index")
+		r.NetworkProtected(http.MethodPost, "/networks/{networkId}/users/{userId}/devices", "networkId", authz.PermDevicesCreate, users.DevicesCreate, deviceMutateLimit).Name("devices.create")
+		r.NetworkProtected(http.MethodDelete, "/networks/{networkId}/devices/{deviceId}", "networkId", authz.PermDevicesRevoke, users.DevicesRevoke, deviceMutateLimit).Name("devices.revoke")
 
 		// Resources listing and delegated res:lease seat management.
 		seatMutateLimit := httpx.NewRateLimit("seats:mutate", 60)
