@@ -1,0 +1,230 @@
+package dbstore_test
+
+import (
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"go.laravel.com/db"
+
+	"meshvpn.local/admin-api/internal/adapter/dbstore"
+	"meshvpn.local/admin-api/internal/domain"
+	"meshvpn.local/admin-api/internal/domain/fleet"
+)
+
+func TestFleetStorePollPreserveStaleSweepAndTraffic(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "fleet-store.sqlite")
+	ctx, _ := openSharedSQLiteInstance(t, dbPath, true)
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	netID := strings.Repeat("a1", 32)
+	if _, err := db.Table("networks").InsertGetID(ctx, db.Values{
+		"id":             netID,
+		"name":           "fleet-db-net",
+		"authority_node": "192.0.2.10:8443",
+		"peers_count":    2,
+		"region":         "eu-central",
+		"created_at":     now,
+		"updated_at":     now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed one legacy/never-reported exit node (rx_mbps=0 in DB, traffic_status='unavailable')
+	// and one node with real traffic telemetry.
+	exitID := strings.Repeat("e1", 32)
+	relayID := strings.Repeat("e2", 32)
+	if _, err := db.Table("servers").InsertGetID(ctx, db.Values{
+		"network_id":           netID,
+		"server_id":            exitID,
+		"name":                 "exit-eu-1",
+		"ip":                   "198.51.100.10",
+		"role":                 "exit",
+		"owner":                "operator",
+		"region":               "eu-central",
+		"country_code":         "DE",
+		"status":               "unknown",
+		"protocols_json":       `["reality"]`,
+		"telemetry_updated_at": now,
+		"created_at":           now,
+		"updated_at":           now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Table("servers").InsertGetID(ctx, db.Values{
+		"network_id":           netID,
+		"server_id":            relayID,
+		"name":                 "relay-eu-1",
+		"ip":                   "198.51.100.11",
+		"role":                 "relay",
+		"owner":                "operator",
+		"region":               "eu-central",
+		"country_code":         "NL",
+		"status":               "healthy",
+		"traffic_status":       "available",
+		"rx_mbps":              15.5,
+		"tx_mbps":              7.25,
+		"protocols_json":       `["awg"]`,
+		"telemetry_updated_at": now,
+		"created_at":           now,
+		"updated_at":           now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	store := dbstore.FleetStore{}
+	policy := fleet.FreshnessPolicy{
+		StaleAfter:   60 * time.Second,
+		DownAfter:    120 * time.Second,
+		DownFailures: 2,
+	}
+
+	// Polling unknown network fails with ErrNotFound.
+	if _, err := store.ApplyNetworkPoll(ctx, strings.Repeat("ff", 32), nil, now, policy); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing network, got %v", err)
+	}
+
+	// Legacy exit node defaults to never_reported and unavailable traffic (nil, not 0).
+	exitSrv, err := store.GetServer(ctx, netID, exitID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exitSrv.Freshness != fleet.FreshnessNeverReported || exitSrv.LastContactAt != nil || exitSrv.Stale || exitSrv.StaleSince != nil {
+		t.Fatalf("unexpected legacy server freshness: %+v", exitSrv)
+	}
+	if exitSrv.TrafficStatus != fleet.TrafficUnavailable || exitSrv.RxMbps != nil || exitSrv.TxMbps != nil {
+		t.Fatalf("expected unavailable traffic with nil rates on exit node, got %+v", exitSrv)
+	}
+
+	// Relay node with traffic_status='available' surfaces real rates.
+	relaySrv, err := store.GetServer(ctx, netID, relayID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if relaySrv.TrafficStatus != fleet.TrafficAvailable || relaySrv.RxMbps == nil || *relaySrv.RxMbps != 15.5 || relaySrv.TxMbps == nil || *relaySrv.TxMbps != 7.25 {
+		t.Fatalf("unexpected relay traffic: %+v", relaySrv)
+	}
+
+	// Apply poll for 2 authorities: auth1 healthy, auth2 healthy with matching digest.
+	auth1 := strings.Repeat("1a", 32)
+	auth2 := strings.Repeat("2b", 32)
+	head1 := strings.Repeat("aa", 32)
+	dig1 := strings.Repeat("bb", 32)
+
+	res, err := store.ApplyNetworkPoll(ctx, netID, []fleet.NodeReport{
+		{
+			ServerID:   auth1,
+			Name:       "authority-1a",
+			Address:    "192.0.2.10",
+			Role:       "authority",
+			Reachable:  true,
+			Healthy:    true,
+			ObservedAt: now,
+			Authority: &fleet.AuthorityHealth{
+				OK:          true,
+				NetworkID:   netID,
+				AuthorityID: auth1,
+				TimeHLC:     1000,
+				ChainHead:   head1,
+				OpsDigest:   dig1,
+				ProtoMin:    1,
+				ProtoMax:    1,
+			},
+		},
+		{
+			ServerID:   auth2,
+			Name:       "authority-2b",
+			Address:    "192.0.2.11",
+			Role:       "authority",
+			Reachable:  true,
+			Healthy:    true,
+			ObservedAt: now,
+			Authority: &fleet.AuthorityHealth{
+				OK:          true,
+				NetworkID:   netID,
+				AuthorityID: auth2,
+				TimeHLC:     1001,
+				ChainHead:   head1,
+				OpsDigest:   dig1,
+				ProtoMin:    1,
+				ProtoMax:    1,
+			},
+		},
+	}, now, policy)
+	if err != nil {
+		t.Fatalf("ApplyNetworkPoll 1: %v", err)
+	}
+	if len(res.Transitions) != 2 || res.NextDigest.Status != fleet.DigestInSync {
+		t.Fatalf("unexpected poll 1 result: %+v", res)
+	}
+
+	// Lose connection to auth2 before StaleAfter: preserves last known values and marks stale.
+	tLoss := now.Add(20 * time.Second)
+	res2, err := store.ApplyNetworkPoll(ctx, netID, []fleet.NodeReport{
+		{
+			ServerID:   auth2,
+			Role:       "authority",
+			Reachable:  false,
+			ObservedAt: tLoss,
+			Err:        errors.New("connection refused"),
+		},
+	}, tLoss, policy)
+	if err != nil {
+		t.Fatalf("ApplyNetworkPoll loss: %v", err)
+	}
+	if len(res2.Transitions) != 1 || res2.Transitions[0].NewFreshness != fleet.FreshnessStale {
+		t.Fatalf("expected auth2 transition to stale, got %+v", res2.Transitions)
+	}
+	gotAuth2, err := store.GetServer(ctx, netID, auth2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gotAuth2.Stale || gotAuth2.Freshness != fleet.FreshnessStale || gotAuth2.LastContactAt == nil || *gotAuth2.LastContactAt != now.UnixMilli() {
+		t.Fatalf("unexpected auth2 state after loss: %+v", gotAuth2)
+	}
+	if gotAuth2.Authority == nil || gotAuth2.Authority.ChainHead != head1 || gotAuth2.Authority.OpsDigest != dig1 {
+		t.Fatalf("last known authority health lost on connection error: %+v", gotAuth2.Authority)
+	}
+
+	// SweepStaleServers after StaleAfter sweeps auth1 to stale (and does NOT touch auth2 or exit/relay).
+	tSweep := now.Add(65 * time.Second)
+	swept, err := store.SweepStaleServers(ctx, tSweep, policy)
+	if err != nil {
+		t.Fatalf("SweepStaleServers: %v", err)
+	}
+	if len(swept) != 1 || swept[0].ServerID != auth1 || swept[0].NewFreshness != fleet.FreshnessStale {
+		t.Fatalf("unexpected swept transitions: %+v", swept)
+	}
+	// Second sweep is idempotent.
+	swept2, err := store.SweepStaleServers(ctx, tSweep.Add(10*time.Second), policy)
+	if err != nil || len(swept2) != 0 {
+		t.Fatalf("expected empty second sweep, got %+v err=%v", swept2, err)
+	}
+
+	// Second failure on auth2 after DownAfter -> confirmed_down.
+	tDown := tLoss.Add(125 * time.Second)
+	res3, err := store.ApplyNetworkPoll(ctx, netID, []fleet.NodeReport{
+		{
+			ServerID:   auth2,
+			Role:       "authority",
+			Reachable:  false,
+			ObservedAt: tDown,
+			Err:        errors.New("connection refused"),
+		},
+	}, tDown, policy)
+	if err != nil {
+		t.Fatalf("ApplyNetworkPoll down: %v", err)
+	}
+	if len(res3.Transitions) != 1 || res3.Transitions[0].NewFreshness != fleet.FreshnessConfirmedDown || res3.Transitions[0].NewStatus != fleet.StatusDown {
+		t.Fatalf("expected confirmed_down transition, got %+v", res3.Transitions)
+	}
+	gotAuth2Down, err := store.GetServer(ctx, netID, auth2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAuth2Down.Authority == nil || gotAuth2Down.Authority.OpsDigest != dig1 {
+		t.Fatalf("last known authority health lost on confirmed_down: %+v", gotAuth2Down.Authority)
+	}
+}

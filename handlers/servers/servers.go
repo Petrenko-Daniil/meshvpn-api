@@ -37,3 +37,17 @@ func Show(r *web.Request) *web.Response {
 	}
 	return httpx.OK(server)
 }
+
+// Summary implements GET /api/v1/networks/{networkId}/fleet/summary.
+func Summary(r *web.Request) *web.Response {
+	principal := httpx.Principal(r)
+	if principal == nil {
+		return httpx.Error(r, domain.ErrUnauthorized)
+	}
+	networkID := httpx.PathParam(r, "networkId")
+	summary, err := services.From(r).Fleet.GetSummary(r, &principal.Subject, networkID)
+	if err != nil {
+		return httpx.Error(r, err)
+	}
+	return httpx.OK(summary)
+}

@@ -82,6 +82,30 @@ printf '%s\n' "$DELEGATED_KEY_SEED_HEX" | go run . signer:import \
 before sealing it with AES-256-GCM (bound to `network_id` and `key_id`) and
 storing it in `network_signers`.
 
+## Fleet monitoring
+
+The fleet service polls configured network authorities via `GET /v1/health` over
+pinned TLS 1.3 mTLS (`authorityclient.Client.HealthAll` via `fleet.ReportSource`)
+and tracks data freshness in `servers` using an injectable UTC clock:
+
+- **Freshness states:** `never_reported`, `fresh`, `stale`, and
+  `confirmed_down`. When contact is lost, the last known node status and
+  authority metadata are preserved and marked `stale: true` with `staleSince`
+  and `lastContactAt` populated.
+- **Configuration:** `FLEET_STALE_AFTER` (default `90s`), `FLEET_DOWN_AFTER`
+  (default `5m`), and `FLEET_DOWN_FAILURES` (default `3`). Periodic ticks
+  (`fleet-poll-health` and `fleet-sweep-stale`) run inside the API server
+  process.
+- **Summary endpoint:** `GET /api/v1/networks/{networkId}/fleet/summary`
+  (permission `servers:read`, returning 404 on foreign networks) reports status
+  counts, reporting coverage, authority `chainHead`/`opsDigest` convergence or
+  divergence, and explicit `"unavailable"` traffic status (with `null` rates)
+  until node-to-authority reporting (ADR-0038) is accepted.
+- **Realtime events:** transitions (including timer-driven transitions to
+  `stale` and authority digest status changes) publish `fleet.server.stale`,
+  `fleet.server.status_changed`, and `fleet.authority.digest_changed` on the
+  private `networks.<networkId>` channel via `realtime.Publisher` / Reverb.
+
 ## Layout
 
 - `routes/` — route registry (`/api/v1` and bare utility routes).

@@ -396,6 +396,9 @@ func TestNegativeRoutesNoAuthWrongRoleAndForeignTenant(t *testing.T) {
 		{name: "server show unknown id", method: http.MethodGet, path: "/api/v1/networks/" + f.netA + "/servers/" + negUnknownServer, auth: f.tokenA, want: 404, code: "not_found"},
 		{name: "server show malformed id", method: http.MethodGet, path: "/api/v1/networks/" + f.netA + "/servers/..%2Fetc", auth: f.tokenA, want: 404, code: "not_found"},
 		{name: "server show foreign network", method: http.MethodGet, path: "/api/v1/networks/" + f.netB + "/servers/" + negUnknownServer, auth: f.tokenA, want: 404, code: "not_found"},
+		{name: "fleet summary no auth", method: http.MethodGet, path: "/api/v1/networks/" + f.netA + "/fleet/summary", want: 401, code: "unauthorized"},
+		{name: "fleet summary foreign network", method: http.MethodGet, path: "/api/v1/networks/" + f.netB + "/fleet/summary", auth: f.tokenA, want: 404, code: "not_found"},
+		{name: "fleet summary unknown network", method: http.MethodGet, path: "/api/v1/networks/" + negUnknownNetwork + "/fleet/summary", auth: f.tokenA, want: 404, code: "not_found"},
 
 		// GET /networks/{networkId}/resources and seats.
 		{name: "resources no auth", method: http.MethodGet, path: "/api/v1/networks/" + f.netA + "/resources", want: 401, code: "unauthorized"},
@@ -499,6 +502,7 @@ func TestNegativeRoutesWrongRoleIsForbidden(t *testing.T) {
 		{name: "networks without networks:list", method: http.MethodGet, path: "/api/v1/networks", auth: f.tokenA, want: 403, code: "forbidden"},
 		{name: "servers without servers:read", method: http.MethodGet, path: "/api/v1/networks/" + f.netA + "/servers", auth: f.tokenA, want: 403, code: "forbidden"},
 		{name: "server show without servers:read", method: http.MethodGet, path: "/api/v1/networks/" + f.netA + "/servers/" + negUnknownServer, auth: f.tokenA, want: 403, code: "forbidden"},
+		{name: "fleet summary without servers:read", method: http.MethodGet, path: "/api/v1/networks/" + f.netA + "/fleet/summary", auth: f.tokenA, want: 403, code: "forbidden"},
 		{name: "resources without resources:read", method: http.MethodGet, path: "/api/v1/networks/" + f.netA + "/resources", auth: f.tokenA, want: 403, code: "forbidden"},
 		{name: "seats without seats:read", method: http.MethodGet, path: "/api/v1/networks/" + f.netA + "/resources/" + f.resA + "/seats", auth: f.tokenA, want: 403, code: "forbidden"},
 		{name: "seat create without seats:create", method: http.MethodPost, path: "/api/v1/networks/" + f.netA + "/resources/" + f.resA + "/seats", auth: f.tokenA, ctype: jsonCType, body: seatBody(""), want: 403, code: "forbidden"},

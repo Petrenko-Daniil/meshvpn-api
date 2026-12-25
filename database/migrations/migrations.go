@@ -24,4 +24,5 @@ var All = []db.Migration{
 	{Name: "0001_01_01_000013_create_users_and_devices_tables", Run: createUsersAndDevicesTables},
 	{Name: "0001_01_01_000014_add_user_device_mutation_reservations", Run: addUserDeviceMutationReservations},
 	{Name: "0001_01_01_000015_create_oplog_projection_watermarks_table", Run: createOplogProjectionWatermarksTables},
+	{Name: "0001_01_01_000016_add_fleet_monitoring_fields", Run: addFleetMonitoringFields},
 }

@@ -21,6 +21,7 @@ import (
 	"meshvpn.local/admin-api/internal/adapter/authorityclient"
 	"meshvpn.local/admin-api/internal/domain/controlplane"
 	"meshvpn.local/admin-api/internal/domain/signing"
+	"meshvpn.local/core/authurl"
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/creds"
 	meshcrypto "meshvpn.local/core/crypto"
@@ -140,6 +141,17 @@ func newTestAuthority(t *testing.T, netID chain.Hash, aums [][]byte, serverKey m
 		}
 		body, _ := io.ReadAll(r.Body)
 		writeResult(w, auth.HandleSyncOpsRawResult(caller, body))
+	})
+	mux.HandleFunc(sync.PathHealth, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeResult(w, sync.RawResult{Status: http.StatusMethodNotAllowed, Body: mustErrCBOR(sync.CodeBadFormat)})
+			return
+		}
+		caller, ok := callerFromTLS(r)
+		if !ok {
+			caller = sync.Caller{Role: sync.CallerAnonymous}
+		}
+		writeResult(w, auth.HandleHealthRawResult(caller))
 	})
 
 	srv := httptest.NewUnstartedServer(mux)
@@ -659,5 +671,119 @@ func TestSubmitOpFailoverSendsIdenticalBytesAndMarksAmbiguous(t *testing.T) {
 	}
 	if errors.Is(err, controlplane.ErrAmbiguousSubmit) {
 		t.Fatalf("pin mismatch should not be marked ambiguous: %v", err)
+	}
+}
+
+func TestHealthAndHealthAllFailClosedAndDetectDivergence(t *testing.T) {
+	netID, aums, svcKey, opRaw, _ := newChainAndSignedOp(t)
+	authKey1 := testKey(t, 40)
+	authKey2 := testKey(t, 41)
+	authKey3 := testKey(t, 42)
+
+	srv1 := newTestAuthority(t, netID, aums, authKey1, svcKey.Public())
+	srv2 := newTestAuthority(t, netID, aums, authKey2, svcKey.Public())
+
+	// Peer 2 receives an op so its OpsDigest differs from peer 1.
+	if _, err := srv2.auth.SubmitOp(sync.Caller{Role: sync.CallerAdmin, ID: "seed"}, &sync.SubmitOpRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: netID[:],
+		Op:        opRaw,
+	}); err != nil {
+		t.Fatalf("seed op on srv2: %v", err)
+	}
+
+	// Peer 3 is unreachable (returns 503).
+	secretPath := "/SecretBasePath-1234567890"
+	downSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != secretPath+sync.PathHealth {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/cbor")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write(mustErrCBOR(sync.CodeUnavailable))
+	}))
+	downSrv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+		ClientAuth:   tls.RequireAnyClientCert,
+		Certificates: []tls.Certificate{selfSignedServerCert(t, authKey3)},
+	}
+	downSrv.StartTLS()
+	t.Cleanup(downSrv.Close)
+
+	auth3Pub := authKey3.Public()
+	auth3NID, err := creds.NodeID(auth3Pub[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth3NIDHex := hex.EncodeToString(auth3NID)
+
+	client, err := authorityclient.New(authorityclient.Config{
+		ClientKey: svcKey,
+		Peers: []authorityclient.Peer{
+			{URL: srv1.server.URL, SignKey: srv1.signPub.String(), NodeID: srv1.nodeIDHex, Priority: 1},
+			{URL: srv2.server.URL, SignKey: srv2.signPub.String(), NodeID: srv2.nodeIDHex, Priority: 2},
+			{URL: downSrv.URL + secretPath, SignKey: authKey3.Public().String(), Priority: 3},
+		},
+	})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	defer client.Close()
+
+	// Single Health call succeeds on peer 1.
+	h1, err := client.Health(context.Background(), netID[:])
+	if err != nil {
+		t.Fatalf("Health: %v", err)
+	}
+	if !h1.OK || hex.EncodeToString(h1.AuthorityID) != srv1.nodeIDHex {
+		t.Fatalf("unexpected Health response: %+v", h1)
+	}
+
+	// Wrong expected network fails closed.
+	wrongNet := bytes.Repeat([]byte{0x99}, 32)
+	if _, err := client.Health(context.Background(), wrongNet); !errors.Is(err, authorityclient.ErrWrongNetwork) {
+		t.Fatalf("expected ErrWrongNetwork, got %v", err)
+	}
+
+	// HealthAll queries every peer independently, preserves order, detects
+	// differing OpsDigest, derives AuthorityID for down peers, and redacts secret paths.
+	all := client.HealthAll(context.Background(), netID[:])
+	if len(all) != 3 {
+		t.Fatalf("got %d peers, want 3", len(all))
+	}
+	if all[0].Err != nil || all[0].Response == nil || !all[0].Response.OK || all[0].AuthorityID != srv1.nodeIDHex {
+		t.Fatalf("unexpected peer 0 health: %+v", all[0])
+	}
+	if all[1].Err != nil || all[1].Response == nil || !all[1].Response.OK || all[1].AuthorityID != srv2.nodeIDHex {
+		t.Fatalf("unexpected peer 1 health: %+v", all[1])
+	}
+	if bytes.Equal(all[0].Response.OpsDigest, all[1].Response.OpsDigest) {
+		t.Fatal("expected peer 0 and peer 1 OpsDigest to differ")
+	}
+	if all[2].Err == nil || all[2].Response != nil || all[2].AuthorityID != auth3NIDHex {
+		t.Fatalf("unexpected peer 2 health: %+v", all[2])
+	}
+	if strings.Contains(all[2].URL, "SecretBasePath") || strings.Contains(all[2].Err.Error(), "SecretBasePath") {
+		t.Fatalf("secret base path leaked in URL=%q Err=%v", all[2].URL, all[2].Err)
+	}
+	if all[2].URL != authurl.Redact(downSrv.URL+secretPath) {
+		t.Fatalf("expected redacted URL %q, got %q", authurl.Redact(downSrv.URL+secretPath), all[2].URL)
+	}
+
+	// Server returning anonymous HealthResponse (without fields 3..9) fails closed.
+	anonKey := testKey(t, 43)
+	anonSrv := newTestAuthority(t, netID, aums, anonKey, testKey(t, 44).Public())
+	anonClient, err := authorityclient.New(authorityclient.Config{
+		ClientKey: svcKey,
+		Peers:     []authorityclient.Peer{{URL: anonSrv.server.URL, SignKey: anonSrv.signPub.String()}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer anonClient.Close()
+	if _, err := anonClient.Health(context.Background(), netID[:]); !errors.Is(err, authorityclient.ErrUnauthenticatedHealth) {
+		t.Fatalf("expected ErrUnauthenticatedHealth, got %v", err)
 	}
 }

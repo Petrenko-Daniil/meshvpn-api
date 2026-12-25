@@ -346,6 +346,23 @@ func TestMigrationsRunAndAuditLogsAreAppendOnly(t *testing.T) {
 	if wmOpsLeft.Cnt != 0 {
 		t.Fatalf("expected cascade delete of watermark ops, got %d remaining", wmOpsLeft.Cnt)
 	}
+
+	// servers monitoring columns added by migration 000016 exist with safe defaults.
+	for _, col := range []string{
+		"freshness",
+		"last_contact_at",
+		"stale",
+		"stale_since",
+		"consecutive_failures",
+		"first_failure_at",
+		"traffic_status",
+		"authority_health_json",
+	} {
+		has, err := schema.HasColumn(ctx, "servers", col)
+		if err != nil || !has {
+			t.Fatalf("expected servers.%s to exist: ok=%v err=%v", col, has, err)
+		}
+	}
 }
 
 func TestMigration000014RetrySafeAfterMidwayFailure(t *testing.T) {

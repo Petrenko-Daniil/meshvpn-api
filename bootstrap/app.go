@@ -35,6 +35,14 @@ func Options() laravel.Options {
 // startup and periodically thereafter.
 const UsersProjectTickName = "users-project-oplog"
 
+// FleetPollTickName is the registered tick that polls authority GET /v1/health
+// across configured networks and persists fleet liveness and digest state.
+const FleetPollTickName = "fleet-poll-health"
+
+// FleetStaleTickName is the registered tick that sweeps servers whose
+// lastContactAt exceeded the configured stale threshold and publishes stale events.
+const FleetStaleTickName = "fleet-sweep-stale"
+
 // BuildOptions constructs laravel.Options alongside a closure that returns the
 // declared RouteAccess entries collected during route registration, used by
 // route authorization coverage tests.
@@ -95,6 +103,32 @@ func BuildOptions() (laravel.Options, func() []httpx.RouteAccess) {
 						return nil
 					}
 					return errors.Join(svc.ProjectAllNetworks(ctx).Errors...)
+				},
+			},
+			{
+				Name:        FleetPollTickName,
+				Every:       30 * time.Second,
+				Immediately: true,
+				When:        func(host laravel.Host) bool { return host.IsServer() },
+				Run: func(ctx context.Context) error {
+					svc := services.From(ctx).Fleet
+					if svc == nil {
+						return nil
+					}
+					return errors.Join(svc.PollAllNetworks(ctx).Errors...)
+				},
+			},
+			{
+				Name:  FleetStaleTickName,
+				Every: 15 * time.Second,
+				When:  func(host laravel.Host) bool { return host.IsServer() },
+				Run: func(ctx context.Context) error {
+					svc := services.From(ctx).Fleet
+					if svc == nil {
+						return nil
+					}
+					_, err := svc.SweepStale(ctx)
+					return err
 				},
 			},
 		},

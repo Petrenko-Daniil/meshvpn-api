@@ -561,6 +561,31 @@ paths:
           $ref: "#/components/responses/Conflict"
         "422":
           $ref: "#/components/responses/ValidationError"
+  /api/v1/networks/{networkId}/fleet/summary:
+    get:
+      operationId: fleetSummary
+      summary: Summarize fleet health, freshness coverage, and authority digest state.
+      description: >-
+        Requires permission `servers:read`. Aggregates server liveness
+        freshness counts (`fresh`, `stale`, `confirmed_down`, `never_reported`),
+        reporting coverage, authority `GET /v1/health` digest divergence,
+        and aggregate traffic availability (returning `"unavailable"` when node
+        traffic telemetry is absent pending ADR-0038).
+      parameters:
+        - $ref: "#/components/parameters/NetworkId"
+      responses:
+        "200":
+          description: Fleet summary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FleetSummary"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
   /api/v1/networks/{networkId}/resources:
     get:
       operationId: resourcesIndex
@@ -1444,6 +1469,51 @@ components:
           $ref: "#/components/schemas/ResidentialReport"
         trust:
           $ref: "#/components/schemas/TrustReport"
+    ServerFreshness:
+      type: string
+      description: Reporting freshness and liveness state of a server node.
+      enum:
+        - never_reported
+        - fresh
+        - stale
+        - confirmed_down
+    TrafficStatus:
+      type: string
+      description: Availability of real node traffic telemetry.
+      enum:
+        - available
+        - partial
+        - unavailable
+    AuthorityHealth:
+      type: object
+      additionalProperties: false
+      required:
+        - ok
+      properties:
+        ok:
+          type: boolean
+        networkId:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        authorityId:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        timeHlc:
+          type: integer
+          format: int64
+          minimum: 0
+        chainHead:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        opsDigest:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        protoMin:
+          type: integer
+          minimum: 1
+        protoMax:
+          type: integer
+          minimum: 1
     ServerNode:
       type: object
       additionalProperties: false
@@ -1459,6 +1529,11 @@ components:
         - trustLevel
         - residential
         - status
+        - freshness
+        - lastContactAt
+        - stale
+        - staleSince
+        - trafficStatus
         - cpu
         - ram
         - ramTotalGb
@@ -1499,6 +1574,27 @@ components:
           type: boolean
         status:
           type: string
+        freshness:
+          $ref: "#/components/schemas/ServerFreshness"
+        lastContactAt:
+          type:
+            - integer
+            - "null"
+          format: int64
+          description: Unix milliseconds of last successful report/contact, or null if never reported.
+        stale:
+          type: boolean
+        staleSince:
+          type:
+            - integer
+            - "null"
+          format: int64
+          description: Unix milliseconds when the node's last known state became stale, or null.
+        trafficStatus:
+          type: string
+          enum:
+            - available
+            - unavailable
         cpu:
           type: number
         ram:
@@ -1508,9 +1604,15 @@ components:
         disk:
           type: number
         rxMbps:
-          type: number
+          type:
+            - number
+            - "null"
+          description: Receive throughput in Mbps, or null when traffic telemetry is unavailable.
         txMbps:
-          type: number
+          type:
+            - number
+            - "null"
+          description: Transmit throughput in Mbps, or null when traffic telemetry is unavailable.
         connections:
           type: integer
         p95LatencyMs:
@@ -1539,6 +1641,10 @@ components:
           oneOf:
             - $ref: "#/components/schemas/ServerReports"
             - type: "null"
+        authority:
+          oneOf:
+            - $ref: "#/components/schemas/AuthorityHealth"
+            - type: "null"
     ServerListResponse:
       type: object
       additionalProperties: false
@@ -1553,6 +1659,223 @@ components:
         updatedAt:
           type: integer
           format: int64
+    FleetStatusCounts:
+      type: object
+      additionalProperties: false
+      required:
+        - total
+        - fresh
+        - stale
+        - confirmedDown
+        - neverReported
+      properties:
+        total:
+          type: integer
+          minimum: 0
+        fresh:
+          type: integer
+          minimum: 0
+        stale:
+          type: integer
+          minimum: 0
+        confirmedDown:
+          type: integer
+          minimum: 0
+        neverReported:
+          type: integer
+          minimum: 0
+    FleetCoverage:
+      type: object
+      additionalProperties: false
+      required:
+        - totalNodes
+        - reportedNodes
+        - freshNodes
+        - coverageRatio
+        - dataSource
+      properties:
+        totalNodes:
+          type: integer
+          minimum: 0
+        reportedNodes:
+          type: integer
+          minimum: 0
+        freshNodes:
+          type: integer
+          minimum: 0
+        coverageRatio:
+          type: number
+          minimum: 0
+          maximum: 1
+        dataSource:
+          type: string
+    AuthorityNodeDigest:
+      type: object
+      additionalProperties: false
+      required:
+        - serverId
+        - name
+        - address
+        - freshness
+        - lastContactAt
+        - stale
+        - staleSince
+        - ok
+        - chainHead
+        - opsDigest
+        - timeHlc
+        - protoMin
+        - protoMax
+      properties:
+        serverId:
+          type: string
+        name:
+          type: string
+        address:
+          type: string
+        freshness:
+          $ref: "#/components/schemas/ServerFreshness"
+        lastContactAt:
+          type:
+            - integer
+            - "null"
+          format: int64
+        stale:
+          type: boolean
+        staleSince:
+          type:
+            - integer
+            - "null"
+          format: int64
+        ok:
+          type:
+            - boolean
+            - "null"
+        chainHead:
+          type:
+            - string
+            - "null"
+        opsDigest:
+          type:
+            - string
+            - "null"
+        timeHlc:
+          type:
+            - integer
+            - "null"
+          format: int64
+        protoMin:
+          type:
+            - integer
+            - "null"
+        protoMax:
+          type:
+            - integer
+            - "null"
+    AuthorityDigestSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - divergent
+        - chainHeadMatch
+        - opsDigestMatch
+        - authorityCount
+        - reportingCount
+        - distinctChainHeads
+        - distinctOpsDigests
+        - authorities
+      properties:
+        status:
+          type: string
+          enum:
+            - in_sync
+            - divergent
+            - unavailable
+        divergent:
+          type: boolean
+        chainHeadMatch:
+          type: boolean
+        opsDigestMatch:
+          type: boolean
+        authorityCount:
+          type: integer
+          minimum: 0
+        reportingCount:
+          type: integer
+          minimum: 0
+        distinctChainHeads:
+          type: array
+          items:
+            type: string
+        distinctOpsDigests:
+          type: array
+          items:
+            type: string
+        authorities:
+          type: array
+          items:
+            $ref: "#/components/schemas/AuthorityNodeDigest"
+    FleetTrafficSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - rxMbps
+        - txMbps
+        - reportedNodes
+        - totalNodes
+      properties:
+        status:
+          $ref: "#/components/schemas/TrafficStatus"
+        rxMbps:
+          type:
+            - number
+            - "null"
+        txMbps:
+          type:
+            - number
+            - "null"
+        reportedNodes:
+          type: integer
+          minimum: 0
+        totalNodes:
+          type: integer
+          minimum: 0
+        reason:
+          type: string
+    FleetSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - networkId
+        - generatedAt
+        - updatedAt
+        - staleAfterMs
+        - statusCounts
+        - coverage
+        - authorityDigest
+        - traffic
+      properties:
+        networkId:
+          type: string
+        generatedAt:
+          type: integer
+          format: int64
+        updatedAt:
+          type: integer
+          format: int64
+        staleAfterMs:
+          type: integer
+          format: int64
+        statusCounts:
+          $ref: "#/components/schemas/FleetStatusCounts"
+        coverage:
+          $ref: "#/components/schemas/FleetCoverage"
+        authorityDigest:
+          $ref: "#/components/schemas/AuthorityDigestSummary"
+        traffic:
+          $ref: "#/components/schemas/FleetTrafficSummary"
     ResourceKind:
       type: string
       description: Maps to EntityResource field `kind` (`1` ext_sub, `2` node_traffic).
