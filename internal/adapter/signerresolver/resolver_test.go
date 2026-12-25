@@ -376,6 +376,185 @@ func TestResolverPoliciesAndFailClosed(t *testing.T) {
 	if sub1 != sub2 {
 		t.Fatal("expected cached Submitter instance to be reused")
 	}
+	// res:lease-only key fails ResolveUsers with ErrMissingScope.
+	if _, err := res.ResolveUsers(context.Background(), netHex); !errors.Is(err, domain.ErrUnavailable) || !errors.Is(err, signing.ErrMissingScope) {
+		t.Fatalf("ResolveUsers on res:lease-only key: got %v, want ErrUnavailable + ErrMissingScope", err)
+	}
+}
+
+func TestResolverUsersScopesAndAdminKey(t *testing.T) {
+	rootKey := testKey(t, 61)
+	webCreateKey := testKey(t, 62)
+	combinedWebKey := testKey(t, 63)
+	adminUsersKey := testKey(t, 64)
+	authKey := testKey(t, 65)
+	kek := bytes.Repeat([]byte{0x99}, 32)
+	kekHex := hex.EncodeToString(kek)
+
+	nowMs := time.Now().UTC().UnixMilli()
+	nowHLC := hlc.New(nowMs, 0)
+
+	c := chain.New()
+	var prev chain.Hash
+	var aums [][]byte
+	addAUM := func(a *chain.AUM) chain.Hash {
+		if prev != (chain.Hash{}) {
+			a.Prev = prev[:]
+		}
+		if err := a.Sign(rootKey); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := a.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Add(raw); err != nil {
+			t.Fatal(err)
+		}
+		aums = append(aums, raw)
+		h, err := a.Hash()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prev = h
+		return h
+	}
+	keyDef := func(k meshcrypto.PrivateKey, role uint8, weight uint16, scopes ...string) *chain.KeyDef {
+		pub := k.Public()
+		return &chain.KeyDef{Type: chain.KeyTypeEd25519, Public: pub[:], Role: role, Weight: weight, Scopes: scopes}
+	}
+
+	netID := addAUM(&chain.AUM{
+		Version: 1,
+		Kind:    chain.KindGenesis,
+		Key:     keyDef(rootKey, chain.RoleRoot, 100, chain.ScopeChain),
+		Params:  &chain.Params{NetworkName: "users-resolver-net", ChainThreshold: 100},
+		Created: nowHLC.Uint64(),
+	})
+	addAUM(&chain.AUM{
+		Version: 1,
+		Kind:    chain.KindAddKey,
+		Key:     keyDef(webCreateKey, chain.RoleService, 0, "users:create"),
+		Created: nowHLC.Uint64() + 1,
+	})
+	addAUM(&chain.AUM{
+		Version: 1,
+		Kind:    chain.KindAddKey,
+		Key:     keyDef(combinedWebKey, chain.RoleService, 0, "res:lease", "users:create"),
+		Created: nowHLC.Uint64() + 2,
+	})
+	addAUM(&chain.AUM{
+		Version: 1,
+		Kind:    chain.KindAddKey,
+		Key:     keyDef(adminUsersKey, chain.RoleAdmin, 10, "users:write"),
+		Created: nowHLC.Uint64() + 3,
+	})
+
+	syncStore := sync.NewMemStore()
+	if _, err := syncStore.AddAUMsAtomic(aums); err != nil {
+		t.Fatal(err)
+	}
+	var authID [32]byte
+	authPub := authKey.Public()
+	nid, err := creds.NodeID(authPub[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(authID[:], nid)
+	authority := sync.NewAuthority(sync.AuthorityConfig{
+		NetworkID:   netID,
+		AuthorityID: authID,
+		Store:       syncStore,
+		Clock:       fixedSyncClock(nowMs),
+	})
+
+	authSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		caller := sync.Caller{Role: sync.CallerAdmin, ID: "test"}
+		var res sync.RawResult
+		switch r.URL.Path {
+		case sync.PathSyncDigest:
+			res = authority.HandleSyncDigestRawResult(caller, body)
+		case sync.PathSyncOps:
+			res = authority.HandleSyncOpsRawResult(caller, body)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/cbor")
+		w.WriteHeader(res.Status)
+		_, _ = w.Write(res.Body)
+	}))
+	authSrv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+		ClientAuth:   tls.RequireAnyClientCert,
+		Certificates: []tls.Certificate{selfSignedServerCert(t, authKey)},
+	}
+	authSrv.StartTLS()
+	t.Cleanup(authSrv.Close)
+
+	netHex := hex.EncodeToString(netID[:])
+	peers := []controlplane.AuthorityPeer{{
+		URL:     authSrv.URL,
+		SignKey: authKey.Public().String(),
+		Enabled: true,
+	}}
+	seal := func(priv meshcrypto.PrivateKey) (string, []byte) {
+		pub := priv.Public()
+		kid := chain.KeyIDOf(chain.KeyTypeEd25519, pub[:])
+		sealed, err := controlplane.SealPrivateKey(kek, rand.Reader, netID, kid, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hex.EncodeToString(kid[:]), sealed
+	}
+
+	store := &memStore{states: make(map[string]controlplane.SignerState)}
+	res := signerresolver.New(kekHex, store, nil)
+	t.Cleanup(res.Close)
+	ctx := context.Background()
+
+	// 1. users:create-only service key resolves for users, fails closed for seats.
+	wcKID, wcSealed := seal(webCreateKey)
+	_ = store.SaveSigner(ctx, controlplane.SignerState{
+		NetworkID: netHex, KeyID: wcKID, KeyRole: "service", Incarnation: 1,
+		EncryptedPrivateKey: wcSealed, AuthorityPeers: peers,
+	})
+	if _, err := res.ResolveUsers(ctx, netHex); err != nil {
+		t.Fatalf("ResolveUsers on users:create key: %v", err)
+	}
+	if _, err := res.Resolve(ctx, netHex); !errors.Is(err, domain.ErrUnavailable) || !errors.Is(err, signing.ErrMissingScope) {
+		t.Fatalf("Resolve seats on users:create-only key: got %v, want ErrUnavailable + ErrMissingScope", err)
+	}
+
+	// 2. Combined res:lease + users:create service key resolves for both and shares one Submitter.
+	cwKID, cwSealed := seal(combinedWebKey)
+	_ = store.SaveSigner(ctx, controlplane.SignerState{
+		NetworkID: netHex, KeyID: cwKID, KeyRole: "service", Incarnation: 1,
+		EncryptedPrivateKey: cwSealed, AuthorityPeers: peers,
+	})
+	seatSub, err := res.Resolve(ctx, netHex)
+	if err != nil {
+		t.Fatalf("Resolve seats on combined key: %v", err)
+	}
+	userSub, err := res.ResolveUsers(ctx, netHex)
+	if err != nil {
+		t.Fatalf("ResolveUsers on combined key: %v", err)
+	}
+	if seatSub.(*controlplane.Submitter) != userSub.(*controlplane.Submitter) {
+		t.Fatal("expected seats and users resolvers to share the same cached Submitter")
+	}
+
+	// 3. Delegated RoleAdmin users:write key resolves for users.
+	auKID, auSealed := seal(adminUsersKey)
+	_ = store.SaveSigner(ctx, controlplane.SignerState{
+		NetworkID: netHex, KeyID: auKID, KeyRole: "admin", Incarnation: 1,
+		EncryptedPrivateKey: auSealed, AuthorityPeers: peers,
+	})
+	if _, err := res.ResolveUsers(ctx, netHex); err != nil {
+		t.Fatalf("ResolveUsers on admin users:write key: %v", err)
+	}
 }
 
 type mutableClock struct {

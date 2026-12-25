@@ -22,6 +22,7 @@ import (
 	"meshvpn.local/admin-api/internal/domain/controlplane"
 	"meshvpn.local/admin-api/internal/domain/seats"
 	"meshvpn.local/admin-api/internal/domain/signing"
+	"meshvpn.local/admin-api/internal/domain/users"
 	"meshvpn.local/core/chain"
 	meshcrypto "meshvpn.local/core/crypto"
 	"meshvpn.local/core/hlc"
@@ -37,8 +38,10 @@ const (
 	// MasterKeySize is the required decoded length of the sealing master key.
 	MasterKeySize = 32
 
-	resLeaseScope = "res:lease"
-	maxChainAUMs  = 4096
+	resLeaseScope    = "res:lease"
+	usersCreateScope = "users:create"
+	usersWriteScope  = "users:write"
+	maxChainAUMs     = 4096
 )
 
 var (
@@ -301,9 +304,11 @@ func fetchChainHead(ctx context.Context, client controlplane.AuthorityClient, ne
 
 // ValidateDelegatedSigner constructs a signing.DelegatedSigner and verifies
 // that the key role matches expectedRole ("admin" or "service"), is neither
-// root nor recovery, carries no chain:* or users:write scope, and holds full
-// res:lease. Keys carrying only res:lease@own are rejected fail closed
-// because per-resource ownership is not enforced at signing time.
+// root nor recovery, carries no chain:* scope, never carries users:write on a
+// RoleService key (ADR-0041 addendum), and holds at least one supported API
+// write scope (full res:lease, users:create, or users:write for RoleAdmin).
+// Keys carrying only res:lease@own without any other supported scope are
+// rejected fail closed.
 func ValidateDelegatedSigner(
 	state *chain.State,
 	networkID, trustHead chain.Hash,
@@ -323,11 +328,14 @@ func ValidateDelegatedSigner(
 	if kd.Role != wantChainRole {
 		return nil, fmt.Errorf("%w: stored %q, chain role %d", ErrRoleMismatch, expectedRole, kd.Role)
 	}
-	if !kd.HasScope(resLeaseScope) {
+	hasSupported := kd.HasScope(resLeaseScope) ||
+		kd.HasScope(usersCreateScope) ||
+		(kd.Role == chain.RoleAdmin && kd.HasScope(usersWriteScope))
+	if !hasSupported {
 		if kd.HasScope(resLeaseScope + "@own") {
 			return nil, fmt.Errorf("%w: need full %q (res:lease@own is not supported)", signing.ErrMissingScope, resLeaseScope)
 		}
-		return nil, fmt.Errorf("%w: need %q", signing.ErrMissingScope, resLeaseScope)
+		return nil, fmt.Errorf("%w: need %q, %q, or admin %q", signing.ErrMissingScope, resLeaseScope, usersCreateScope, usersWriteScope)
 	}
 	return del, nil
 }
@@ -437,12 +445,41 @@ func isKeyExpired(notAfter uint64, now time.Time) bool {
 	return hlc.New(ms, 0).Uint64() > notAfter
 }
 
-// Resolve implements seats.SubmitterResolver. All configuration, decryption,
-// pinning, and chain-policy failures fail closed with domain.ErrUnavailable.
-// Cached entries are revalidated against the pinned authority's current chain
-// head and key expiration on every Resolve call so revoked, re-scoped, or
-// expired keys cannot remain usable.
+// Resolve implements seats.SubmitterResolver. It resolves the cached network
+// submitter and verifies that the signer holds full res:lease.
 func (r *Resolver) Resolve(ctx context.Context, networkID string) (seats.Submitter, error) {
+	sub, err := r.ResolveSubmitter(ctx, networkID)
+	if err != nil {
+		return nil, err
+	}
+	kd := sub.KeyDef()
+	if !kd.HasScope(resLeaseScope) {
+		return nil, fmt.Errorf("%w: %w: need %q", domain.ErrUnavailable, signing.ErrMissingScope, resLeaseScope)
+	}
+	return sub, nil
+}
+
+// ResolveUsers implements users.SubmitterResolver. It resolves the cached
+// network submitter and verifies that the signer holds users:create or
+// (for RoleAdmin) users:write.
+func (r *Resolver) ResolveUsers(ctx context.Context, networkID string) (users.Submitter, error) {
+	sub, err := r.ResolveSubmitter(ctx, networkID)
+	if err != nil {
+		return nil, err
+	}
+	kd := sub.KeyDef()
+	if !kd.HasScope(usersCreateScope) && !(kd.Role == chain.RoleAdmin && kd.HasScope(usersWriteScope)) {
+		return nil, fmt.Errorf("%w: %w: need %q or admin %q", domain.ErrUnavailable, signing.ErrMissingScope, usersCreateScope, usersWriteScope)
+	}
+	return sub, nil
+}
+
+// ResolveSubmitter returns the validated, cached *controlplane.Submitter for
+// networkID. All configuration, decryption, pinning, and chain-policy failures
+// fail closed with domain.ErrUnavailable. Cached entries are revalidated
+// against the pinned authority's current chain head and key expiration on every
+// call so revoked, re-scoped, or expired keys cannot remain usable.
+func (r *Resolver) ResolveSubmitter(ctx context.Context, networkID string) (*controlplane.Submitter, error) {
 	if r.store == nil {
 		return nil, domain.ErrUnavailable
 	}

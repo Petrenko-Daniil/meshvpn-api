@@ -182,4 +182,72 @@ func TestMigrationsRunAndAuditLogsAreAppendOnly(t *testing.T) {
 	if remaining.Cnt != 0 {
 		t.Fatalf("expected cascade delete of pending op, got %d remaining", remaining.Cnt)
 	}
+
+	// users, devices, and device_slot_reservations CHECK & UNIQUE constraints.
+	userID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	dev1 := "11111111111111111111111111111111"
+	dev2 := "22222222222222222222222222222222"
+	boxKey := "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+	if _, err := db.Exec(ctx,
+		`insert into users (network_id, user_id, display_name, status, cred_gen, groups_json, tags_json, revoked, creator_key, id_nonce, create_op_hash, op_hash, updated_at_ms, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		netID, userID, "alice", "active", 0, "[]", "[]", false, "", "", "", "", 1, now, now,
+	); err != nil {
+		t.Fatalf("insert valid user failed: %v", err)
+	}
+	if _, err := db.Exec(ctx,
+		`insert into users (network_id, user_id, display_name, status, cred_gen, groups_json, tags_json, revoked, creator_key, id_nonce, create_op_hash, op_hash, updated_at_ms, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		netID, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "bad-status", "deleted", 0, "[]", "[]", false, "", "", "", "", 1, now, now,
+	); err == nil {
+		t.Fatal("expected invalid user status to be rejected")
+	}
+	if _, err := db.Exec(ctx,
+		`insert into users (network_id, user_id, display_name, status, cred_gen, groups_json, tags_json, revoked, creator_key, id_nonce, create_op_hash, op_hash, updated_at_ms, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		netID, "cccccccccccccccccccccccccccccccc", "half-creator", "active", 0, "[]", "[]", false, keyID, "", "", "", 1, now, now,
+	); err == nil {
+		t.Fatal("expected unpaired creator_key without id_nonce to be rejected")
+	}
+
+	// Native device requires 64-hex box_key; manual device requires NULL box_key.
+	if _, err := db.Exec(ctx,
+		`insert into devices (network_id, device_id, user_id, kind, label, box_key, slot, slot_gen, manual, revoked, creator_key, id_nonce, op_hash, updated_at_ms, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		netID, dev1, userID, "linux", "laptop", boxKey, 0, 0, false, false, "", "", "", 1, now, now,
+	); err != nil {
+		t.Fatalf("insert valid native device failed: %v", err)
+	}
+	if _, err := db.Exec(ctx,
+		`insert into devices (network_id, device_id, user_id, kind, label, box_key, slot, slot_gen, manual, revoked, creator_key, id_nonce, op_hash, updated_at_ms, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		netID, dev2, userID, "android", "manual-phone", nil, 1, 0, true, false, "", "", "", 2, now, now,
+	); err != nil {
+		t.Fatalf("insert valid manual device failed: %v", err)
+	}
+	// Native device without box_key rejected.
+	if _, err := db.Exec(ctx,
+		`insert into devices (network_id, device_id, user_id, kind, label, box_key, slot, slot_gen, manual, revoked, creator_key, id_nonce, op_hash, updated_at_ms, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		netID, "33333333333333333333333333333333", userID, "linux", "no-key", nil, 2, 0, false, false, "", "", "", 3, now, now,
+	); err == nil {
+		t.Fatal("expected native device without box_key to be rejected")
+	}
+	// Manual device with box_key rejected.
+	if _, err := db.Exec(ctx,
+		`insert into devices (network_id, device_id, user_id, kind, label, box_key, slot, slot_gen, manual, revoked, creator_key, id_nonce, op_hash, updated_at_ms, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		netID, "44444444444444444444444444444444", userID, "linux", "manual-with-key", boxKey, 3, 0, true, false, "", "", "", 4, now, now,
+	); err == nil {
+		t.Fatal("expected manual device with box_key to be rejected")
+	}
+	// Duplicate slot for same user rejected.
+	if _, err := db.Exec(ctx,
+		`insert into devices (network_id, device_id, user_id, kind, label, box_key, slot, slot_gen, manual, revoked, creator_key, id_nonce, op_hash, updated_at_ms, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		netID, "55555555555555555555555555555555", userID, "windows", "dup-slot", boxKey, 0, 0, false, false, "", "", "", 5, now, now,
+	); err == nil {
+		t.Fatal("expected duplicate device slot for same user to be rejected")
+	}
 }

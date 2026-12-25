@@ -26,11 +26,12 @@ import (
 	meshcrypto "meshvpn.local/core/crypto"
 )
 
-// ImportSigner seals and stores a delegated res:lease Ed25519 signer key in
+// ImportSigner seals and stores a delegated Ed25519 signer key in
 // network_signers after verifying against the pinned authority's chain state
 // that the key is active, matches the declared delegated role (admin/service),
-// is neither root nor recovery, carries no chain:* or users:write scope, and
-// holds res:lease.
+// is neither root nor recovery, carries no chain:* scope, never carries
+// users:write on a service key (ADR-0041 addendum), and holds at least one
+// supported write scope (res:lease, users:create, or admin users:write).
 //
 // The raw private key seed is read only from stdin or an interactive secret
 // prompt, never from CLI flags or arguments, and is never logged.
@@ -53,7 +54,7 @@ func (*ImportSigner) Name() string { return "signer:import" }
 
 // Description returns a short description of the command.
 func (*ImportSigner) Description() string {
-	return "Import and seal a delegated res:lease signer key after verifying it against a pinned authority"
+	return "Import and seal a delegated signer key after verifying it against a pinned authority"
 }
 
 // Flags registers command-line flags for ImportSigner.
