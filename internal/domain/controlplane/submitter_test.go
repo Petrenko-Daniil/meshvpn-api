@@ -818,3 +818,113 @@ func TestLoadChainAndSyncNetworkOplog(t *testing.T) {
 		t.Fatalf("expected PendingOp committed and LastSeq=2, got seq=%d pending=%v", st.LastSeq, st.PendingOp)
 	}
 }
+
+func TestSubmitterSyncOplogCachesUnchangedState(t *testing.T) {
+	_, aums, netID, head, chainState, _, adminKey, now := newUsersChainFixture(t)
+	del, err := signing.NewDelegatedSigner(chainState, netID, head, adminKey, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netHex := hex.EncodeToString(netID[:])
+	kid := del.KeyID()
+	store := newMemSignerStore(controlplane.SignerState{
+		NetworkID:   netHex,
+		KeyID:       hex.EncodeToString(kid[:]),
+		KeyRole:     "admin",
+		Incarnation: 1,
+	})
+	authStore := sync.NewMemStore()
+	if _, err := authStore.AddAUMsAtomic(aums); err != nil {
+		t.Fatal(err)
+	}
+	auth := sync.NewAuthority(sync.AuthorityConfig{
+		NetworkID:   netID,
+		AuthorityID: [32]byte{0x02},
+		Store:       authStore,
+		Clock:       fixedClock(now.Physical()),
+	})
+	caller := sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(kid[:])}
+
+	var digestCalls, opsCalls int
+	client := &fakeAuthorityClient{
+		submitFn: func(req *sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
+			return auth.SubmitOp(caller, req)
+		},
+		digestFn: func(req *sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) {
+			digestCalls++
+			return auth.SyncDigest(caller, req)
+		},
+		opsFn: func(req *sync.SyncOpsRequest) (*sync.SyncOpsResponse, error) {
+			opsCalls++
+			return auth.SyncOps(caller, req)
+		},
+	}
+
+	signer, err := controlplane.NewSigner(del, 0, oplog.Hash{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := controlplane.NewSubmitter(signer, store, client, fixedDomainClock{t: time.Unix(1_700_000_000, 0).UTC()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	name1 := "alice"
+	if _, _, err := sub.SubmitUserPut(ctx, controlplane.UserPut{
+		UserID:      bytes.Repeat([]byte{0x71}, 16),
+		DisplayName: &name1,
+		Status:      controlplane.UserStatusActive,
+		Time:        now.Uint64() + 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	snap1, err := sub.SyncOplogWithWatermark(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wm1, err := controlplane.ComputeWatermark(netID, snap1.ChainHead, snap1.Set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opsCalls != 2 {
+		t.Fatalf("cold SyncOplog opsCalls=%d, want 2 (chain+ops)", opsCalls)
+	}
+
+	// Second sync with unchanged summary hits snapshot cache (0 SyncOps, 1 SyncDigest).
+	digestCalls, opsCalls = 0, 0
+	snap2, err := sub.SyncOplogWithWatermark(ctx, &wm1)
+	if err != nil {
+		t.Fatalf("cached SyncOplogWithWatermark: %v", err)
+	}
+	if digestCalls != 1 || opsCalls != 0 {
+		t.Fatalf("cached hit counts: digest=%d ops=%d, want 1 and 0", digestCalls, opsCalls)
+	}
+	if snap2.OpCount != 1 {
+		t.Fatalf("cached OpCount=%d, want 1", snap2.OpCount)
+	}
+
+	// New op with unchanged ChainHead reuses cached chain (1 DigestSummary + 1 oplog SyncOps).
+	name2 := "bob"
+	if _, _, err := sub.SubmitUserPut(ctx, controlplane.UserPut{
+		UserID:      bytes.Repeat([]byte{0x72}, 16),
+		DisplayName: &name2,
+		Status:      controlplane.UserStatusActive,
+		Time:        now.Uint64() + 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	digestCalls, opsCalls = 0, 0
+	snap3, err := sub.SyncOplogWithWatermark(ctx, &wm1)
+	if err != nil {
+		t.Fatalf("incremental SyncOplogWithWatermark: %v", err)
+	}
+	if digestCalls != 1 || opsCalls != 1 {
+		t.Fatalf("unchanged chainHead counts: digest=%d ops=%d, want 1 and 1", digestCalls, opsCalls)
+	}
+	if snap3.OpCount != 2 {
+		t.Fatalf("new OpCount=%d, want 2", snap3.OpCount)
+	}
+}
