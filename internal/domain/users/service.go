@@ -735,7 +735,7 @@ func (s *Service) CreateDevice(ctx context.Context, sub *authz.Subject, networkI
 
 	resp, opHash, err := submitter.SubmitDevicePut(ctx, put)
 	if err != nil {
-		if shouldReleaseSlotReservation(err, opHash) {
+		if shouldReleaseSlotReservation(opHash) {
 			_ = s.store.ReleaseDeviceSlotReservation(context.WithoutCancel(ctx), networkID, deviceIDHex)
 		}
 		_ = s.appendAudit(ctx, sub, networkID, "device.created", audit.OutcomeFailure, "device", deviceIDHex, remoteIP, map[string]any{
@@ -905,16 +905,27 @@ func (s *Service) confirmProjection(ctx context.Context, networkID string, submi
 		return proj, nil
 	}
 	if !errors.Is(err, ErrStaleProjection) {
-		return nil, fmt.Errorf("%w: %w", ErrOutcomeUnconfirmed, err)
+		return nil, unconfirmed(err)
 	}
 	// ApplyProjection lost a DB watermark race or refused an unrevoke; perform a
 	// fresh authority sync without applying to DB and evaluate our op there.
 	freshProj, syncErr := s.syncFreshProjection(ctx, networkID, submitter)
 	if syncErr != nil {
-		return nil, fmt.Errorf("%w: %w", ErrOutcomeUnconfirmed, syncErr)
+		return nil, unconfirmed(syncErr)
 	}
 	s.advanceHLC(freshProj.MaxHLC)
 	return freshProj, nil
+}
+
+// unconfirmed hides domain sentinels carried by cause, so that an accepted op is
+// never reported as 404, 409 or 422. Context errors stay visible to callers.
+func unconfirmed(cause error) error {
+	for _, ctxErr := range []error{context.Canceled, context.DeadlineExceeded} {
+		if errors.Is(cause, ctxErr) {
+			return fmt.Errorf("%w: %w", ErrOutcomeUnconfirmed, ctxErr)
+		}
+	}
+	return fmt.Errorf("%w: %v", ErrOutcomeUnconfirmed, cause) //nolint:errorlint // wrapping would expose cause sentinels
 }
 
 func (s *Service) syncFreshProjection(ctx context.Context, networkID string, submitter Submitter) (*Projection, error) {
@@ -1349,11 +1360,10 @@ func decodeLowerHex(s string, minBytes, maxBytes int, field string) ([]byte, err
 	return b, nil
 }
 
-func shouldReleaseSlotReservation(err error, opHash oplog.Hash) bool {
-	if opHash != (oplog.Hash{}) {
-		return false
-	}
-	return !errors.Is(err, controlplane.ErrAmbiguousSubmit)
+// shouldReleaseSlotReservation: a zero hash means our op was never reserved for
+// delivery, even when the error is about another instance's ambiguous op.
+func shouldReleaseSlotReservation(opHash oplog.Hash) bool {
+	return opHash == (oplog.Hash{})
 }
 
 func mapSubmitError(err error) error {

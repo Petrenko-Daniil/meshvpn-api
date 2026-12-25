@@ -1443,3 +1443,82 @@ func TestSubmitterSyncOplogCachesUnchangedState(t *testing.T) {
 		t.Fatalf("new OpCount=%d, want 2", snap3.OpCount)
 	}
 }
+
+// faultySignerStore persists reservations but reports an error, or lets another
+// instance finish the op just before it is cleared.
+type faultySignerStore struct {
+	*memSignerStore
+	reserveErr  error
+	beforeClear func(networkID string, incarnation, seq uint64, opHash string)
+}
+
+func (f *faultySignerStore) ReservePendingOp(ctx context.Context, networkID string, incarnation, lastSeq uint64, pending controlplane.PendingOp) error {
+	if err := f.memSignerStore.ReservePendingOp(ctx, networkID, incarnation, lastSeq, pending); err != nil {
+		return err
+	}
+	return f.reserveErr
+}
+
+func (f *faultySignerStore) ClearPendingOp(ctx context.Context, networkID string, incarnation, seq uint64, opHash string, at time.Time) error {
+	if f.beforeClear != nil {
+		f.beforeClear(networkID, incarnation, seq, opHash)
+	}
+	return f.memSignerStore.ClearPendingOp(ctx, networkID, incarnation, seq, opHash, at)
+}
+
+func TestSubmitterAmbiguousReserveAndCommittedBeforeClear(t *testing.T) {
+	_, _, netID, head, chainState, _, adminKey, now := newUsersChainFixture(t)
+	del, err := signing.NewDelegatedSigner(chainState, netID, head, adminKey, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netHex := hex.EncodeToString(netID[:])
+	kid := del.KeyID()
+	clk := fixedDomainClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	ctx := context.Background()
+	name := "alice"
+
+	newSub := func(t *testing.T, store *faultySignerStore, client *fakeAuthorityClient) *controlplane.Submitter {
+		t.Helper()
+		signer, err := controlplane.NewSigner(del, 0, oplog.Hash{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub, err := controlplane.NewSubmitter(signer, store, client, clk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sub
+	}
+	newStore := func() *faultySignerStore {
+		return &faultySignerStore{memSignerStore: newMemSignerStore(controlplane.SignerState{
+			NetworkID: netHex, KeyID: hex.EncodeToString(kid[:]), KeyRole: "admin", Incarnation: 1,
+		})}
+	}
+	put := controlplane.UserPut{UserID: bytes.Repeat([]byte{0x01}, 16), DisplayName: &name, Status: controlplane.UserStatusActive, Time: now.Uint64() + 1}
+
+	t.Run("reserve error after persist keeps the op hash", func(t *testing.T) {
+		store := newStore()
+		store.reserveErr = errors.New("connection lost")
+		_, h, err := newSub(t, store, &fakeAuthorityClient{}).SubmitUserPut(ctx, put)
+		if !errors.Is(err, controlplane.ErrAmbiguousSubmit) || h == (oplog.Hash{}) {
+			t.Fatalf("got hash=%x err=%v, want non-zero hash and ErrAmbiguousSubmit", h, err)
+		}
+	})
+
+	t.Run("committed by another instance is not reported rejected", func(t *testing.T) {
+		store := newStore()
+		store.beforeClear = func(id string, incarnation, seq uint64, opHash string) {
+			if err := store.CommitPendingOp(ctx, id, incarnation, seq, opHash, clk.t); err != nil {
+				t.Error(err)
+			}
+		}
+		client := &fakeAuthorityClient{submitFn: func(*sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
+			return &sync.SubmitOpResponse{Version: sync.ProtocolVersion, Status: sync.SubmitRejected}, nil
+		}}
+		resp, _, err := newSub(t, store, client).SubmitUserPut(ctx, put)
+		if err != nil || resp == nil || resp.Status != sync.SubmitDuplicate {
+			t.Fatalf("got resp=%+v err=%v, want duplicate", resp, err)
+		}
+	})
+}

@@ -302,7 +302,16 @@ func (s *Submitter) signReserveAndSubmit(
 		if err == nil {
 			return s.submitAndReconcile(ctx, netID, netHex, pending)
 		}
-		if (!errors.Is(err, ErrPendingOpExists) && !errors.Is(err, ErrChainConflict)) || attempt+1 >= maxReserveAttempts {
+		if !errors.Is(err, ErrPendingOpExists) && !errors.Is(err, ErrChainConflict) {
+			// The write may have persisted even though it reported an error. A
+			// non-zero hash tells the caller that this op can still be delivered.
+			cur, gErr := s.store.GetSigner(context.WithoutCancel(ctx), netHex)
+			if gErr != nil || (cur.PendingOp != nil && cur.PendingOp.OpHash == pending.OpHash) {
+				return nil, h, fmt.Errorf("%w: %w", ErrAmbiguousSubmit, err)
+			}
+			return nil, oplog.Hash{}, err
+		}
+		if attempt+1 >= maxReserveAttempts {
 			return nil, oplog.Hash{}, err
 		}
 		// Another instance sharing SignerStore may have reserved, committed, or
@@ -361,7 +370,7 @@ func (s *Submitter) submitAndReconcile(ctx context.Context, netID [32]byte, netH
 		}
 		if err := s.store.CommitPendingOp(context.WithoutCancel(ctx), netHex, pending.Incarnation, pending.Seq, pending.OpHash, now); err != nil {
 			if errors.Is(err, ErrChainConflict) {
-				if cur, gErr := s.store.GetSigner(ctx, netHex); gErr == nil && s.isPendingOpCommitted(ctx, netID, cur, pending, h) {
+				if cur, gErr := s.store.GetSigner(ctx, netHex); gErr == nil && s.pendingOpFate(ctx, netID, cur, pending, h) == opCommitted {
 					return resp, h, nil
 				}
 				return resp, h, fmt.Errorf("%w: %s", ErrAmbiguousSubmit, err.Error())
@@ -374,8 +383,18 @@ func (s *Submitter) submitAndReconcile(ctx context.Context, netID [32]byte, netH
 	case sync.SubmitRejected:
 		if err := s.store.ClearPendingOp(context.WithoutCancel(ctx), netHex, pending.Incarnation, pending.Seq, pending.OpHash, now); err != nil {
 			if errors.Is(err, ErrChainConflict) {
-				if cur, gErr := s.store.GetSigner(ctx, netHex); gErr == nil && isPendingOpCleared(cur, pending) {
+				cur, gErr := s.store.GetSigner(context.WithoutCancel(ctx), netHex)
+				if gErr != nil {
+					return nil, h, fmt.Errorf("%w: %w", ErrAmbiguousSubmit, gErr)
+				}
+				switch s.pendingOpFate(ctx, netID, cur, pending, h) {
+				case opNotCommitted:
 					return resp, h, nil
+				case opCommitted:
+					// Another instance got this op accepted: report it as such.
+					return &sync.SubmitOpResponse{Status: sync.SubmitDuplicate, OpHash: bytes.Clone(h[:])}, h, nil
+				default:
+					return nil, h, fmt.Errorf("%w: %s", ErrAmbiguousSubmit, err.Error())
 				}
 			}
 			return resp, h, err
@@ -394,51 +413,64 @@ func (s *Submitter) waitForRetry(ctx context.Context, attempt int) error {
 	return domain.SleepContext(ctx, delay)
 }
 
-func (s *Submitter) isPendingOpCommitted(ctx context.Context, netID [32]byte, st SignerState, pending PendingOp, h oplog.Hash) bool {
+type opFate int
+
+const (
+	opFateUnknown opFate = iota
+	opCommitted
+	opNotCommitted
+)
+
+// pendingOpFate reports what happened to a pending op that another instance may
+// have committed or cleared. Only the op hash proves either answer.
+func (s *Submitter) pendingOpFate(ctx context.Context, netID [32]byte, st SignerState, pending PendingOp, h oplog.Hash) opFate {
 	if st.Incarnation != pending.Incarnation {
-		return false
+		return opFateUnknown
 	}
-	if st.PendingOp != nil && st.PendingOp.Incarnation == pending.Incarnation && st.PendingOp.Seq <= pending.Seq {
-		return false
+	if st.PendingOp != nil && st.PendingOp.OpHash == pending.OpHash {
+		return opFateUnknown // still reserved, outcome open
 	}
-	if st.LastSeq == pending.Seq {
-		return st.PrevOpHash == pending.OpHash
+	switch {
+	case st.LastSeq < pending.Seq:
+		return opNotCommitted // cleared without taking its sequence number
+	case st.LastSeq == pending.Seq:
+		if st.PrevOpHash == pending.OpHash {
+			return opCommitted
+		}
+		return opNotCommitted // another op took this sequence number
 	}
-	if st.LastSeq > pending.Seq {
-		return s.authorityHasOp(ctx, netID, h)
+	found, known := s.authorityHasOp(ctx, netID, h)
+	switch {
+	case !known:
+		return opFateUnknown
+	case found:
+		return opCommitted
+	default:
+		return opNotCommitted
 	}
-	return false
 }
 
-func (s *Submitter) authorityHasOp(ctx context.Context, netID [32]byte, h oplog.Hash) bool {
+// authorityHasOp asks the authority for h. known is false when the question
+// could not be answered.
+func (s *Submitter) authorityHasOp(ctx context.Context, netID [32]byte, h oplog.Hash) (found, known bool) {
 	resp, err := s.client.SyncOps(ctx, &sync.SyncOpsRequest{
 		Version:   sync.ProtocolVersion,
 		NetworkID: bytes.Clone(netID[:]),
 		OpIDs:     [][]byte{bytes.Clone(h[:])},
 	})
-	if err != nil || resp == nil || len(resp.MissingIDs) > 0 {
-		return false
+	if err != nil || resp == nil {
+		return false, false
 	}
 	for _, raw := range resp.Ops {
 		op, decErr := oplog.Decode(raw)
 		if decErr != nil {
 			continue
 		}
-		got, hashErr := op.Hash()
-		if hashErr == nil && got == h {
-			return true
+		if got, hashErr := op.Hash(); hashErr == nil && got == h {
+			return true, true
 		}
 	}
-	return false
-}
-
-func isPendingOpCleared(st SignerState, pending PendingOp) bool {
-	if st.Incarnation != pending.Incarnation || st.PendingOp == nil {
-		return true
-	}
-	return st.PendingOp.Incarnation != pending.Incarnation ||
-		st.PendingOp.Seq != pending.Seq ||
-		st.PendingOp.OpHash != pending.OpHash
+	return false, len(resp.MissingIDs) > 0
 }
 
 func parseChainHead(lastSeq uint64, prevHex string) (oplog.Hash, error) {

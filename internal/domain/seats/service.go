@@ -225,7 +225,7 @@ func (s *Service) IssueSeat(ctx context.Context, sub *authz.Subject, networkID, 
 
 	resp, opHash, err := submitter.SubmitSeatLeasePut(ctx, put)
 	if err != nil {
-		if shouldReleaseReservation(err, opHash) {
+		if shouldReleaseReservation(opHash) {
 			_ = s.store.ReleaseSeatReservation(context.WithoutCancel(ctx), networkID, resourceID, seatID)
 		}
 		_ = s.appendAudit(ctx, sub, networkID, "seat.issued", audit.OutcomeFailure, resourceID, remoteIP, map[string]any{
@@ -335,7 +335,7 @@ func (s *Service) RevokeSeat(ctx context.Context, sub *authz.Subject, networkID,
 
 	resp, opHash, err := submitter.SubmitSeatLeaseTombstone(ctx, tombstone)
 	if err != nil {
-		if shouldReleaseReservation(err, opHash) {
+		if shouldReleaseReservation(opHash) {
 			_ = s.store.ReleaseSeatReservation(context.WithoutCancel(ctx), networkID, resourceID, seatID)
 		}
 		_ = s.appendAudit(ctx, sub, networkID, "seat.revoked", audit.OutcomeFailure, seatID, remoteIP, map[string]any{
@@ -491,11 +491,8 @@ func decodeLowerHex(s string, minBytes, maxBytes int, field string) ([]byte, err
 // before signing/reserving a PendingOp, so releasing the seat reservation
 // cannot allow another caller to sign a conflicting lease for the same
 // (seat_idx, lease_epoch) while a PendingOp may exist.
-func shouldReleaseReservation(err error, opHash oplog.Hash) bool {
-	if opHash != (oplog.Hash{}) {
-		return false
-	}
-	return !errors.Is(err, controlplane.ErrAmbiguousSubmit)
+func shouldReleaseReservation(opHash oplog.Hash) bool {
+	return opHash == (oplog.Hash{})
 }
 
 func mapSubmitError(err error) error {
