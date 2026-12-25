@@ -349,6 +349,22 @@ func EvaluateProjection(snap *controlplane.OplogSnapshot, now time.Time) (*Proje
 		}
 	}
 
+	// Populate active device counts for projected active users.
+	activeDeviceCounts := make(map[string]int, len(proj.Devices))
+	for _, d := range proj.Devices {
+		if !d.Revoked {
+			activeDeviceCounts[d.UserID]++
+		}
+	}
+	for i := range proj.Users {
+		cnt := activeDeviceCounts[proj.Users[i].ID]
+		proj.Users[i].DeviceCount = cnt
+		if u, ok := proj.usersByID[proj.Users[i].ID]; ok {
+			u.DeviceCount = cnt
+			proj.usersByID[proj.Users[i].ID] = u
+		}
+	}
+
 	return proj, nil
 }
 

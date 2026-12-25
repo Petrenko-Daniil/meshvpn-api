@@ -312,7 +312,7 @@ func TestUsersAndDevicesServiceKeyUsersCreateEndToEnd(t *testing.T) {
 	if err := json.Unmarshal([]byte(createResp.Body), &created); err != nil {
 		t.Fatalf("decode created user: %v", err)
 	}
-	if created.Status != users.UserStatusActive || created.Revoked || len(created.Tags) != 2 || created.Tags[0] != "env:test" {
+	if created.Status != users.UserStatusActive || created.Revoked || created.DeviceCount != 0 || len(created.Tags) != 2 || created.Tags[0] != "env:test" {
 		t.Fatalf("unexpected created user: %+v", created)
 	}
 
@@ -399,6 +399,20 @@ func TestUsersAndDevicesServiceKeyUsersCreateEndToEnd(t *testing.T) {
 	var devList users.DeviceListResponse
 	if err := json.Unmarshal([]byte(devListResp.Body), &devList); err != nil || len(devList.Items) != 2 {
 		t.Fatalf("expected 2 devices, got %+v err=%v", devList, err)
+	}
+	userAfterDevsResp := client.WithHeader("Authorization", authHeader).
+		Get("/api/v1/networks/" + h.netIDHex + "/users/" + created.ID)
+	userAfterDevsResp.AssertStatus(http.StatusOK)
+	var userAfterDevs users.User
+	if err := json.Unmarshal([]byte(userAfterDevsResp.Body), &userAfterDevs); err != nil || userAfterDevs.DeviceCount != 2 {
+		t.Fatalf("expected deviceCount=2 on GET /users/{id}, got %+v err=%v", userAfterDevs, err)
+	}
+	listAfterDevsResp := client.WithHeader("Authorization", authHeader).
+		Get("/api/v1/networks/" + h.netIDHex + "/users")
+	listAfterDevsResp.AssertStatus(http.StatusOK)
+	var listAfterDevs users.UserListResponse
+	if err := json.Unmarshal([]byte(listAfterDevsResp.Body), &listAfterDevs); err != nil || len(listAfterDevs.Items) != 1 || listAfterDevs.Items[0].DeviceCount != 2 {
+		t.Fatalf("expected deviceCount=2 on GET /users, got %+v err=%v", listAfterDevs, err)
 	}
 	_, cst = h.compileState(t)
 	if len(cst.Devices) != 2 {
@@ -539,6 +553,13 @@ func TestUsersAndDevicesDelegatedAdminKeyFullLifecycleEndToEnd(t *testing.T) {
 	client.WithHeader("Authorization", authHeader).
 		Delete("/api/v1/networks/" + h.netIDHex + "/devices/" + d0.ID).
 		AssertStatus(http.StatusNoContent)
+	afterRevoke0Resp := client.WithHeader("Authorization", authHeader).
+		Get("/api/v1/networks/" + h.netIDHex + "/users/" + u.ID)
+	afterRevoke0Resp.AssertStatus(http.StatusOK)
+	var afterRevoke0 users.User
+	if err := json.Unmarshal([]byte(afterRevoke0Resp.Body), &afterRevoke0); err != nil || afterRevoke0.DeviceCount != 1 {
+		t.Fatalf("expected deviceCount=1 after revoking d0, got %+v err=%v", afterRevoke0, err)
+	}
 	// Repeated revoke returns 409 conflict.
 	client.WithHeader("Authorization", authHeader).
 		Delete("/api/v1/networks/" + h.netIDHex + "/devices/" + d0.ID).
@@ -548,6 +569,13 @@ func TestUsersAndDevicesDelegatedAdminKeyFullLifecycleEndToEnd(t *testing.T) {
 	client.WithHeader("Authorization", authHeader).
 		DeleteJSON("/api/v1/networks/"+h.netIDHex+"/devices/"+d1.ID, map[string]any{"mode": "tombstone"}).
 		AssertStatus(http.StatusNoContent)
+	afterTomb1Resp := client.WithHeader("Authorization", authHeader).
+		Get("/api/v1/networks/" + h.netIDHex + "/users/" + u.ID)
+	afterTomb1Resp.AssertStatus(http.StatusOK)
+	var afterTomb1 users.User
+	if err := json.Unmarshal([]byte(afterTomb1Resp.Body), &afterTomb1); err != nil || afterTomb1.DeviceCount != 0 {
+		t.Fatalf("expected deviceCount=0 after tombstoning d1, got %+v err=%v", afterTomb1, err)
+	}
 
 	// Tombstone of user.
 	client.WithHeader("Authorization", authHeader).

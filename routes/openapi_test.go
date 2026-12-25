@@ -144,8 +144,8 @@ func stripYAMLComment(s string) string {
 // unregistered; a route appearing here is removed, and a documented operation
 // missing from both sets fails the test.
 var documentedNotRegistered = map[string]string{
-	"POST /api/v1/networks/{networkId}/servers":              "servers write not wired yet",
-	"DELETE /api/v1/networks/{networkId}/servers/{serverId}": "servers write not wired yet",
+	"POST /api/v1/networks/{networkId}/servers":              "blocked by ADR-0041 section 4 (nodes:write excluded from hosted web key pending lead decision)",
+	"DELETE /api/v1/networks/{networkId}/servers/{serverId}": "blocked by ADR-0041 section 4 (nodes:write/nodes:revoke excluded from hosted web key pending lead decision)",
 }
 
 // registeredOperations boots the application with the production route set and

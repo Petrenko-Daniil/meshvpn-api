@@ -479,7 +479,10 @@ paths:
       summary: Register a server node in a network.
       description: >-
         Requires permission `servers:create`. Corresponds to an EntityNode Put
-        operation (`nodes:write` oplog scope).
+        operation (`nodes:write` oplog scope). Currently NOT registered:
+        `nodes:write` is excluded from the hosted web server key (ADR-0041
+        section 4; ADR-0034 section 4) and omitted pending a project-lead
+        decision. Use `meshctl node add` instead.
       parameters:
         - $ref: "#/components/parameters/NetworkId"
       requestBody:
@@ -532,7 +535,10 @@ paths:
       description: >-
         Requires permission `servers:revoke`. Corresponds to an EntityNode
         Revoke (`nodes:revoke` oplog scope) or Tombstone (`nodes:write` oplog
-        scope) operation.
+        scope) operation. Currently NOT registered: `nodes:write` and
+        `nodes:revoke` are excluded from the hosted web server key (ADR-0041
+        section 4; ADR-0034 section 4) and omitted pending a project-lead
+        decision. Use `meshctl node revoke` instead.
       parameters:
         - $ref: "#/components/parameters/NetworkId"
         - $ref: "#/components/parameters/ServerId"
@@ -1008,6 +1014,7 @@ components:
         - credGen
         - groups
         - tags
+        - deviceCount
         - revoked
         - updatedAt
       properties:
@@ -1046,6 +1053,10 @@ components:
           description: Sorted user tags.
           items:
             type: string
+        deviceCount:
+          type: integer
+          minimum: 0
+          description: Count of non-revoked projected devices registered to this user.
         revoked:
           type: boolean
           description: Whether the user has been tombstoned in the oplog.

@@ -37,6 +37,7 @@ type userRow struct {
 	CredGraceSec *int64    `db:"cred_grace_sec"`
 	GroupsJSON   string    `db:"groups_json"`
 	TagsJSON     string    `db:"tags_json"`
+	DeviceCount  int       `db:"device_count"`
 	Revoked      bool      `db:"revoked"`
 	CreatorKey   string    `db:"creator_key"`
 	IDNonce      string    `db:"id_nonce"`
@@ -52,6 +53,8 @@ const userSelectColumns = `
 	groups_json, tags_json, revoked, creator_key, id_nonce,
 	create_op_hash, op_hash, op_time, updated_at_ms, created_at
 `
+
+const userDeviceCountExpr = `, (select count(*) from devices d where d.network_id = users.network_id and d.user_id = users.user_id and d.revoked = ?) as device_count`
 
 func toDomainUser(r userRow) (users.User, error) {
 	groups := []string{}
@@ -74,6 +77,7 @@ func toDomainUser(r userRow) (users.User, error) {
 		CredGraceSec: r.CredGraceSec,
 		Groups:       groups,
 		Tags:         tags,
+		DeviceCount:  max(r.DeviceCount, 0),
 		Revoked:      r.Revoked,
 		UpdatedAt:    r.UpdatedAtMs,
 		CreatorKey:   r.CreatorKey,
@@ -92,13 +96,13 @@ func (UsersStore) ListUsers(ctx context.Context, networkID, statusFilter string)
 	)
 	if statusFilter != "" {
 		rows, err = db.Select[userRow](ctx,
-			"select "+userSelectColumns+" from users where network_id = ? and status = ? order by user_id asc",
-			networkID, statusFilter,
+			"select "+userSelectColumns+userDeviceCountExpr+" from users where network_id = ? and status = ? order by user_id asc",
+			false, networkID, statusFilter,
 		)
 	} else {
 		rows, err = db.Select[userRow](ctx,
-			"select "+userSelectColumns+" from users where network_id = ? order by user_id asc",
-			networkID,
+			"select "+userSelectColumns+userDeviceCountExpr+" from users where network_id = ? order by user_id asc",
+			false, networkID,
 		)
 	}
 	if err != nil {
@@ -118,8 +122,8 @@ func (UsersStore) ListUsers(ctx context.Context, networkID, statusFilter string)
 // GetUser loads a single projected user in networkID.
 func (UsersStore) GetUser(ctx context.Context, networkID, userID string) (users.User, error) {
 	row, err := db.SelectOne[userRow](ctx,
-		"select "+userSelectColumns+" from users where network_id = ? and user_id = ?",
-		networkID, userID,
+		"select "+userSelectColumns+userDeviceCountExpr+" from users where network_id = ? and user_id = ?",
+		false, networkID, userID,
 	)
 	if err != nil {
 		return users.User{}, mapDBError(err)

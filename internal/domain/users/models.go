@@ -41,6 +41,7 @@ type User struct {
 	CredGraceSec *int64   `json:"credGraceSec"`
 	Groups       []string `json:"groups"`
 	Tags         []string `json:"tags"`
+	DeviceCount  int      `json:"deviceCount"`
 	Revoked      bool     `json:"revoked"`
 	UpdatedAt    int64    `json:"updatedAt"`
 
