@@ -66,4 +66,26 @@ func TestCrossOriginResponsesNeverAllowCredentials(t *testing.T) {
 			t.Fatalf("Access-Control-Allow-Credentials = %q", got)
 		}
 	}
+
+	// GET /up allows non-credentialed cross-origin health checks from the SPA.
+	upRes := other.Get("/up").AssertStatus(http.StatusOK)
+	if got := upRes.Header.Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("GET /up Access-Control-Allow-Origin = %q, want *", got)
+	}
+	if got := upRes.Header.Get("Access-Control-Allow-Credentials"); got != "" {
+		t.Fatalf("GET /up Access-Control-Allow-Credentials = %q, want empty", got)
+	}
+
+	// With ACCESS_PATH_PREFIX, unprefixed /up still returns plain 404 without CORS headers.
+	prefixed := newDeviceClient(t, map[string]string{"ACCESS_PATH_PREFIX": "/q7f3k9"})
+	unprefixedUp := prefixed.NewBrowser().WithHeader("Origin", "https://ui.example.com").Get("/up")
+	unprefixedUp.AssertStatus(http.StatusNotFound)
+	if got := unprefixedUp.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("unprefixed /up leaked Access-Control-Allow-Origin = %q", got)
+	}
+	prefixedUp := prefixed.NewBrowser().WithHeader("Origin", "https://ui.example.com").Get("/q7f3k9/up")
+	prefixedUp.AssertStatus(http.StatusOK)
+	if got := prefixedUp.Header.Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("prefixed /up Access-Control-Allow-Origin = %q, want *", got)
+	}
 }

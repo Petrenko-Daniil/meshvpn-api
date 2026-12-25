@@ -34,6 +34,9 @@ var (
 
 // OplogSnapshot holds a cryptographically verified trust chain and decoded op
 // set synced from an authority for a single network.
+//
+// Chain and Set may be shared with the Submitter cache and between callers:
+// treat both as read-only.
 type OplogSnapshot struct {
 	NetworkID chain.Hash
 	Chain     *chain.Chain
@@ -576,8 +579,24 @@ func SyncNetworkOplogWithWatermark(
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrOplogSyncFailed, err)
 	}
+	summaryHead, opsDigest, opCount, frontiers, err := collectDigestSummary(ctx, client, networkID)
+	if err != nil {
+		return nil, err
+	}
+	if summaryHead != head {
+		return nil, fmt.Errorf("%w: chain head changed during oplog sync", ErrOplogSyncFailed)
+	}
+	snap, _, err := fetchSnapshotFromSummary(ctx, client, networkID, c, head, opsDigest, opCount, frontiers, minWatermark)
+	return snap, err
+}
 
+func collectDigestSummary(
+	ctx context.Context,
+	client AuthorityClient,
+	networkID chain.Hash,
+) (chain.Hash, []byte, uint64, []sync.AuthorFrontier, error) {
 	var (
+		head        chain.Hash
 		frontiers   []sync.AuthorFrontier
 		seenAuthors = make(map[authorInc]struct{})
 		opsDigest   []byte
@@ -593,32 +612,34 @@ func SyncNetworkOplogWithWatermark(
 			Cursor:    digCursor,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("%w: sync digest: %w", ErrOplogSyncFailed, err)
+			return chain.Hash{}, nil, 0, nil, fmt.Errorf("%w: sync digest: %w", ErrOplogSyncFailed, err)
 		}
 		if dig == nil || len(dig.ChainHead) != len(head) {
-			return nil, fmt.Errorf("%w: missing or invalid chain head", ErrOplogSyncFailed)
+			return chain.Hash{}, nil, 0, nil, fmt.Errorf("%w: missing or invalid chain head", ErrOplogSyncFailed)
 		}
 		var respHead chain.Hash
 		copy(respHead[:], dig.ChainHead)
-		if respHead != head {
-			return nil, fmt.Errorf("%w: chain head changed during oplog sync", ErrOplogSyncFailed)
+		if page == 0 {
+			head = respHead
+		} else if respHead != head {
+			return chain.Hash{}, nil, 0, nil, fmt.Errorf("%w: chain head changed during oplog sync", ErrOplogSyncFailed)
 		}
 		if len(dig.OpsDigest) != crypto.HashSize {
-			return nil, fmt.Errorf("%w: missing or invalid ops digest", ErrOplogSyncFailed)
+			return chain.Hash{}, nil, 0, nil, fmt.Errorf("%w: missing or invalid ops digest", ErrOplogSyncFailed)
 		}
 		if page == 0 {
 			opsDigest = bytes.Clone(dig.OpsDigest)
 			opCount = dig.OpCount
 		} else if !bytes.Equal(opsDigest, dig.OpsDigest) || opCount != dig.OpCount {
-			return nil, fmt.Errorf("%w: ops digest or count changed during oplog sync", ErrOplogSyncFailed)
+			return chain.Hash{}, nil, 0, nil, fmt.Errorf("%w: ops digest or count changed during oplog sync", ErrOplogSyncFailed)
 		}
 		for _, f := range dig.Authors {
 			ai, err := authorIncFromFrontier(f)
 			if err != nil {
-				return nil, err
+				return chain.Hash{}, nil, 0, nil, err
 			}
 			if _, dup := seenAuthors[ai]; dup {
-				return nil, fmt.Errorf("%w: duplicate author frontier %x incarnation %d", ErrOplogSyncFailed, ai.key, ai.inc)
+				return chain.Hash{}, nil, 0, nil, fmt.Errorf("%w: duplicate author frontier %x incarnation %d", ErrOplogSyncFailed, ai.key, ai.inc)
 			}
 			seenAuthors[ai] = struct{}{}
 			frontiers = append(frontiers, cloneFrontier(f))
@@ -627,16 +648,16 @@ func SyncNetworkOplogWithWatermark(
 			break
 		}
 		if bytes.Equal(digCursor, dig.NextCursor) {
-			return nil, fmt.Errorf("%w: stalled sync digest cursor", ErrOplogSyncFailed)
+			return chain.Hash{}, nil, 0, nil, fmt.Errorf("%w: stalled sync digest cursor", ErrOplogSyncFailed)
 		}
 		key := string(dig.NextCursor)
 		if _, dup := seenDigCur[key]; dup {
-			return nil, fmt.Errorf("%w: cyclic sync digest cursor", ErrOplogSyncFailed)
+			return chain.Hash{}, nil, 0, nil, fmt.Errorf("%w: cyclic sync digest cursor", ErrOplogSyncFailed)
 		}
 		seenDigCur[key] = struct{}{}
 		digCursor = bytes.Clone(dig.NextCursor)
 		if page == maxSyncPages-1 {
-			return nil, fmt.Errorf("%w: sync digest exceeded page limit", ErrOplogSyncFailed)
+			return chain.Hash{}, nil, 0, nil, fmt.Errorf("%w: sync digest exceeded page limit", ErrOplogSyncFailed)
 		}
 	}
 
@@ -647,9 +668,22 @@ func SyncNetworkOplogWithWatermark(
 		}
 		return cmp.Compare(a.Incarnation, b.Incarnation)
 	})
+	return head, opsDigest, opCount, frontiers, nil
+}
 
+func fetchSnapshotFromSummary(
+	ctx context.Context,
+	client AuthorityClient,
+	networkID chain.Hash,
+	c *chain.Chain,
+	head chain.Hash,
+	opsDigest []byte,
+	opCount uint64,
+	frontiers []sync.AuthorFrontier,
+	minWatermark *ProjectionWatermark,
+) (*OplogSnapshot, *ProjectionWatermark, error) {
 	if err := CheckSummaryCoversWatermark(opCount, opsDigest, frontiers, minWatermark); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrOplogSyncFailed, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrOplogSyncFailed, err)
 	}
 
 	set := oplog.NewSet()
@@ -671,49 +705,49 @@ func SyncNetworkOplogWithWatermark(
 			}
 			resp, err := client.SyncOps(ctx, req)
 			if err != nil {
-				return nil, fmt.Errorf("%w: sync ops: %w", ErrOplogSyncFailed, err)
+				return nil, nil, fmt.Errorf("%w: sync ops: %w", ErrOplogSyncFailed, err)
 			}
 			if resp == nil {
-				return nil, fmt.Errorf("%w: empty sync ops response", ErrOplogSyncFailed)
+				return nil, nil, fmt.Errorf("%w: empty sync ops response", ErrOplogSyncFailed)
 			}
 			if len(resp.MissingIDs) > 0 {
-				return nil, fmt.Errorf("%w: authority missing %d requested ops", ErrOplogSyncFailed, len(resp.MissingIDs))
+				return nil, nil, fmt.Errorf("%w: authority missing %d requested ops", ErrOplogSyncFailed, len(resp.MissingIDs))
 			}
 			for _, raw := range resp.Ops {
 				if _, err := set.Add(raw); err != nil {
-					return nil, fmt.Errorf("%w: decode op: %w", ErrOplogSyncFailed, err)
+					return nil, nil, fmt.Errorf("%w: decode op: %w", ErrOplogSyncFailed, err)
 				}
 			}
 			if len(resp.NextCursor) == 0 {
 				break
 			}
 			if bytes.Equal(opsCursor, resp.NextCursor) {
-				return nil, fmt.Errorf("%w: stalled sync ops cursor", ErrOplogSyncFailed)
+				return nil, nil, fmt.Errorf("%w: stalled sync ops cursor", ErrOplogSyncFailed)
 			}
 			key := string(resp.NextCursor)
 			if _, dup := seenOpsCur[key]; dup {
-				return nil, fmt.Errorf("%w: cyclic sync ops cursor", ErrOplogSyncFailed)
+				return nil, nil, fmt.Errorf("%w: cyclic sync ops cursor", ErrOplogSyncFailed)
 			}
 			seenOpsCur[key] = struct{}{}
 			opsCursor = bytes.Clone(resp.NextCursor)
 			if page == maxSyncPages-1 {
-				return nil, fmt.Errorf("%w: sync ops exceeded page limit", ErrOplogSyncFailed)
+				return nil, nil, fmt.Errorf("%w: sync ops exceeded page limit", ErrOplogSyncFailed)
 			}
 		}
 	}
 
 	wm, err := ComputeWatermark(networkID, head, set)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := VerifyWatermarkMatchesSummary(wm, opCount, opsDigest, frontiers); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := CheckWatermarkCovers(&wm, minWatermark); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrOplogSyncFailed, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrOplogSyncFailed, err)
 	}
 
-	return &OplogSnapshot{
+	snap := &OplogSnapshot{
 		NetworkID: networkID,
 		Chain:     c,
 		ChainHead: head,
@@ -721,5 +755,38 @@ func SyncNetworkOplogWithWatermark(
 		OpCount:   opCount,
 		Authors:   cloneFrontiers(wm.Authors),
 		Set:       set,
-	}, nil
+	}
+	return snap, &wm, nil
+}
+
+func frontiersEqual(a, b []sync.AuthorFrontier) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !bytes.Equal(a[i].Key, b[i].Key) ||
+			a[i].Incarnation != b[i].Incarnation ||
+			a[i].ContiguousSeq != b[i].ContiguousSeq ||
+			a[i].MaxSeq != b[i].MaxSeq ||
+			a[i].MaxHLC != b[i].MaxHLC ||
+			!bytes.Equal(a[i].FrontierHash, b[i].FrontierHash) {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneOplogSnapshot(s *OplogSnapshot) *OplogSnapshot {
+	if s == nil {
+		return nil
+	}
+	return &OplogSnapshot{
+		NetworkID: s.NetworkID,
+		Chain:     s.Chain,
+		ChainHead: s.ChainHead,
+		OpsDigest: bytes.Clone(s.OpsDigest),
+		OpCount:   s.OpCount,
+		Authors:   cloneFrontiers(s.Authors),
+		Set:       s.Set,
+	}
 }

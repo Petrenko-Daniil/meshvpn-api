@@ -11,6 +11,7 @@ import (
 	"go.laravel.com/db"
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
+	"go.laravel.com/middleware"
 	"go.laravel.com/web"
 
 	"meshvpn.local/admin-api/commands"
@@ -78,6 +79,9 @@ func BuildOptions() (laravel.Options, func() []httpx.RouteAccess) {
 		Middleware: func(m *laravel.Middleware, _ *config.Config) {
 			// Always assigned, so that a platform default cannot trust every peer.
 			m.Proxies = trustedProxies
+			// Allow non-credentialed cross-origin health checks from the admin SPA
+			// on /up alongside /api/* while keeping SecretPrefix first.
+			m.Replace(middleware.HandleCORS{Paths: []string{"api/*", "up"}})
 			if prefix := httpx.NewSecretPrefix(pathPrefix); prefix != nil {
 				// First, so that nothing else (security headers, host checks,
 				// CORS) runs or answers for a request outside the prefix.
