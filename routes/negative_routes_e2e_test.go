@@ -84,6 +84,9 @@ func (s stubUsersSubmitter) SubmitDeviceRevoke(context.Context, controlplane.Dev
 	s.calls.Add(1)
 	return nil, oplog.Hash{}, errors.New("negative test reached device revoke")
 }
+func (s stubUsersSubmitter) LookupOp(context.Context, controlplane.OpLookupQuery) (controlplane.OpLookupResult, error) {
+	return controlplane.OpLookupResult{Found: false}, nil
+}
 
 type negFixture struct {
 	client  *laraveltest.Client

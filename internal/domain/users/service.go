@@ -19,6 +19,7 @@ import (
 	"meshvpn.local/admin-api/internal/domain/authz"
 	"meshvpn.local/admin-api/internal/domain/controlplane"
 	"meshvpn.local/admin-api/internal/domain/signing"
+	"meshvpn.local/core/cbor"
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
@@ -33,6 +34,13 @@ const (
 	maxNameBytes     = 255
 	usersWriteScope  = "users:write"
 	usersCreateScope = "users:create"
+
+	// DefaultReservationStaleAfter is the age after which a non-ambiguous
+	// pending mutation reservation is treated as stale during lazy conflict
+	// and periodic reconciliation.
+	DefaultReservationStaleAfter = 30 * time.Second
+
+	maxReserveAttempts = 4
 )
 
 // DeviceSlotReservation holds an atomically allocated per-user device slot
@@ -48,24 +56,28 @@ type DeviceSlotReservation struct {
 // and the authoritative user snapshot while an EntityUser Put or Tombstone op
 // is being submitted and persisted.
 type UserMutationReservation struct {
-	ID             int64
-	User           User
-	Action         string
-	ExpectedOpHash string
-	ExpectedOpTime uint64
-	ReservedAt     int64
+	ID               int64
+	User             User
+	Action           string
+	ExpectedOpHash   string
+	ExpectedOpTime   uint64
+	PendingOpTime    uint64
+	PendingAuthorKey string
+	ReservedAt       int64
 }
 
 // DeviceMutationReservation holds an atomically acquired per-device mutation
 // lock and the authoritative device snapshot while an EntityDevice Revoke or
 // Tombstone op is being submitted and persisted.
 type DeviceMutationReservation struct {
-	ID             int64
-	Device         Device
-	Action         string
-	ExpectedOpHash string
-	ExpectedOpTime uint64
-	ReservedAt     int64
+	ID               int64
+	Device           Device
+	Action           string
+	ExpectedOpHash   string
+	ExpectedOpTime   uint64
+	PendingOpTime    uint64
+	PendingAuthorKey string
+	ReservedAt       int64
 }
 
 // Store persists read views and durable reservations for network users and devices.
@@ -73,7 +85,7 @@ type Store interface {
 	ListUsers(ctx context.Context, networkID, statusFilter string) ([]User, error)
 	GetUser(ctx context.Context, networkID, userID string) (User, error)
 	SaveUser(ctx context.Context, networkID string, user User) error
-	ReserveUserMutation(ctx context.Context, networkID, userID, action string, reservedAt int64) (UserMutationReservation, error)
+	ReserveUserMutation(ctx context.Context, networkID, userID string, in ReserveMutationInput) (UserMutationReservation, error)
 	CommitUserUpdate(ctx context.Context, networkID string, resv UserMutationReservation, user User) error
 	CommitUserRevoke(ctx context.Context, networkID string, resv UserMutationReservation, opHash string, opTime uint64, updatedAt int64) error
 	ReleaseUserMutationReservation(ctx context.Context, networkID, userID string, reservationID int64) error
@@ -85,10 +97,15 @@ type Store interface {
 	ReserveDeviceSlot(ctx context.Context, networkID, userID, deviceID string, reservedAt int64) (DeviceSlotReservation, error)
 	CommitDeviceSlot(ctx context.Context, networkID string, dev Device) error
 	ReleaseDeviceSlotReservation(ctx context.Context, networkID, deviceID string) error
-	ReserveDeviceMutation(ctx context.Context, networkID, deviceID, action string, reservedAt int64) (DeviceMutationReservation, error)
+	ReserveDeviceMutation(ctx context.Context, networkID, deviceID string, in ReserveMutationInput) (DeviceMutationReservation, error)
 	CommitDeviceRevoke(ctx context.Context, networkID string, resv DeviceMutationReservation, opHash string, opTime uint64, updatedAt int64) error
 	ReleaseDeviceMutationReservation(ctx context.Context, networkID, deviceID string, reservationID int64) error
 	MarkDeviceRevoked(ctx context.Context, networkID, deviceID, expectedOpHash, opHash string, opTime uint64, updatedAt int64) error
+
+	RecordMutationPendingOp(ctx context.Context, networkID string, reservationID int64, pending PendingMutationOp) error
+	MarkMutationReservationAmbiguous(ctx context.Context, networkID string, reservationID int64, opHash string, updatedAt int64) error
+	GetMutationReservation(ctx context.Context, networkID, entityType, entityID string) (MutationReservation, error)
+	ListMutationReservations(ctx context.Context) ([]MutationReservation, error)
 }
 
 // AuditStore appends immutable audit records.
@@ -106,6 +123,7 @@ type Submitter interface {
 	SubmitDevicePut(ctx context.Context, in controlplane.DevicePut) (*sync.SubmitOpResponse, oplog.Hash, error)
 	SubmitDeviceTombstone(ctx context.Context, in controlplane.DeviceTombstone) (*sync.SubmitOpResponse, oplog.Hash, error)
 	SubmitDeviceRevoke(ctx context.Context, in controlplane.DeviceRevoke) (*sync.SubmitOpResponse, oplog.Hash, error)
+	LookupOp(ctx context.Context, q controlplane.OpLookupQuery) (controlplane.OpLookupResult, error)
 }
 
 // SubmitterResolver returns the delegated user/device Submitter for networkID.
@@ -114,15 +132,19 @@ type SubmitterResolver func(ctx context.Context, networkID string) (Submitter, e
 // Service implements authorized user and device reads and delegated oplog
 // mutations with immutable audit logging.
 type Service struct {
-	store    Store
-	auditor  AuditStore
-	resolver SubmitterResolver
-	policy   *authz.Policy
-	clock    domain.Clock
-	rng      io.Reader
+	store      Store
+	auditor    AuditStore
+	resolver   SubmitterResolver
+	policy     *authz.Policy
+	clock      domain.Clock
+	rng        io.Reader
+	staleAfter time.Duration
 
 	hlcMu   gosync.Mutex
 	lastHLC uint64
+
+	inFlightMu gosync.Mutex
+	inFlight   map[int64]struct{}
 }
 
 // NewService constructs a users Service. resolver may be nil; read endpoints
@@ -142,13 +164,75 @@ func NewService(
 		rng = rand.Reader
 	}
 	return &Service{
-		store:    store,
-		auditor:  auditor,
-		resolver: resolver,
-		policy:   policy,
-		clock:    clock,
-		rng:      rng,
+		store:      store,
+		auditor:    auditor,
+		resolver:   resolver,
+		policy:     policy,
+		clock:      clock,
+		rng:        rng,
+		staleAfter: DefaultReservationStaleAfter,
+		inFlight:   make(map[int64]struct{}),
 	}
+}
+
+// SetReservationStaleAfter overrides the staleness threshold for pending
+// reservations during lazy conflict and periodic reconciliation.
+func (s *Service) SetReservationStaleAfter(d time.Duration) {
+	if d > 0 {
+		s.staleAfter = d
+	}
+}
+
+// ReconcileStartup reconciles all persisted mutation reservations on startup.
+// Accepted ops are committed to the DB, unaccepted ops not actively in flight
+// on this instance are released, and reservations whose authority is
+// unreachable are preserved intact and reported in Deferred and Errors.
+func (s *Service) ReconcileStartup(ctx context.Context) ReconcileReport {
+	return s.reconcileAll(ctx, true)
+}
+
+// ReconcileStaleReservations reconciles persisted mutation reservations that
+// have either been accepted by their authority, marked ambiguous, or exceeded
+// the staleness threshold. Live fresh pending reservations not yet on the
+// authority are left intact.
+func (s *Service) ReconcileStaleReservations(ctx context.Context) ReconcileReport {
+	return s.reconcileAll(ctx, false)
+}
+
+func (s *Service) reconcileAll(ctx context.Context, forceReleaseOnNotFound bool) ReconcileReport {
+	var report ReconcileReport
+	resvs, err := s.store.ListMutationReservations(ctx)
+	if err != nil {
+		report.Errors = append(report.Errors, err)
+		return report
+	}
+	for _, resv := range resvs {
+		if s.isInFlight(resv.ID) {
+			continue
+		}
+		report.Checked++
+		submitter, err := s.resolveSubmitter(ctx, resv.NetworkID)
+		if err != nil {
+			report.Deferred++
+			report.Errors = append(report.Errors, fmt.Errorf("reconcile %s %s: %w", resv.EntityType, resv.EntityID, err))
+			continue
+		}
+		outcome, err := s.reconcileOneReservation(ctx, resv, submitter, forceReleaseOnNotFound)
+		if err != nil {
+			report.Deferred++
+			report.Errors = append(report.Errors, err)
+			continue
+		}
+		switch outcome {
+		case reconcileCommitted:
+			report.Committed++
+		case reconcileReleased:
+			report.Released++
+		default:
+			report.Deferred++
+		}
+	}
+	return report
 }
 
 // ListUsers returns users in networkID, optionally filtered by status.
@@ -348,10 +432,14 @@ func (s *Service) UpdateUser(ctx context.Context, sub *authz.Subject, networkID,
 	}
 
 	now := s.clock.NowUTC(ctx)
-	resv, err := s.store.ReserveUserMutation(ctx, networkID, userID, MutationActionUpdate, now.UnixMilli())
+	nowMs := now.UnixMilli()
+	resv, err := s.reserveUserMutationWithReconcile(ctx, networkID, userID, MutationActionUpdate, existing, submitter, kidHex, now, false)
 	if err != nil {
 		return User{}, err
 	}
+	unmark := s.markInFlight(resv.ID)
+	defer unmark()
+
 	existing = resv.User
 	if existing.Revoked {
 		_ = s.store.ReleaseUserMutationReservation(ctx, networkID, userID, resv.ID)
@@ -376,7 +464,12 @@ func (s *Service) UpdateUser(ctx context.Context, sub *authz.Subject, networkID,
 		updated.Tags = []string{}
 	}
 
-	opTime := s.nextHLCAfter(now, minEntityHLC(existing.OpTime, existing.UpdatedAt))
+	opTime := resv.PendingOpTime
+	if opTime == 0 {
+		opTime = s.nextHLCAfter(now, minEntityHLC(existing.OpTime, existing.UpdatedAt))
+	} else {
+		s.advanceHLC(opTime)
+	}
 	put := controlplane.UserPut{
 		UserID:     userIDBytes,
 		CreatorKey: creatorKeyBytes,
@@ -426,10 +519,34 @@ func (s *Service) UpdateUser(ctx context.Context, sub *authz.Subject, networkID,
 		action = "user.activated"
 	}
 
-	resp, opHash, err := submitter.SubmitUserPut(ctx, put)
+	// Persist op identity and target state onto the reservation BEFORE submit so
+	// crash/conflict reconciliation can commit or release deterministically.
+	pendingState := pendingUserUpdateFromUser(updated)
+	if err := s.store.RecordMutationPendingOp(ctx, networkID, resv.ID, PendingMutationOp{
+		OpTime:    opTime,
+		AuthorKey: kidHex,
+		UpdatedAt: nowMs,
+		UserState: &pendingState,
+	}); err != nil {
+		if !errors.Is(err, domain.ErrConflict) {
+			_ = s.store.ReleaseUserMutationReservation(ctx, networkID, userID, resv.ID)
+		}
+		return User{}, err
+	}
+
+	submitCtx := controlplane.WithBeforeSubmit(ctx, func(bCtx context.Context, opHash oplog.Hash) error {
+		return s.store.RecordMutationPendingOp(bCtx, networkID, resv.ID, PendingMutationOp{
+			OpHash:    hex.EncodeToString(opHash[:]),
+			UpdatedAt: nowMs,
+		})
+	})
+
+	resp, opHash, err := submitter.SubmitUserPut(submitCtx, put)
 	if err != nil {
 		if shouldReleaseReservation(err, opHash) {
-			_ = s.store.ReleaseUserMutationReservation(ctx, networkID, userID, resv.ID)
+			_ = s.store.ReleaseUserMutationReservation(context.WithoutCancel(ctx), networkID, userID, resv.ID)
+		} else {
+			_ = s.store.MarkMutationReservationAmbiguous(context.WithoutCancel(ctx), networkID, resv.ID, hashHexOrEmpty(opHash), nowMs)
 		}
 		_ = s.appendAudit(ctx, sub, networkID, action, audit.OutcomeFailure, "user", userID, remoteIP, map[string]any{
 			"user_id": userID,
@@ -438,6 +555,7 @@ func (s *Service) UpdateUser(ctx context.Context, sub *authz.Subject, networkID,
 		return User{}, mapSubmitError(err)
 	}
 	if resp == nil {
+		_ = s.store.MarkMutationReservationAmbiguous(context.WithoutCancel(ctx), networkID, resv.ID, hashHexOrEmpty(opHash), nowMs)
 		return User{}, fmt.Errorf("%w: empty submit response", domain.ErrUnavailable)
 	}
 	if resp.Status == sync.SubmitRejected {
@@ -452,8 +570,11 @@ func (s *Service) UpdateUser(ctx context.Context, sub *authz.Subject, networkID,
 
 	updated.OpHash = hex.EncodeToString(opHash[:])
 	updated.OpTime = opTime
-	updated.UpdatedAt = now.UnixMilli()
+	updated.UpdatedAt = nowMs
 	if err := s.store.CommitUserUpdate(ctx, networkID, resv, updated); err != nil {
+		if !errors.Is(err, domain.ErrConflict) {
+			_ = s.store.MarkMutationReservationAmbiguous(context.WithoutCancel(ctx), networkID, resv.ID, updated.OpHash, nowMs)
+		}
 		return User{}, err
 	}
 	if err := s.appendAudit(ctx, sub, networkID, action, audit.OutcomeSuccess, "user", userID, remoteIP, map[string]any{
@@ -495,18 +616,30 @@ func (s *Service) RevokeUser(ctx context.Context, sub *authz.Subject, networkID,
 		return fmt.Errorf("%w: %w: need %q", domain.ErrUnavailable, signing.ErrMissingScope, usersWriteScope)
 	}
 
+	kid := submitter.KeyID()
+	kidHex := hex.EncodeToString(kid[:])
+
 	now := s.clock.NowUTC(ctx)
-	resv, err := s.store.ReserveUserMutation(ctx, networkID, userID, MutationActionRevoke, now.UnixMilli())
+	nowMs := now.UnixMilli()
+	resv, err := s.reserveUserMutationWithReconcile(ctx, networkID, userID, MutationActionRevoke, existing, submitter, kidHex, now, true)
 	if err != nil {
 		return err
 	}
+	unmark := s.markInFlight(resv.ID)
+	defer unmark()
+
 	existing = resv.User
 	if existing.Revoked {
 		_ = s.store.ReleaseUserMutationReservation(ctx, networkID, userID, resv.ID)
 		return domain.ErrConflict
 	}
 
-	opTime := s.nextHLCAfter(now, minEntityHLC(existing.OpTime, existing.UpdatedAt))
+	opTime := resv.PendingOpTime
+	if opTime == 0 {
+		opTime = s.nextHLCAfter(now, minEntityHLC(existing.OpTime, existing.UpdatedAt))
+	} else {
+		s.advanceHLC(opTime)
+	}
 	tomb := controlplane.UserTombstone{
 		UserID: userIDBytes,
 		Time:   opTime,
@@ -517,10 +650,30 @@ func (s *Service) RevokeUser(ctx context.Context, sub *authz.Subject, networkID,
 		}
 	}
 
-	resp, opHash, err := submitter.SubmitUserTombstone(ctx, tomb)
+	if err := s.store.RecordMutationPendingOp(ctx, networkID, resv.ID, PendingMutationOp{
+		OpTime:    opTime,
+		AuthorKey: kidHex,
+		UpdatedAt: nowMs,
+	}); err != nil {
+		if !errors.Is(err, domain.ErrConflict) {
+			_ = s.store.ReleaseUserMutationReservation(ctx, networkID, userID, resv.ID)
+		}
+		return err
+	}
+
+	submitCtx := controlplane.WithBeforeSubmit(ctx, func(bCtx context.Context, opHash oplog.Hash) error {
+		return s.store.RecordMutationPendingOp(bCtx, networkID, resv.ID, PendingMutationOp{
+			OpHash:    hex.EncodeToString(opHash[:]),
+			UpdatedAt: nowMs,
+		})
+	})
+
+	resp, opHash, err := submitter.SubmitUserTombstone(submitCtx, tomb)
 	if err != nil {
 		if shouldReleaseReservation(err, opHash) {
-			_ = s.store.ReleaseUserMutationReservation(ctx, networkID, userID, resv.ID)
+			_ = s.store.ReleaseUserMutationReservation(context.WithoutCancel(ctx), networkID, userID, resv.ID)
+		} else {
+			_ = s.store.MarkMutationReservationAmbiguous(context.WithoutCancel(ctx), networkID, resv.ID, hashHexOrEmpty(opHash), nowMs)
 		}
 		_ = s.appendAudit(ctx, sub, networkID, "user.revoked", audit.OutcomeFailure, "user", userID, remoteIP, map[string]any{
 			"user_id": userID,
@@ -528,6 +681,7 @@ func (s *Service) RevokeUser(ctx context.Context, sub *authz.Subject, networkID,
 		return mapSubmitError(err)
 	}
 	if resp == nil {
+		_ = s.store.MarkMutationReservationAmbiguous(context.WithoutCancel(ctx), networkID, resv.ID, hashHexOrEmpty(opHash), nowMs)
 		return fmt.Errorf("%w: empty submit response", domain.ErrUnavailable)
 	}
 	if resp.Status == sync.SubmitRejected {
@@ -539,7 +693,11 @@ func (s *Service) RevokeUser(ctx context.Context, sub *authz.Subject, networkID,
 		return fmt.Errorf("%w: authority rejected user revocation", domain.ErrConflict)
 	}
 
-	if err := s.store.CommitUserRevoke(ctx, networkID, resv, hex.EncodeToString(opHash[:]), opTime, now.UnixMilli()); err != nil {
+	opHashHex := hex.EncodeToString(opHash[:])
+	if err := s.store.CommitUserRevoke(ctx, networkID, resv, opHashHex, opTime, nowMs); err != nil {
+		if !errors.Is(err, domain.ErrConflict) {
+			_ = s.store.MarkMutationReservationAmbiguous(context.WithoutCancel(ctx), networkID, resv.ID, opHashHex, nowMs)
+		}
 		return err
 	}
 	return s.appendAudit(ctx, sub, networkID, "user.revoked", audit.OutcomeSuccess, "user", userID, remoteIP, map[string]any{
@@ -637,7 +795,7 @@ func (s *Service) CreateDevice(ctx context.Context, sub *authz.Subject, networkI
 	nonceHex := hex.EncodeToString(nonce)
 
 	now := s.clock.NowUTC(ctx)
-	resv, err := s.store.ReserveDeviceSlot(ctx, networkID, userID, deviceIDHex, now.UnixMilli())
+	resv, existingUser, err := s.reserveDeviceSlotWithReconcile(ctx, networkID, userID, deviceIDHex, existingUser, submitter, now.UnixMilli())
 	if err != nil {
 		return Device{}, err
 	}
@@ -757,15 +915,22 @@ func (s *Service) RevokeDevice(ctx context.Context, sub *authz.Subject, networkI
 		return fmt.Errorf("%w: %w: need %q", domain.ErrUnavailable, signing.ErrMissingScope, usersWriteScope)
 	}
 
+	kid := submitter.KeyID()
+	kidHex := hex.EncodeToString(kid[:])
+
 	action := MutationActionRevoke
 	if mode == RevokeModeTombstone {
 		action = MutationActionTombstone
 	}
 	now := s.clock.NowUTC(ctx)
-	resv, err := s.store.ReserveDeviceMutation(ctx, networkID, deviceID, action, now.UnixMilli())
+	nowMs := now.UnixMilli()
+	resv, err := s.reserveDeviceMutationWithReconcile(ctx, networkID, deviceID, action, existing, submitter, kidHex, now)
 	if err != nil {
 		return err
 	}
+	unmark := s.markInFlight(resv.ID)
+	defer unmark()
+
 	existing = resv.Device
 	if existing.Revoked {
 		_ = s.store.ReleaseDeviceMutationReservation(ctx, networkID, deviceID, resv.ID)
@@ -779,19 +944,43 @@ func (s *Service) RevokeDevice(ctx context.Context, sub *authz.Subject, networkI
 		}
 	}
 
-	opTime := s.nextHLCAfter(now, minEntityHLC(existing.OpTime, existing.UpdatedAt))
+	opTime := resv.PendingOpTime
+	if opTime == 0 {
+		opTime = s.nextHLCAfter(now, minEntityHLC(existing.OpTime, existing.UpdatedAt))
+	} else {
+		s.advanceHLC(opTime)
+	}
+
+	if err := s.store.RecordMutationPendingOp(ctx, networkID, resv.ID, PendingMutationOp{
+		OpTime:    opTime,
+		AuthorKey: kidHex,
+		UpdatedAt: nowMs,
+	}); err != nil {
+		if !errors.Is(err, domain.ErrConflict) {
+			_ = s.store.ReleaseDeviceMutationReservation(ctx, networkID, deviceID, resv.ID)
+		}
+		return err
+	}
+
+	submitCtx := controlplane.WithBeforeSubmit(ctx, func(bCtx context.Context, opHash oplog.Hash) error {
+		return s.store.RecordMutationPendingOp(bCtx, networkID, resv.ID, PendingMutationOp{
+			OpHash:    hex.EncodeToString(opHash[:]),
+			UpdatedAt: nowMs,
+		})
+	})
+
 	var (
 		resp   *sync.SubmitOpResponse
 		opHash oplog.Hash
 	)
 	if mode == RevokeModeTombstone {
-		resp, opHash, err = submitter.SubmitDeviceTombstone(ctx, controlplane.DeviceTombstone{
+		resp, opHash, err = submitter.SubmitDeviceTombstone(submitCtx, controlplane.DeviceTombstone{
 			DeviceID: deviceIDBytes,
 			Deps:     deps,
 			Time:     opTime,
 		})
 	} else {
-		resp, opHash, err = submitter.SubmitDeviceRevoke(ctx, controlplane.DeviceRevoke{
+		resp, opHash, err = submitter.SubmitDeviceRevoke(submitCtx, controlplane.DeviceRevoke{
 			DeviceID: deviceIDBytes,
 			Deps:     deps,
 			Time:     opTime,
@@ -799,7 +988,9 @@ func (s *Service) RevokeDevice(ctx context.Context, sub *authz.Subject, networkI
 	}
 	if err != nil {
 		if shouldReleaseReservation(err, opHash) {
-			_ = s.store.ReleaseDeviceMutationReservation(ctx, networkID, deviceID, resv.ID)
+			_ = s.store.ReleaseDeviceMutationReservation(context.WithoutCancel(ctx), networkID, deviceID, resv.ID)
+		} else {
+			_ = s.store.MarkMutationReservationAmbiguous(context.WithoutCancel(ctx), networkID, resv.ID, hashHexOrEmpty(opHash), nowMs)
 		}
 		_ = s.appendAudit(ctx, sub, networkID, "device.revoked", audit.OutcomeFailure, "device", deviceID, remoteIP, map[string]any{
 			"user_id":   existing.UserID,
@@ -809,6 +1000,7 @@ func (s *Service) RevokeDevice(ctx context.Context, sub *authz.Subject, networkI
 		return mapSubmitError(err)
 	}
 	if resp == nil {
+		_ = s.store.MarkMutationReservationAmbiguous(context.WithoutCancel(ctx), networkID, resv.ID, hashHexOrEmpty(opHash), nowMs)
 		return fmt.Errorf("%w: empty submit response", domain.ErrUnavailable)
 	}
 	if resp.Status == sync.SubmitRejected {
@@ -822,7 +1014,11 @@ func (s *Service) RevokeDevice(ctx context.Context, sub *authz.Subject, networkI
 		return fmt.Errorf("%w: authority rejected device revocation", domain.ErrConflict)
 	}
 
-	if err := s.store.CommitDeviceRevoke(ctx, networkID, resv, hex.EncodeToString(opHash[:]), opTime, now.UnixMilli()); err != nil {
+	opHashHex := hex.EncodeToString(opHash[:])
+	if err := s.store.CommitDeviceRevoke(ctx, networkID, resv, opHashHex, opTime, nowMs); err != nil {
+		if !errors.Is(err, domain.ErrConflict) {
+			_ = s.store.MarkMutationReservationAmbiguous(context.WithoutCancel(ctx), networkID, resv.ID, opHashHex, nowMs)
+		}
 		return err
 	}
 	return s.appendAudit(ctx, sub, networkID, "device.revoked", audit.OutcomeSuccess, "device", deviceID, remoteIP, map[string]any{
@@ -875,6 +1071,566 @@ func (s *Service) nextHLCAfter(now time.Time, minHLC uint64) uint64 {
 	}
 	s.lastHLC = candidate
 	return candidate
+}
+
+func (s *Service) advanceHLC(opTime uint64) {
+	if opTime == 0 {
+		return
+	}
+	s.hlcMu.Lock()
+	if opTime > s.lastHLC {
+		s.lastHLC = opTime
+	}
+	s.hlcMu.Unlock()
+}
+
+func (s *Service) markInFlight(reservationID int64) func() {
+	s.inFlightMu.Lock()
+	s.inFlight[reservationID] = struct{}{}
+	s.inFlightMu.Unlock()
+	return func() {
+		s.inFlightMu.Lock()
+		delete(s.inFlight, reservationID)
+		s.inFlightMu.Unlock()
+	}
+}
+
+func (s *Service) isInFlight(reservationID int64) bool {
+	s.inFlightMu.Lock()
+	_, ok := s.inFlight[reservationID]
+	s.inFlightMu.Unlock()
+	return ok
+}
+
+type reconcileOutcome uint8
+
+const (
+	reconcileKept reconcileOutcome = iota
+	reconcileCommitted
+	reconcileReleased
+)
+
+func (s *Service) reserveUserMutationWithReconcile(
+	ctx context.Context,
+	networkID, userID, action string,
+	existing User,
+	submitter Submitter,
+	authorKeyHex string,
+	now time.Time,
+	allowSupersedeUpdate bool,
+) (UserMutationReservation, error) {
+	nowMs := now.UnixMilli()
+	cur := existing
+	for attempt := 0; attempt < maxReserveAttempts; attempt++ {
+		candidate := s.nextHLCAfter(now, minEntityHLC(cur.OpTime, cur.UpdatedAt))
+		resv, err := s.store.ReserveUserMutation(ctx, networkID, userID, ReserveMutationInput{
+			Action:          action,
+			CandidateOpTime: candidate,
+			AuthorKey:       authorKeyHex,
+			ReservedAt:      nowMs,
+		})
+		if err == nil {
+			return resv, nil
+		}
+		if !errors.Is(err, domain.ErrConflict) {
+			return UserMutationReservation{}, err
+		}
+
+		refreshed, gErr := s.store.GetUser(ctx, networkID, userID)
+		if gErr != nil {
+			return UserMutationReservation{}, gErr
+		}
+		if refreshed.Revoked {
+			return UserMutationReservation{}, domain.ErrConflict
+		}
+		cur = refreshed
+
+		held, hErr := s.store.GetMutationReservation(ctx, networkID, EntityTypeUser, userID)
+		if errors.Is(hErr, domain.ErrNotFound) {
+			continue
+		}
+		if hErr != nil {
+			return UserMutationReservation{}, hErr
+		}
+
+		outcome, rErr := s.reconcileOneReservation(ctx, held, submitter, false)
+		if rErr != nil {
+			return UserMutationReservation{}, rErr
+		}
+		if outcome == reconcileCommitted || outcome == reconcileReleased {
+			refreshed, gErr = s.store.GetUser(ctx, networkID, userID)
+			if gErr != nil {
+				return UserMutationReservation{}, gErr
+			}
+			if refreshed.Revoked {
+				return UserMutationReservation{}, domain.ErrConflict
+			}
+			cur = refreshed
+			continue
+		}
+
+		// Live fresh pending reservation not yet accepted on authority.
+		if allowSupersedeUpdate && held.Action == MutationActionUpdate {
+			floor := max(minEntityHLC(cur.OpTime, cur.UpdatedAt), held.PendingOpTime)
+			supersedeCandidate := s.nextHLCAfter(now, floor)
+			resv, err = s.store.ReserveUserMutation(ctx, networkID, userID, ReserveMutationInput{
+				Action:                action,
+				CandidateOpTime:       supersedeCandidate,
+				AuthorKey:             authorKeyHex,
+				ReservedAt:            nowMs,
+				SupersedeUpdateResvID: held.ID,
+			})
+			if err == nil {
+				return resv, nil
+			}
+			if errors.Is(err, domain.ErrConflict) {
+				continue
+			}
+			return UserMutationReservation{}, err
+		}
+		return UserMutationReservation{}, domain.ErrConflict
+	}
+	return UserMutationReservation{}, domain.ErrConflict
+}
+
+func (s *Service) reserveDeviceSlotWithReconcile(
+	ctx context.Context,
+	networkID, userID, deviceID string,
+	existingUser User,
+	submitter Submitter,
+	reservedAt int64,
+) (DeviceSlotReservation, User, error) {
+	cur := existingUser
+	for attempt := 0; attempt < maxReserveAttempts; attempt++ {
+		resv, err := s.store.ReserveDeviceSlot(ctx, networkID, userID, deviceID, reservedAt)
+		if err == nil {
+			return resv, cur, nil
+		}
+		if !errors.Is(err, domain.ErrConflict) {
+			return DeviceSlotReservation{}, User{}, err
+		}
+
+		refreshed, gErr := s.store.GetUser(ctx, networkID, userID)
+		if gErr != nil {
+			return DeviceSlotReservation{}, User{}, gErr
+		}
+		if refreshed.Revoked {
+			return DeviceSlotReservation{}, User{}, domain.ErrConflict
+		}
+		cur = refreshed
+
+		held, hErr := s.store.GetMutationReservation(ctx, networkID, EntityTypeUser, userID)
+		if errors.Is(hErr, domain.ErrNotFound) {
+			continue
+		}
+		if hErr != nil {
+			return DeviceSlotReservation{}, User{}, hErr
+		}
+
+		outcome, rErr := s.reconcileOneReservation(ctx, held, submitter, false)
+		if rErr != nil {
+			return DeviceSlotReservation{}, User{}, rErr
+		}
+		if outcome == reconcileCommitted || outcome == reconcileReleased {
+			refreshed, gErr = s.store.GetUser(ctx, networkID, userID)
+			if gErr != nil {
+				return DeviceSlotReservation{}, User{}, gErr
+			}
+			if refreshed.Revoked {
+				return DeviceSlotReservation{}, User{}, domain.ErrConflict
+			}
+			cur = refreshed
+			continue
+		}
+		return DeviceSlotReservation{}, User{}, domain.ErrConflict
+	}
+	return DeviceSlotReservation{}, User{}, domain.ErrConflict
+}
+
+func (s *Service) reserveDeviceMutationWithReconcile(
+	ctx context.Context,
+	networkID, deviceID, action string,
+	existing Device,
+	submitter Submitter,
+	authorKeyHex string,
+	now time.Time,
+) (DeviceMutationReservation, error) {
+	nowMs := now.UnixMilli()
+	cur := existing
+	for attempt := 0; attempt < maxReserveAttempts; attempt++ {
+		candidate := s.nextHLCAfter(now, minEntityHLC(cur.OpTime, cur.UpdatedAt))
+		resv, err := s.store.ReserveDeviceMutation(ctx, networkID, deviceID, ReserveMutationInput{
+			Action:          action,
+			CandidateOpTime: candidate,
+			AuthorKey:       authorKeyHex,
+			ReservedAt:      nowMs,
+		})
+		if err == nil {
+			return resv, nil
+		}
+		if !errors.Is(err, domain.ErrConflict) {
+			return DeviceMutationReservation{}, err
+		}
+
+		refreshed, gErr := s.store.GetDevice(ctx, networkID, deviceID)
+		if gErr != nil {
+			return DeviceMutationReservation{}, gErr
+		}
+		if refreshed.Revoked {
+			return DeviceMutationReservation{}, domain.ErrConflict
+		}
+		cur = refreshed
+
+		held, hErr := s.store.GetMutationReservation(ctx, networkID, EntityTypeDevice, deviceID)
+		if errors.Is(hErr, domain.ErrNotFound) {
+			continue
+		}
+		if hErr != nil {
+			return DeviceMutationReservation{}, hErr
+		}
+
+		outcome, rErr := s.reconcileOneReservation(ctx, held, submitter, false)
+		if rErr != nil {
+			return DeviceMutationReservation{}, rErr
+		}
+		if outcome == reconcileCommitted || outcome == reconcileReleased {
+			refreshed, gErr = s.store.GetDevice(ctx, networkID, deviceID)
+			if gErr != nil {
+				return DeviceMutationReservation{}, gErr
+			}
+			if refreshed.Revoked {
+				return DeviceMutationReservation{}, domain.ErrConflict
+			}
+			cur = refreshed
+			continue
+		}
+
+		// Revoke/tombstone supersedes any live pending update reservation on the device.
+		if held.Action == MutationActionUpdate {
+			floor := max(minEntityHLC(cur.OpTime, cur.UpdatedAt), held.PendingOpTime)
+			supersedeCandidate := s.nextHLCAfter(now, floor)
+			resv, err = s.store.ReserveDeviceMutation(ctx, networkID, deviceID, ReserveMutationInput{
+				Action:                action,
+				CandidateOpTime:       supersedeCandidate,
+				AuthorKey:             authorKeyHex,
+				ReservedAt:            nowMs,
+				SupersedeUpdateResvID: held.ID,
+			})
+			if err == nil {
+				return resv, nil
+			}
+			if errors.Is(err, domain.ErrConflict) {
+				continue
+			}
+			return DeviceMutationReservation{}, err
+		}
+		return DeviceMutationReservation{}, domain.ErrConflict
+	}
+	return DeviceMutationReservation{}, domain.ErrConflict
+}
+
+func (s *Service) reconcileOneReservation(
+	ctx context.Context,
+	resv MutationReservation,
+	submitter Submitter,
+	forceReleaseOnNotFound bool,
+) (reconcileOutcome, error) {
+	query, hasLookup, err := buildLookupQuery(resv)
+	if err != nil {
+		return reconcileKept, err
+	}
+
+	var lookupRes controlplane.OpLookupResult
+	if hasLookup {
+		lookupRes, err = submitter.LookupOp(ctx, query)
+		if err != nil {
+			return reconcileKept, fmt.Errorf("%w: reconcile %s %s: %w", domain.ErrUnavailable, resv.EntityType, resv.EntityID, err)
+		}
+	}
+
+	if lookupRes.Found {
+		if err := s.commitReconciledReservation(ctx, resv, lookupRes); err != nil {
+			return reconcileKept, err
+		}
+		return reconcileCommitted, nil
+	}
+
+	nowMs := s.clock.NowUTC(ctx).UnixMilli()
+	isStale := s.staleAfter <= 0 || (nowMs-resv.UpdatedAt) >= s.staleAfter.Milliseconds()
+	if !forceReleaseOnNotFound && resv.State != ReservationStateAmbiguous && !isStale {
+		return reconcileKept, nil
+	}
+
+	if resv.EntityType == EntityTypeUser {
+		if err := s.store.ReleaseUserMutationReservation(ctx, resv.NetworkID, resv.EntityID, resv.ID); err != nil {
+			return reconcileKept, err
+		}
+	} else {
+		if err := s.store.ReleaseDeviceMutationReservation(ctx, resv.NetworkID, resv.EntityID, resv.ID); err != nil {
+			return reconcileKept, err
+		}
+	}
+	return reconcileReleased, nil
+}
+
+func buildLookupQuery(resv MutationReservation) (controlplane.OpLookupQuery, bool, error) {
+	entityIDBytes, err := hex.DecodeString(resv.EntityID)
+	if err != nil || len(entityIDBytes) == 0 {
+		return controlplane.OpLookupQuery{}, false, fmt.Errorf("%w: invalid reserved entity_id %q", domain.ErrConflict, resv.EntityID)
+	}
+	var entityType uint8
+	switch resv.EntityType {
+	case EntityTypeUser:
+		entityType = oplog.EntityUser
+	case EntityTypeDevice:
+		entityType = oplog.EntityDevice
+	default:
+		return controlplane.OpLookupQuery{}, false, fmt.Errorf("%w: invalid reserved entity_type %q", domain.ErrConflict, resv.EntityType)
+	}
+	var action uint8
+	switch resv.Action {
+	case MutationActionUpdate:
+		action = oplog.ActionPut
+	case MutationActionTombstone:
+		action = oplog.ActionTombstone
+	case MutationActionRevoke:
+		if entityType == oplog.EntityUser {
+			action = oplog.ActionTombstone
+		} else {
+			action = oplog.ActionRevoke
+		}
+	default:
+		return controlplane.OpLookupQuery{}, false, fmt.Errorf("%w: invalid reserved action %q", domain.ErrConflict, resv.Action)
+	}
+	var authorKey []byte
+	if resv.PendingAuthorKey != "" {
+		b, decErr := hex.DecodeString(resv.PendingAuthorKey)
+		if decErr != nil || len(b) != 32 {
+			return controlplane.OpLookupQuery{}, false, fmt.Errorf("%w: invalid reserved author_key", domain.ErrConflict)
+		}
+		authorKey = b
+	}
+	if resv.PendingOpHash == "" && resv.PendingOpTime == 0 {
+		return controlplane.OpLookupQuery{}, false, nil
+	}
+	return controlplane.OpLookupQuery{
+		OpHash:     resv.PendingOpHash,
+		EntityType: entityType,
+		EntityID:   entityIDBytes,
+		Action:     action,
+		AuthorKey:  authorKey,
+		OpTime:     resv.PendingOpTime,
+	}, true, nil
+}
+
+func (s *Service) commitReconciledReservation(ctx context.Context, resv MutationReservation, lookup controlplane.OpLookupResult) error {
+	opHashHex := resv.PendingOpHash
+	if lookup.OpHash != (oplog.Hash{}) {
+		opHashHex = hex.EncodeToString(lookup.OpHash[:])
+	}
+	opTime := resv.PendingOpTime
+	if lookup.Op != nil && lookup.Op.Time > 0 {
+		opTime = lookup.Op.Time
+	}
+	if opTime <= resv.ExpectedOpTime {
+		opTime = resv.ExpectedOpTime + 1
+	}
+	s.advanceHLC(opTime)
+
+	updatedAt := resv.PendingUpdatedAt
+	if updatedAt <= 0 {
+		if phys := hlc.FromUint64(opTime).Physical(); phys > 0 {
+			updatedAt = phys
+		} else {
+			updatedAt = s.clock.NowUTC(ctx).UnixMilli()
+		}
+	}
+
+	switch resv.EntityType {
+	case EntityTypeUser:
+		cur, err := s.store.GetUser(ctx, resv.NetworkID, resv.EntityID)
+		if errors.Is(err, domain.ErrNotFound) {
+			return s.store.ReleaseUserMutationReservation(ctx, resv.NetworkID, resv.EntityID, resv.ID)
+		}
+		if err != nil {
+			return err
+		}
+		uResv := UserMutationReservation{
+			ID:               resv.ID,
+			User:             cur,
+			Action:           resv.Action,
+			ExpectedOpHash:   resv.ExpectedOpHash,
+			ExpectedOpTime:   resv.ExpectedOpTime,
+			PendingOpTime:    opTime,
+			PendingAuthorKey: resv.PendingAuthorKey,
+			ReservedAt:       resv.CreatedAt,
+		}
+		if resv.Action == MutationActionRevoke {
+			if err := s.store.CommitUserRevoke(ctx, resv.NetworkID, uResv, opHashHex, opTime, updatedAt); err != nil && !errors.Is(err, domain.ErrConflict) {
+				return err
+			}
+			return nil
+		}
+		committed := cur
+		if resv.PendingUserState != nil {
+			applyPendingUserUpdate(&committed, resv.PendingUserState)
+		} else if lookup.Op != nil {
+			if err := applyUserPutOp(&committed, lookup.Op); err != nil {
+				return err
+			}
+		}
+		committed.OpHash = opHashHex
+		committed.OpTime = opTime
+		committed.UpdatedAt = updatedAt
+		if err := s.store.CommitUserUpdate(ctx, resv.NetworkID, uResv, committed); err != nil && !errors.Is(err, domain.ErrConflict) {
+			return err
+		}
+		return nil
+
+	case EntityTypeDevice:
+		cur, err := s.store.GetDevice(ctx, resv.NetworkID, resv.EntityID)
+		if errors.Is(err, domain.ErrNotFound) {
+			return s.store.ReleaseDeviceMutationReservation(ctx, resv.NetworkID, resv.EntityID, resv.ID)
+		}
+		if err != nil {
+			return err
+		}
+		dResv := DeviceMutationReservation{
+			ID:               resv.ID,
+			Device:           cur,
+			Action:           resv.Action,
+			ExpectedOpHash:   resv.ExpectedOpHash,
+			ExpectedOpTime:   resv.ExpectedOpTime,
+			PendingOpTime:    opTime,
+			PendingAuthorKey: resv.PendingAuthorKey,
+			ReservedAt:       resv.CreatedAt,
+		}
+		if err := s.store.CommitDeviceRevoke(ctx, resv.NetworkID, dResv, opHashHex, opTime, updatedAt); err != nil && !errors.Is(err, domain.ErrConflict) {
+			return err
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported reserved entity type %q", domain.ErrConflict, resv.EntityType)
+	}
+}
+
+func pendingUserUpdateFromUser(u User) PendingUserUpdate {
+	groups := slices.Clone(u.Groups)
+	if groups == nil {
+		groups = []string{}
+	}
+	tags := slices.Clone(u.Tags)
+	if tags == nil {
+		tags = []string{}
+	}
+	var grace *int64
+	if u.CredGraceSec != nil {
+		v := *u.CredGraceSec
+		grace = &v
+	}
+	return PendingUserUpdate{
+		DisplayName:  u.DisplayName,
+		Status:       u.Status,
+		CredGen:      u.CredGen,
+		CredGraceSec: grace,
+		Groups:       groups,
+		Tags:         tags,
+	}
+}
+
+func applyPendingUserUpdate(dst *User, p *PendingUserUpdate) {
+	dst.DisplayName = p.DisplayName
+	dst.Status = p.Status
+	dst.CredGen = p.CredGen
+	if p.CredGraceSec != nil {
+		v := *p.CredGraceSec
+		dst.CredGraceSec = &v
+	} else {
+		dst.CredGraceSec = nil
+	}
+	if p.Groups != nil {
+		dst.Groups = slices.Clone(p.Groups)
+	} else {
+		dst.Groups = []string{}
+	}
+	if p.Tags != nil {
+		dst.Tags = slices.Clone(p.Tags)
+	} else {
+		dst.Tags = []string{}
+	}
+}
+
+func applyUserPutOp(dst *User, op *oplog.Op) error {
+	if op == nil {
+		return nil
+	}
+	if raw, ok := op.Body.Fields[oplog.UserDisplayName]; ok {
+		var name string
+		if err := cbor.Unmarshal(raw, &name); err != nil {
+			return err
+		}
+		dst.DisplayName = name
+	}
+	if raw, ok := op.Body.Fields[oplog.UserStatus]; ok {
+		var code uint64
+		if err := cbor.Unmarshal(raw, &code); err != nil {
+			return err
+		}
+		switch code {
+		case controlplane.UserStatusActive:
+			dst.Status = UserStatusActive
+		case controlplane.UserStatusSuspended:
+			dst.Status = UserStatusSuspended
+		}
+	}
+	if raw, ok := op.Body.Fields[oplog.UserCredGen]; ok {
+		var cg uint64
+		if err := cbor.Unmarshal(raw, &cg); err != nil {
+			return err
+		}
+		dst.CredGen = cg
+		if graceRaw, hasGrace := op.Body.Fields[oplog.UserCredGrace]; hasGrace {
+			var g uint64
+			if err := cbor.Unmarshal(graceRaw, &g); err != nil {
+				return err
+			}
+			if g <= math.MaxInt64 {
+				v := int64(g)
+				dst.CredGraceSec = &v
+			}
+		} else {
+			dst.CredGraceSec = nil
+		}
+	}
+	if raw, ok := op.Body.Fields[oplog.UserGroups]; ok {
+		var gs [][]byte
+		if err := cbor.Unmarshal(raw, &gs); err != nil {
+			return err
+		}
+		out := make([]string, len(gs))
+		for i, g := range gs {
+			out[i] = hex.EncodeToString(g)
+		}
+		dst.Groups = out
+	}
+	if raw, ok := op.Body.Fields[oplog.UserTags]; ok {
+		var tags []string
+		if err := cbor.Unmarshal(raw, &tags); err != nil {
+			return err
+		}
+		if tags == nil {
+			tags = []string{}
+		}
+		dst.Tags = tags
+	}
+	return nil
+}
+
+func hashHexOrEmpty(h oplog.Hash) string {
+	if h == (oplog.Hash{}) {
+		return ""
+	}
+	return hex.EncodeToString(h[:])
 }
 
 func minEntityHLC(opTime uint64, updatedAtMs int64) uint64 {

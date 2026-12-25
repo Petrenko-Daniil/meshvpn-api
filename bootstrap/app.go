@@ -2,6 +2,11 @@
 package bootstrap
 
 import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"time"
+
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
 	"go.laravel.com/db"
@@ -26,12 +31,18 @@ func Options() laravel.Options {
 	return opts
 }
 
+// UsersReconcileTickName is the registered tick that reconciles stale user and
+// device mutation reservations against network authorities at startup and
+// periodically thereafter.
+const UsersReconcileTickName = "users-reconcile-reservations"
+
 // BuildOptions constructs laravel.Options alongside a closure that returns the
 // declared RouteAccess entries collected during route registration, used by
 // route authorization coverage tests.
 func BuildOptions() (laravel.Options, func() []httpx.RouteAccess) {
 	var declared []httpx.RouteAccess
 	var pathPrefix string
+	var startupReconciled atomic.Bool
 
 	opts := laravel.Options{
 		Configure: func(cfg *config.Config, env *config.Env) {
@@ -74,6 +85,28 @@ func BuildOptions() (laravel.Options, func() []httpx.RouteAccess) {
 		Migrations: migrations.All,
 		Commands:   commands.All,
 		Services:   laravel.BuildServices(services.New),
+		Ticks: []laravel.Tick{
+			{
+				Name:        UsersReconcileTickName,
+				Every:       1 * time.Minute,
+				Immediately: true,
+				When:        func(host laravel.Host) bool { return host.IsServer() },
+				Run: func(ctx context.Context) error {
+					svc := services.From(ctx).Users
+					if svc == nil {
+						return nil
+					}
+					if !startupReconciled.Load() {
+						report := svc.ReconcileStartup(ctx)
+						if len(report.Errors) == 0 {
+							startupReconciled.Store(true)
+						}
+						return errors.Join(report.Errors...)
+					}
+					return errors.Join(svc.ReconcileStaleReservations(ctx).Errors...)
+				},
+			},
+		},
 	}
 
 	return opts, func() []httpx.RouteAccess {

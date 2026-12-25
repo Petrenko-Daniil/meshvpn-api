@@ -32,6 +32,79 @@ const (
 	MutationActionTombstone = "tombstone"
 )
 
+// Entity mutation reservation entity types matching entity_mutation_reservations.entity_type.
+const (
+	EntityTypeUser   = "user"
+	EntityTypeDevice = "device"
+)
+
+// Entity mutation reservation states matching entity_mutation_reservations.state.
+const (
+	ReservationStatePending   = "pending"
+	ReservationStateAmbiguous = "ambiguous"
+)
+
+// PendingUserUpdate captures the target user fields persisted on a pending
+// EntityUser Put reservation before authority submission so crash/conflict
+// reconciliation can commit the exact accepted state.
+type PendingUserUpdate struct {
+	DisplayName  string   `json:"display_name"`
+	Status       string   `json:"status"`
+	CredGen      uint64   `json:"cred_gen"`
+	CredGraceSec *int64   `json:"cred_grace_sec,omitempty"`
+	Groups       []string `json:"groups"`
+	Tags         []string `json:"tags"`
+}
+
+// ReserveMutationInput configures atomic acquisition of a per-entity mutation
+// reservation.
+type ReserveMutationInput struct {
+	Action                string
+	CandidateOpTime       uint64
+	AuthorKey             string
+	ReservedAt            int64
+	SupersedeUpdateResvID int64 // non-zero only when a revoke/tombstone supersedes an existing update reservation
+}
+
+// PendingMutationOp carries pre-submit op identity and target state persisted
+// onto a held reservation before network submission.
+type PendingMutationOp struct {
+	OpHash    string
+	OpTime    uint64
+	AuthorKey string
+	UpdatedAt int64
+	UserState *PendingUserUpdate
+}
+
+// MutationReservation represents one persisted row in entity_mutation_reservations.
+type MutationReservation struct {
+	ID               int64
+	NetworkID        string
+	EntityType       string
+	EntityID         string
+	Action           string
+	State            string
+	ExpectedOpHash   string
+	ExpectedOpTime   uint64
+	PendingOpHash    string
+	PendingOpTime    uint64
+	PendingAuthorKey string
+	PendingUpdatedAt int64
+	PendingUserState *PendingUserUpdate
+	CreatedAt        int64
+	UpdatedAt        int64
+}
+
+// ReconcileReport summarizes one pass of reservation reconciliation against
+// network authorities.
+type ReconcileReport struct {
+	Checked   int
+	Committed int
+	Released  int
+	Deferred  int
+	Errors    []error
+}
+
 // User matches components.schemas.User in api/openapi.yaml.
 type User struct {
 	ID           string   `json:"id"`

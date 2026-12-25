@@ -8,6 +8,7 @@ import (
 	"go.laravel.com/db"
 	"go.laravel.com/db/sqlite"
 	"go.laravel.com/laraveltest"
+	"go.laravel.com/schema"
 
 	"meshvpn.local/admin-api/database/migrations"
 )
@@ -286,5 +287,175 @@ func TestMigrationsRunAndAuditLogsAreAppendOnly(t *testing.T) {
 		netID, "device", dev1, "tombstone", "", -1, now, now,
 	); err == nil {
 		t.Fatal("expected negative expected_op_time to be rejected")
+	}
+	if _, err := db.Exec(ctx,
+		`insert into entity_mutation_reservations (network_id, entity_type, entity_id, action, state, expected_op_hash, expected_op_time, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		netID, "device", dev1, "tombstone", "bogus", "", 0, now, now,
+	); err == nil {
+		t.Fatal("expected invalid reservation state to be rejected")
+	}
+	if _, err := db.Exec(ctx,
+		`insert into entity_mutation_reservations (network_id, entity_type, entity_id, action, expected_op_hash, expected_op_time, pending_op_time, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		netID, "device", dev1, "tombstone", "", 0, -1, now, now,
+	); err == nil {
+		t.Fatal("expected negative pending_op_time to be rejected")
+	}
+	if _, err := db.Exec(ctx,
+		`insert into entity_mutation_reservations (network_id, entity_type, entity_id, action, expected_op_hash, expected_op_time, pending_updated_at_ms, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		netID, "device", dev1, "tombstone", "", 0, -1, now, now,
+	); err == nil {
+		t.Fatal("expected negative pending_updated_at_ms to be rejected")
+	}
+}
+
+func TestMigration000014RetrySafeAfterMidwayFailure(t *testing.T) {
+	const targetName = "0001_01_01_000014_add_user_device_mutation_reservations"
+
+	var before14 []db.Migration
+	var mig14 db.Migration
+	found := false
+	for _, m := range migrations.All {
+		if m.Name == targetName {
+			mig14 = m
+			found = true
+			break
+		}
+		before14 = append(before14, m)
+	}
+	if !found {
+		t.Fatalf("migration %s not found in migrations.All", targetName)
+	}
+
+	requiredResvCols := []string{
+		"state",
+		"pending_op_hash",
+		"pending_op_time",
+		"pending_author_key",
+		"pending_updated_at_ms",
+		"pending_state_json",
+	}
+
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, conn *db.DB)
+	}{
+		{
+			name: "failed after altering users",
+			setup: func(t *testing.T, conn *db.DB) {
+				t.Helper()
+				if err := schema.Alter(conn.Context(t.Context()), "users", func(table *schema.Blueprint) {
+					table.BigInteger("op_time").Default(0)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "failed after altering users and devices",
+			setup: func(t *testing.T, conn *db.DB) {
+				t.Helper()
+				ctx := conn.Context(t.Context())
+				if err := schema.Alter(ctx, "users", func(table *schema.Blueprint) {
+					table.BigInteger("op_time").Default(0)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := schema.Alter(ctx, "devices", func(table *schema.Blueprint) {
+					table.BigInteger("op_time").Default(0)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "failed after creating earlier reservation table without pending columns",
+			setup: func(t *testing.T, conn *db.DB) {
+				t.Helper()
+				ctx := conn.Context(t.Context())
+				if err := schema.Alter(ctx, "users", func(table *schema.Blueprint) {
+					table.BigInteger("op_time").Default(0)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := schema.Alter(ctx, "devices", func(table *schema.Blueprint) {
+					table.BigInteger("op_time").Default(0)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := schema.Create(ctx, "entity_mutation_reservations", func(table *schema.Blueprint) {
+					table.ID()
+					table.String("network_id").Length(128)
+					table.String("entity_type").Length(16)
+					table.String("entity_id").Length(64)
+					table.String("action").Length(16)
+					table.String("expected_op_hash").Length(64).Default("")
+					table.BigInteger("expected_op_time").Default(0)
+					table.TimestampTZ("created_at")
+					table.TimestampTZ("updated_at")
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "failed after full DDL before recording migration row",
+			setup: func(t *testing.T, conn *db.DB) {
+				t.Helper()
+				if err := mig14.Run(conn.Context(t.Context())); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := db.Open(db.Config{URL: "sqlite::memory:"}, sqlite.Driver)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close() }()
+
+			ctx := t.Context()
+			if _, err := (db.Migrator{DB: conn, Migrations: before14}).Migrate(ctx); err != nil {
+				t.Fatalf("migrate 0..13: %v", err)
+			}
+			tc.setup(t, conn)
+
+			// Retry full migration set including 000014.
+			ran, err := (db.Migrator{DB: conn, Migrations: migrations.All}).Migrate(ctx)
+			if err != nil {
+				t.Fatalf("retry migration 000014: %v", err)
+			}
+			if ran != 1 {
+				t.Fatalf("expected 1 migration applied on retry, got %d", ran)
+			}
+
+			// Re-running migration 000014 body directly must also remain idempotent.
+			if err := mig14.Run(conn.Context(ctx)); err != nil {
+				t.Fatalf("second direct run of migration 000014 failed: %v", err)
+			}
+
+			dbCtx := conn.Context(ctx)
+			for _, pair := range [][2]string{{"users", "op_time"}, {"devices", "op_time"}} {
+				ok, err := schema.HasColumn(dbCtx, pair[0], pair[1])
+				if err != nil || !ok {
+					t.Fatalf("expected column %s.%s to exist: ok=%v err=%v", pair[0], pair[1], ok, err)
+				}
+			}
+			ok, err := schema.HasTable(dbCtx, "entity_mutation_reservations")
+			if err != nil || !ok {
+				t.Fatalf("expected table entity_mutation_reservations to exist: ok=%v err=%v", ok, err)
+			}
+			for _, col := range requiredResvCols {
+				has, err := schema.HasColumn(dbCtx, "entity_mutation_reservations", col)
+				if err != nil || !has {
+					t.Fatalf("expected column entity_mutation_reservations.%s to exist: ok=%v err=%v", col, has, err)
+				}
+			}
+		})
 	}
 }

@@ -11,11 +11,12 @@ import (
 
 	"meshvpn.local/admin-api/internal/domain"
 	"meshvpn.local/admin-api/internal/domain/users"
+	"meshvpn.local/core/hlc"
 )
 
 const (
-	entityTypeUser   = "user"
-	entityTypeDevice = "device"
+	entityTypeUser   = users.EntityTypeUser
+	entityTypeDevice = users.EntityTypeDevice
 )
 
 // UsersStore implements domain/users.Store using go.laravel.com/db.
@@ -187,12 +188,92 @@ func (UsersStore) SaveUser(ctx context.Context, networkID string, user users.Use
 	return mapDBError(err)
 }
 
+func minEntityHLC(opTime uint64, updatedAtMs int64) uint64 {
+	if opTime > 0 {
+		return opTime
+	}
+	if updatedAtMs > 0 && updatedAtMs <= hlc.MaxPhysical {
+		return hlc.New(updatedAtMs, 0).Uint64()
+	}
+	return 0
+}
+
+type mutationReservationRow struct {
+	ID                 int64     `db:"id"`
+	NetworkID          string    `db:"network_id"`
+	EntityType         string    `db:"entity_type"`
+	EntityID           string    `db:"entity_id"`
+	Action             string    `db:"action"`
+	State              string    `db:"state"`
+	ExpectedOpHash     string    `db:"expected_op_hash"`
+	ExpectedOpTime     int64     `db:"expected_op_time"`
+	PendingOpHash      string    `db:"pending_op_hash"`
+	PendingOpTime      int64     `db:"pending_op_time"`
+	PendingAuthorKey   string    `db:"pending_author_key"`
+	PendingUpdatedAtMs int64     `db:"pending_updated_at_ms"`
+	PendingStateJSON   string    `db:"pending_state_json"`
+	CreatedAt          time.Time `db:"created_at"`
+	UpdatedAt          time.Time `db:"updated_at"`
+}
+
+const mutationReservationSelectColumns = `
+	id, network_id, entity_type, entity_id, action, state,
+	expected_op_hash, expected_op_time, pending_op_hash, pending_op_time,
+	pending_author_key, pending_updated_at_ms, pending_state_json,
+	created_at, updated_at
+`
+
+func toDomainMutationReservation(r mutationReservationRow) (users.MutationReservation, error) {
+	var pendingState *users.PendingUserUpdate
+	if r.PendingStateJSON != "" {
+		var p users.PendingUserUpdate
+		if err := json.Unmarshal([]byte(r.PendingStateJSON), &p); err != nil {
+			return users.MutationReservation{}, fmt.Errorf("decode pending_state_json for reservation %d: %w", r.ID, err)
+		}
+		if p.Groups == nil {
+			p.Groups = []string{}
+		}
+		if p.Tags == nil {
+			p.Tags = []string{}
+		}
+		pendingState = &p
+	}
+	state := r.State
+	if state == "" {
+		state = users.ReservationStatePending
+	}
+	return users.MutationReservation{
+		ID:               r.ID,
+		NetworkID:        r.NetworkID,
+		EntityType:       r.EntityType,
+		EntityID:         r.EntityID,
+		Action:           r.Action,
+		State:            state,
+		ExpectedOpHash:   r.ExpectedOpHash,
+		ExpectedOpTime:   uint64(max(r.ExpectedOpTime, 0)),
+		PendingOpHash:    r.PendingOpHash,
+		PendingOpTime:    uint64(max(r.PendingOpTime, 0)),
+		PendingAuthorKey: r.PendingAuthorKey,
+		PendingUpdatedAt: max(r.PendingUpdatedAtMs, 0),
+		PendingUserState: pendingState,
+		CreatedAt:        r.CreatedAt.UTC().UnixMilli(),
+		UpdatedAt:        r.UpdatedAt.UTC().UnixMilli(),
+	}, nil
+}
+
 // ReserveUserMutation atomically acquires a durable per-user mutation lock and
-// captures the authoritative user snapshot (including ExpectedOpHash and
-// ExpectedOpTime) before an oplog mutation is signed or submitted.
-func (UsersStore) ReserveUserMutation(ctx context.Context, networkID, userID, action string, reservedAt int64) (users.UserMutationReservation, error) {
-	if action != users.MutationActionUpdate && action != users.MutationActionRevoke {
+// captures the authoritative user snapshot (including ExpectedOpHash,
+// ExpectedOpTime, and a strictly monotonic PendingOpTime) before an oplog
+// mutation is signed or submitted. When Action is MutationActionRevoke and
+// SupersedeUpdateResvID is non-zero, it atomically replaces that pending update
+// reservation with a revoke reservation whose PendingOpTime is strictly higher
+// than the superseded update's PendingOpTime.
+func (UsersStore) ReserveUserMutation(ctx context.Context, networkID, userID string, in users.ReserveMutationInput) (users.UserMutationReservation, error) {
+	if in.Action != users.MutationActionUpdate && in.Action != users.MutationActionRevoke {
 		return users.UserMutationReservation{}, &domain.ValidationError{Field: "action", Message: "invalid user mutation action"}
+	}
+	if in.SupersedeUpdateResvID > 0 && in.Action != users.MutationActionRevoke {
+		return users.UserMutationReservation{}, domain.ErrConflict
 	}
 	var out users.UserMutationReservation
 	err := db.Transaction(ctx, func(txCtx context.Context) error {
@@ -206,44 +287,79 @@ func (UsersStore) ReserveUserMutation(ctx context.Context, networkID, userID, ac
 		if u.OpTime > math.MaxInt64 {
 			return domain.ErrConflict
 		}
-		if action == users.MutationActionRevoke {
-			type countRow struct {
-				Cnt int64 `db:"cnt"`
+
+		floor := minEntityHLC(u.OpTime, u.UpdatedAt)
+		pendingOpTime := in.CandidateOpTime
+		if pendingOpTime <= floor {
+			pendingOpTime = floor + 1
+		}
+
+		if in.SupersedeUpdateResvID > 0 {
+			existingRow, err := db.SelectOne[mutationReservationRow](txCtx,
+				"select "+mutationReservationSelectColumns+`
+				 from entity_mutation_reservations
+				 where id = ? and network_id = ? and entity_type = ? and entity_id = ? and action = ?`,
+				in.SupersedeUpdateResvID, networkID, entityTypeUser, userID, users.MutationActionUpdate,
+			)
+			if err != nil {
+				return domain.ErrConflict
 			}
-			pendingSlots, err := db.SelectOne[countRow](txCtx,
-				"select count(*) as cnt from device_slot_reservations where network_id = ? and user_id = ?",
-				networkID, userID,
+			heldOpTime := uint64(max(existingRow.PendingOpTime, 0))
+			if heldOpTime >= pendingOpTime {
+				pendingOpTime = heldOpTime + 1
+			}
+			delRes, err := db.Exec(txCtx, `
+				delete from entity_mutation_reservations
+				where id = ? and network_id = ? and entity_type = ? and entity_id = ? and action = ?
+			`,
+				in.SupersedeUpdateResvID, networkID, entityTypeUser, userID, users.MutationActionUpdate,
 			)
 			if err != nil {
 				return mapDBError(err)
 			}
-			if pendingSlots.Cnt > 0 {
+			dn, err := delRes.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if dn != 1 {
 				return domain.ErrConflict
 			}
 		}
 
-		now := time.UnixMilli(reservedAt).UTC()
+		if pendingOpTime > math.MaxInt64 {
+			return domain.ErrConflict
+		}
+
+		now := time.UnixMilli(in.ReservedAt).UTC()
 		id, err := db.Table("entity_mutation_reservations").InsertGetID(txCtx, db.Values{
-			"network_id":       networkID,
-			"entity_type":      entityTypeUser,
-			"entity_id":        userID,
-			"action":           action,
-			"expected_op_hash": u.OpHash,
-			"expected_op_time": int64(u.OpTime),
-			"created_at":       now,
-			"updated_at":       now,
+			"network_id":            networkID,
+			"entity_type":           entityTypeUser,
+			"entity_id":             userID,
+			"action":                in.Action,
+			"state":                 users.ReservationStatePending,
+			"expected_op_hash":      u.OpHash,
+			"expected_op_time":      int64(u.OpTime),
+			"pending_op_hash":       "",
+			"pending_op_time":       int64(pendingOpTime),
+			"pending_author_key":    in.AuthorKey,
+			"pending_updated_at_ms": max(in.ReservedAt, 0),
+			"pending_state_json":    "",
+			"created_at":            now,
+			"updated_at":            now,
 		})
 		if err != nil {
 			return mapDBError(err)
 		}
 
 		out = users.UserMutationReservation{
-			ID:             id,
-			User:           u,
-			Action:         action,
-			ExpectedOpHash: u.OpHash,
-			ExpectedOpTime: u.OpTime,
-			ReservedAt:     reservedAt,
+			ID:               id,
+			User:             u,
+			Action:           in.Action,
+			ExpectedOpHash:   u.OpHash,
+			ExpectedOpTime:   u.OpTime,
+			PendingOpTime:    pendingOpTime,
+			PendingAuthorKey: in.AuthorKey,
+			ReservedAt:       in.ReservedAt,
 		}
 		return nil
 	})
@@ -389,6 +505,12 @@ func (UsersStore) CommitUserRevoke(ctx context.Context, networkID string, resv u
 		}
 		if un != 1 {
 			return domain.ErrConflict
+		}
+		if _, err := db.Exec(txCtx,
+			"delete from device_slot_reservations where network_id = ? and user_id = ?",
+			networkID, resv.User.ID,
+		); err != nil {
+			return mapDBError(err)
 		}
 		return nil
 	})
@@ -783,9 +905,11 @@ func (UsersStore) ReleaseDeviceSlotReservation(ctx context.Context, networkID, d
 
 // ReserveDeviceMutation atomically acquires a durable per-device mutation lock
 // and captures the authoritative device snapshot before a Revoke or Tombstone
-// op is signed or submitted.
-func (UsersStore) ReserveDeviceMutation(ctx context.Context, networkID, deviceID, action string, reservedAt int64) (users.DeviceMutationReservation, error) {
-	if action != users.MutationActionRevoke && action != users.MutationActionTombstone {
+// op is signed or submitted. When SupersedeUpdateResvID is non-zero, it
+// atomically replaces that pending update reservation with a strictly higher
+// PendingOpTime so revocation/tombstone wins in the oplog.
+func (UsersStore) ReserveDeviceMutation(ctx context.Context, networkID, deviceID string, in users.ReserveMutationInput) (users.DeviceMutationReservation, error) {
+	if in.Action != users.MutationActionRevoke && in.Action != users.MutationActionTombstone {
 		return users.DeviceMutationReservation{}, &domain.ValidationError{Field: "action", Message: "invalid device mutation action"}
 	}
 	var out users.DeviceMutationReservation
@@ -801,28 +925,78 @@ func (UsersStore) ReserveDeviceMutation(ctx context.Context, networkID, deviceID
 			return domain.ErrConflict
 		}
 
-		now := time.UnixMilli(reservedAt).UTC()
+		floor := minEntityHLC(dev.OpTime, dev.UpdatedAt)
+		pendingOpTime := in.CandidateOpTime
+		if pendingOpTime <= floor {
+			pendingOpTime = floor + 1
+		}
+
+		if in.SupersedeUpdateResvID > 0 {
+			existingRow, err := db.SelectOne[mutationReservationRow](txCtx,
+				"select "+mutationReservationSelectColumns+`
+				 from entity_mutation_reservations
+				 where id = ? and network_id = ? and entity_type = ? and entity_id = ? and action = ?`,
+				in.SupersedeUpdateResvID, networkID, entityTypeDevice, deviceID, users.MutationActionUpdate,
+			)
+			if err != nil {
+				return domain.ErrConflict
+			}
+			heldOpTime := uint64(max(existingRow.PendingOpTime, 0))
+			if heldOpTime >= pendingOpTime {
+				pendingOpTime = heldOpTime + 1
+			}
+			delRes, err := db.Exec(txCtx, `
+				delete from entity_mutation_reservations
+				where id = ? and network_id = ? and entity_type = ? and entity_id = ? and action = ?
+			`,
+				in.SupersedeUpdateResvID, networkID, entityTypeDevice, deviceID, users.MutationActionUpdate,
+			)
+			if err != nil {
+				return mapDBError(err)
+			}
+			dn, err := delRes.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if dn != 1 {
+				return domain.ErrConflict
+			}
+		}
+
+		if pendingOpTime > math.MaxInt64 {
+			return domain.ErrConflict
+		}
+
+		now := time.UnixMilli(in.ReservedAt).UTC()
 		id, err := db.Table("entity_mutation_reservations").InsertGetID(txCtx, db.Values{
-			"network_id":       networkID,
-			"entity_type":      entityTypeDevice,
-			"entity_id":        deviceID,
-			"action":           action,
-			"expected_op_hash": dev.OpHash,
-			"expected_op_time": int64(dev.OpTime),
-			"created_at":       now,
-			"updated_at":       now,
+			"network_id":            networkID,
+			"entity_type":           entityTypeDevice,
+			"entity_id":             deviceID,
+			"action":                in.Action,
+			"state":                 users.ReservationStatePending,
+			"expected_op_hash":      dev.OpHash,
+			"expected_op_time":      int64(dev.OpTime),
+			"pending_op_hash":       "",
+			"pending_op_time":       int64(pendingOpTime),
+			"pending_author_key":    in.AuthorKey,
+			"pending_updated_at_ms": max(in.ReservedAt, 0),
+			"pending_state_json":    "",
+			"created_at":            now,
+			"updated_at":            now,
 		})
 		if err != nil {
 			return mapDBError(err)
 		}
 
 		out = users.DeviceMutationReservation{
-			ID:             id,
-			Device:         dev,
-			Action:         action,
-			ExpectedOpHash: dev.OpHash,
-			ExpectedOpTime: dev.OpTime,
-			ReservedAt:     reservedAt,
+			ID:               id,
+			Device:           dev,
+			Action:           in.Action,
+			ExpectedOpHash:   dev.OpHash,
+			ExpectedOpTime:   dev.OpTime,
+			PendingOpTime:    pendingOpTime,
+			PendingAuthorKey: in.AuthorKey,
+			ReservedAt:       in.ReservedAt,
 		}
 		return nil
 	})
@@ -899,6 +1073,114 @@ func (UsersStore) ReleaseDeviceMutationReservation(ctx context.Context, networkI
 		reservationID, networkID, entityTypeDevice, deviceID,
 	)
 	return mapDBError(err)
+}
+
+// RecordMutationPendingOp persists op identification and optional target state
+// onto a held reservation before network submission. Returns domain.ErrConflict
+// if the reservation was already superseded or released.
+func (UsersStore) RecordMutationPendingOp(ctx context.Context, networkID string, reservationID int64, pending users.PendingMutationOp) error {
+	if reservationID <= 0 {
+		return domain.ErrConflict
+	}
+	if pending.OpTime > math.MaxInt64 {
+		return &domain.ValidationError{Field: "opTime", Message: "opTime exceeds int64 range"}
+	}
+	var stateJSON string
+	hasState := pending.UserState != nil
+	if hasState {
+		raw, err := json.Marshal(pending.UserState)
+		if err != nil {
+			return fmt.Errorf("encode pending_state_json: %w", err)
+		}
+		stateJSON = string(raw)
+	}
+	now := time.UnixMilli(pending.UpdatedAt).UTC()
+	res, err := db.Exec(ctx, `
+		update entity_mutation_reservations
+		set pending_op_hash = case when ? <> '' then ? else pending_op_hash end,
+		    pending_op_time = case when ? > 0 then ? else pending_op_time end,
+		    pending_author_key = case when ? <> '' then ? else pending_author_key end,
+		    pending_updated_at_ms = case when ? > 0 then ? else pending_updated_at_ms end,
+		    pending_state_json = case when ? then ? else pending_state_json end,
+		    updated_at = ?
+		where id = ? and network_id = ?
+	`,
+		pending.OpHash, pending.OpHash,
+		int64(pending.OpTime), int64(pending.OpTime),
+		pending.AuthorKey, pending.AuthorKey,
+		pending.UpdatedAt, pending.UpdatedAt,
+		hasState, stateJSON,
+		now,
+		reservationID, networkID,
+	)
+	if err != nil {
+		return mapDBError(err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return domain.ErrConflict
+	}
+	return nil
+}
+
+// MarkMutationReservationAmbiguous transitions a held reservation to the
+// ambiguous state so startup and lazy reconciliation resolve it immediately
+// without waiting for the staleness timeout.
+func (UsersStore) MarkMutationReservationAmbiguous(ctx context.Context, networkID string, reservationID int64, opHash string, updatedAt int64) error {
+	if reservationID <= 0 {
+		return nil
+	}
+	now := time.UnixMilli(updatedAt).UTC()
+	_, err := db.Exec(ctx, `
+		update entity_mutation_reservations
+		set state = ?,
+		    pending_op_hash = case when ? <> '' then ? else pending_op_hash end,
+		    updated_at = ?
+		where id = ? and network_id = ?
+	`,
+		users.ReservationStateAmbiguous,
+		opHash, opHash,
+		now,
+		reservationID, networkID,
+	)
+	return mapDBError(err)
+}
+
+// GetMutationReservation loads the active mutation reservation for a single entity.
+func (UsersStore) GetMutationReservation(ctx context.Context, networkID, entityType, entityID string) (users.MutationReservation, error) {
+	row, err := db.SelectOne[mutationReservationRow](ctx,
+		"select "+mutationReservationSelectColumns+`
+		 from entity_mutation_reservations
+		 where network_id = ? and entity_type = ? and entity_id = ?`,
+		networkID, entityType, entityID,
+	)
+	if err != nil {
+		return users.MutationReservation{}, mapDBError(err)
+	}
+	return toDomainMutationReservation(row)
+}
+
+// ListMutationReservations returns all persisted mutation reservations ordered
+// by id ascending for startup and periodic reconciliation.
+func (UsersStore) ListMutationReservations(ctx context.Context) ([]users.MutationReservation, error) {
+	rows, err := db.Select[mutationReservationRow](ctx,
+		"select "+mutationReservationSelectColumns+" from entity_mutation_reservations order by id asc",
+	)
+	if err != nil {
+		return nil, mapDBError(err)
+	}
+	out := make([]users.MutationReservation, 0, len(rows))
+	for _, r := range rows {
+		m, err := toDomainMutationReservation(r)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, nil
 }
 
 // MarkDeviceRevoked transitions an unrevoked device to revoked = true with

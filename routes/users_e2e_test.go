@@ -2,6 +2,7 @@ package routes_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/tls"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,13 +42,14 @@ import (
 )
 
 type usersAuthorityHarness struct {
-	chain     *chain.Chain
-	netID     chain.Hash
-	netIDHex  string
-	authSrv   *httptest.Server
-	syncStore *sync.MemStore
-	peersJSON string
-	nowMs     int64
+	chain       *chain.Chain
+	netID       chain.Hash
+	netIDHex    string
+	authSrv     *httptest.Server
+	syncStore   *sync.MemStore
+	peersJSON   string
+	nowMs       int64
+	unreachable atomic.Bool
 }
 
 func newUsersAuthorityHarness(t *testing.T, rootKey, authKey, delegatedKey meshcrypto.PrivateKey, role uint8, scopes ...string) *usersAuthorityHarness {
@@ -120,8 +123,21 @@ func newUsersAuthorityHarness(t *testing.T, rootKey, authKey, delegatedKey meshc
 		Clock:       fixedSyncClock(nowMs + 5000),
 	})
 
+	h := &usersAuthorityHarness{
+		chain:     c,
+		netID:     netID,
+		netIDHex:  hex.EncodeToString(netID[:]),
+		syncStore: syncStore,
+		nowMs:     nowMs,
+	}
+
 	delPub := delegatedKey.Public()
 	authSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h.unreachable.Load() {
+			w.Header().Set("Content-Type", "application/cbor")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
@@ -173,15 +189,9 @@ func newUsersAuthorityHarness(t *testing.T, rootKey, authKey, delegatedKey meshc
 		t.Fatal(err)
 	}
 
-	return &usersAuthorityHarness{
-		chain:     c,
-		netID:     netID,
-		netIDHex:  hex.EncodeToString(netID[:]),
-		authSrv:   authSrv,
-		syncStore: syncStore,
-		peersJSON: string(peersRaw),
-		nowMs:     nowMs,
-	}
+	h.authSrv = authSrv
+	h.peersJSON = string(peersRaw)
+	return h
 }
 
 func (h *usersAuthorityHarness) compileState(t *testing.T) (*oplog.State, *compile.State) {
@@ -558,5 +568,113 @@ func TestUsersAndDevicesDelegatedAdminKeyFullLifecycleEndToEnd(t *testing.T) {
 	}
 	if stored.LastSeq != 7 || stored.PrevOpHash == "" || stored.PendingOp != nil {
 		t.Fatalf("unexpected signer state: seq=%d prev=%q pending=%+v", stored.LastSeq, stored.PrevOpHash, stored.PendingOp)
+	}
+}
+
+func TestUsersStartupReconciliationTickAndEmergencyRevokeEndToEnd(t *testing.T) {
+	rootKey := testKey(t, 91)
+	authKey := testKey(t, 92)
+	adminKey := testKey(t, 93)
+	kekHex := strings.Repeat("8c", 32)
+
+	h := newUsersAuthorityHarness(t, rootKey, authKey, adminKey, chain.RoleAdmin, "users:write")
+	client, authHeader := bootWiredUsersClient(t, h.netIDHex, kekHex)
+
+	if err := runImportSigner(t, client, hex.EncodeToString(adminKey.Seed()),
+		"--network", h.netIDHex, "--role", "admin", "--peers", h.peersJSON, "--key-stdin"); err != nil {
+		t.Fatalf("import delegated admin key: %v", err)
+	}
+
+	// Create user via HTTP API.
+	uResp := client.WithHeader("Authorization", authHeader).
+		PostJSON("/api/v1/networks/"+h.netIDHex+"/users", map[string]any{"displayName": "eve"})
+	uResp.AssertStatus(http.StatusCreated)
+	var u users.User
+	if err := json.Unmarshal([]byte(uResp.Body), &u); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a crash right after SubmitUserPut (suspend) was accepted by the
+	// real TLS 1.3 mTLS authority, before CommitUserUpdate ran.
+	ctx := client.Context()
+	sub, err := services.From(ctx).Signers.ResolveUsers(ctx, h.netIDHex)
+	if err != nil {
+		t.Fatalf("ResolveUsers: %v", err)
+	}
+	kid := sub.KeyID()
+	kidHex := hex.EncodeToString(kid[:])
+	nowMs := time.Now().UTC().UnixMilli()
+	resv, err := (dbstore.UsersStore{}).ReserveUserMutation(ctx, h.netIDHex, u.ID, users.ReserveMutationInput{
+		Action:          users.MutationActionUpdate,
+		CandidateOpTime: hlc.New(nowMs, 0).Uint64() + 10,
+		AuthorKey:       kidHex,
+		ReservedAt:      nowMs,
+	})
+	if err != nil {
+		t.Fatalf("ReserveUserMutation: %v", err)
+	}
+	if err := (dbstore.UsersStore{}).RecordMutationPendingOp(ctx, h.netIDHex, resv.ID, users.PendingMutationOp{
+		OpTime:    resv.PendingOpTime,
+		AuthorKey: kidHex,
+		UpdatedAt: nowMs,
+		UserState: &users.PendingUserUpdate{
+			DisplayName: u.DisplayName,
+			Status:      users.UserStatusSuspended,
+			CredGen:     u.CredGen,
+			Groups:      []string{},
+			Tags:        []string{},
+		},
+	}); err != nil {
+		t.Fatalf("RecordMutationPendingOp: %v", err)
+	}
+	uidBytes, _ := hex.DecodeString(u.ID)
+	submitCtx := controlplane.WithBeforeSubmit(ctx, func(bCtx context.Context, opHash oplog.Hash) error {
+		return (dbstore.UsersStore{}).RecordMutationPendingOp(bCtx, h.netIDHex, resv.ID, users.PendingMutationOp{
+			OpHash:    hex.EncodeToString(opHash[:]),
+			UpdatedAt: nowMs,
+		})
+	})
+	if _, _, err := sub.SubmitUserPut(submitCtx, controlplane.UserPut{
+		UserID: uidBytes,
+		Status: controlplane.UserStatusSuspended,
+		Time:   resv.PendingOpTime,
+	}); err != nil {
+		t.Fatalf("SubmitUserPut: %v", err)
+	}
+
+	// 1. While authority is unreachable, startup tick reports an error and keeps
+	// the reservation intact without releasing or modifying the user.
+	h.unreachable.Store(true)
+	if err := client.Tick(bootstrap.UsersReconcileTickName); err == nil {
+		t.Fatal("expected startup reconcile tick to return error while authority is unreachable")
+	}
+	if _, err := (dbstore.UsersStore{}).GetMutationReservation(ctx, h.netIDHex, users.EntityTypeUser, u.ID); err != nil {
+		t.Fatalf("expected reservation preserved while authority unreachable: %v", err)
+	}
+
+	// 2. Authority comes back online: startup tick queries real SyncOps over
+	// TLS 1.3 mTLS, commits the accepted suspend update, and clears the reservation.
+	h.unreachable.Store(false)
+	if err := client.Tick(bootstrap.UsersReconcileTickName); err != nil {
+		t.Fatalf("startup reconcile tick after authority recovery: %v", err)
+	}
+	showResp := client.WithHeader("Authorization", authHeader).
+		Get("/api/v1/networks/" + h.netIDHex + "/users/" + u.ID)
+	showResp.AssertStatus(http.StatusOK)
+	var afterReconcile users.User
+	if err := json.Unmarshal([]byte(showResp.Body), &afterReconcile); err != nil {
+		t.Fatal(err)
+	}
+	if afterReconcile.Status != users.UserStatusSuspended || afterReconcile.Revoked {
+		t.Fatalf("expected user reconciled to suspended, got %+v", afterReconcile)
+	}
+
+	// 3. Emergency DELETE /users/{id} succeeds with 204 and compiled oplog has 0 active users.
+	client.WithHeader("Authorization", authHeader).
+		Delete("/api/v1/networks/" + h.netIDHex + "/users/" + u.ID).
+		AssertStatus(http.StatusNoContent)
+	_, cst := h.compileState(t)
+	if len(cst.Users) != 0 {
+		t.Fatalf("expected 0 compiled users after emergency revoke, got %+v", cst.Users)
 	}
 }
