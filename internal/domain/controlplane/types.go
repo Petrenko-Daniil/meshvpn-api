@@ -1,11 +1,11 @@
-// Package controlplane implements delegated res:lease operation building,
-// author-chain signing, encrypted delegated-key storage helpers, and narrow
-// ports for persisted signer state and the authority client.
+// Package controlplane implements delegated oplog operation building (res:lease,
+// users:create, and non-root admin users:write), author-chain signing, encrypted
+// delegated-key storage helpers, and narrow ports for persisted signer state
+// and the authority client.
 //
-// Per ADR-0034 §4 and ADR-0037 §3, the hosted admin backend never holds root
-// keys and never signs users:write operations (users, devices, groups). This
-// package reuses api/internal/domain/signing and restricts signing to
-// res:lease (EntitySeatLease) operations.
+// Per ADR-0034 §4, ADR-0037 §3, and ADR-0041 (with its 2026-12-24 addendum),
+// the backend never holds root or recovery keys and never accepts users:write
+// on RoleService keys; hosted service keys use users:create and res:lease.
 //
 // EntityNode signing (nodes:write / nodes:revoke) is intentionally omitted
 // until the project lead decides whether delegated keys on the hosted backend

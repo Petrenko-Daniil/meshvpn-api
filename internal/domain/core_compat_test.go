@@ -67,10 +67,11 @@ func TestWorkspaceCoreAndSpecCompat(t *testing.T) {
 }
 
 // TestDelegatedSigningEndToEnd builds a chain.State with a root key, a
-// forbidden users:write admin key, and a delegated RoleService key with
-// res:lease. It checks that root and users:write keys are rejected, signs a
-// SeatLease op with res:lease, validates it via oplog.Evaluator, and verifies
-// that users:write, unauthorized, and chain-like ops are rejected.
+// forbidden users:write service key, a delegated RoleService key with
+// res:lease + users:create, and a delegated RoleAdmin key with users:write.
+// It checks that root and service+users:write keys are rejected, verifies
+// res:lease and users:create ops via oplog.Evaluator, and confirms that
+// unauthorized and chain-like ops are rejected.
 func TestDelegatedSigningEndToEnd(t *testing.T) {
 	root, err := meshcrypto.NewKeyFromSeed(bytes.Repeat([]byte{0x01}, meshcrypto.SeedSize))
 	if err != nil {
@@ -80,13 +81,13 @@ func TestDelegatedSigningEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("delegated key: %v", err)
 	}
-	usersAdmin, err := meshcrypto.NewKeyFromSeed(bytes.Repeat([]byte{0x03}, meshcrypto.SeedSize))
+	usersService, err := meshcrypto.NewKeyFromSeed(bytes.Repeat([]byte{0x03}, meshcrypto.SeedSize))
 	if err != nil {
-		t.Fatalf("users admin key: %v", err)
+		t.Fatalf("users service key: %v", err)
 	}
 	rootPub := root.Public()
 	delPub := delegated.Public()
-	usersAdminPub := usersAdmin.Public()
+	usersServicePub := usersService.Public()
 
 	c := chain.New()
 	genesis := &chain.AUM{
@@ -142,28 +143,28 @@ func TestDelegatedSigningEndToEnd(t *testing.T) {
 		t.Fatalf("hash addKey: %v", err)
 	}
 
-	addUsersAdmin := &chain.AUM{
+	addUsersService := &chain.AUM{
 		Version: 1,
 		Kind:    chain.KindAddKey,
 		Prev:    addKeyHash[:],
 		Key: &chain.KeyDef{
 			Type:   chain.KeyTypeEd25519,
-			Public: usersAdminPub[:],
-			Role:   chain.RoleAdmin,
-			Weight: 10,
+			Public: usersServicePub[:],
+			Role:   chain.RoleService,
+			Weight: 0,
 			Scopes: []string{"users:write"},
 		},
 		Created: 3,
 	}
-	if err := addUsersAdmin.Sign(root); err != nil {
-		t.Fatalf("sign addUsersAdmin: %v", err)
+	if err := addUsersService.Sign(root); err != nil {
+		t.Fatalf("sign addUsersService: %v", err)
 	}
-	uRaw, err := addUsersAdmin.Encode()
+	uRaw, err := addUsersService.Encode()
 	if err != nil {
-		t.Fatalf("encode addUsersAdmin: %v", err)
+		t.Fatalf("encode addUsersService: %v", err)
 	}
 	if out, err := c.Add(uRaw); err != nil || out != chain.Accepted {
-		t.Fatalf("add users admin key: outcome=%v err=%v", out, err)
+		t.Fatalf("add users service key: outcome=%v err=%v", out, err)
 	}
 
 	head, _ := c.Head()
@@ -175,8 +176,8 @@ func TestDelegatedSigningEndToEnd(t *testing.T) {
 	if _, err := signing.NewDelegatedSigner(st, netID, head, root, 1); !errors.Is(err, signing.ErrForbiddenRole) {
 		t.Fatalf("expected root key to be rejected, got %v", err)
 	}
-	if _, err := signing.NewDelegatedSigner(st, netID, head, usersAdmin, 1); !errors.Is(err, signing.ErrForbiddenScope) {
-		t.Fatalf("expected users:write delegated key to be rejected, got %v", err)
+	if _, err := signing.NewDelegatedSigner(st, netID, head, usersService, 1); !errors.Is(err, signing.ErrForbiddenScope) {
+		t.Fatalf("expected service users:write delegated key to be rejected, got %v", err)
 	}
 
 	signer, err := signing.NewDelegatedSigner(st, netID, head, delegated, 1)
@@ -228,7 +229,7 @@ func TestDelegatedSigningEndToEnd(t *testing.T) {
 		t.Fatalf("expected delegated op to be valid, status=%q", eval.Status(dec))
 	}
 
-	// Signing users:write operations with a delegated signer must fail.
+	// Signing user ops with a res:lease-only delegated signer must fail.
 	userOp := oplog.Op{
 		Version: 1,
 		Seq:     2,
@@ -238,8 +239,8 @@ func TestDelegatedSigningEndToEnd(t *testing.T) {
 			Action: oplog.ActionPut,
 		},
 	}
-	if err := signer.SignOp(&userOp); !errors.Is(err, signing.ErrForbiddenScope) {
-		t.Fatalf("expected users:write user op rejection, got %v", err)
+	if err := signer.SignOp(&userOp); !errors.Is(err, signing.ErrMissingScope) {
+		t.Fatalf("expected missing scope user op rejection, got %v", err)
 	}
 
 	// Signing an unauthorized entity or chain-like unsupported entity must fail.

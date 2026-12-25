@@ -68,8 +68,7 @@ type SeatLeaseTombstone struct {
 }
 
 // Signer wraps a signing.DelegatedSigner and tracks the sequential author-chain
-// cursor (LastSeq, PrevOpHash) in memory. It only builds and signs res:lease
-// (EntitySeatLease) operations.
+// cursor (LastSeq, PrevOpHash) in memory for delegated oplog operations.
 //
 // Callers must persist (Incarnation, LastSeq, PrevOpHash) via SignerStore so
 // the author chain does not fork or restart at seq 1 after process restarts.
@@ -81,9 +80,9 @@ type Signer struct {
 }
 
 // NewSigner constructs a Signer backed by delegated (which already rejects
-// RoleRoot, RoleRecovery, chain:*, and users:write). lastSeq and prevOpHash
-// must be consistent: both zero for a fresh incarnation, or lastSeq > 0 with a
-// non-zero prevOpHash when resuming an existing incarnation.
+// RoleRoot, RoleRecovery, chain:*, and RoleService with users:write). lastSeq
+// and prevOpHash must be consistent: both zero for a fresh incarnation, or
+// lastSeq > 0 with a non-zero prevOpHash when resuming an existing incarnation.
 func NewSigner(delegated *signing.DelegatedSigner, lastSeq uint64, prevOpHash oplog.Hash) (*Signer, error) {
 	if delegated == nil {
 		return nil, ErrNilSigner

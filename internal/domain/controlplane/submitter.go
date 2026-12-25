@@ -9,6 +9,7 @@ import (
 	gosync "sync"
 
 	"meshvpn.local/admin-api/internal/domain"
+	"meshvpn.local/core/chain"
 	"meshvpn.local/core/oplog"
 	"meshvpn.local/core/sync"
 )
@@ -55,6 +56,12 @@ func NewSubmitter(signer *Signer, store SignerStore, client AuthorityClient, clo
 	}, nil
 }
 
+// KeyID returns the delegated signer's chain key identifier.
+func (s *Submitter) KeyID() chain.KeyID { return s.signer.KeyID() }
+
+// KeyDef returns a defensive copy of the delegated signer's chain key definition.
+func (s *Submitter) KeyDef() chain.KeyDef { return s.signer.KeyDef() }
+
 // SubmitSeatLeasePut reserves the next chain slot with the signed
 // EntitySeatLease Put bytes before submitting them to the authority.
 // If a prior op is still pending, it returns ErrPendingOpExists without signing.
@@ -70,6 +77,46 @@ func (s *Submitter) SubmitSeatLeasePut(ctx context.Context, in SeatLeasePut) (*s
 func (s *Submitter) SubmitSeatLeaseTombstone(ctx context.Context, in SeatLeaseTombstone) (*sync.SubmitOpResponse, oplog.Hash, error) {
 	return s.signReserveAndSubmit(ctx, func(lastSeq uint64, prev oplog.Hash) (*oplog.Op, oplog.Hash, []byte, error) {
 		return s.signer.SignSeatLeaseTombstoneAt(in, lastSeq, prev)
+	})
+}
+
+// SubmitUserPut reserves the next chain slot with the signed EntityUser Put
+// bytes before submitting them to the authority.
+func (s *Submitter) SubmitUserPut(ctx context.Context, in UserPut) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	return s.signReserveAndSubmit(ctx, func(lastSeq uint64, prev oplog.Hash) (*oplog.Op, oplog.Hash, []byte, error) {
+		return s.signer.SignUserPutAt(in, lastSeq, prev)
+	})
+}
+
+// SubmitUserTombstone reserves the next chain slot with the signed EntityUser
+// Tombstone bytes before submitting them to the authority.
+func (s *Submitter) SubmitUserTombstone(ctx context.Context, in UserTombstone) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	return s.signReserveAndSubmit(ctx, func(lastSeq uint64, prev oplog.Hash) (*oplog.Op, oplog.Hash, []byte, error) {
+		return s.signer.SignUserTombstoneAt(in, lastSeq, prev)
+	})
+}
+
+// SubmitDevicePut reserves the next chain slot with the signed EntityDevice Put
+// bytes before submitting them to the authority.
+func (s *Submitter) SubmitDevicePut(ctx context.Context, in DevicePut) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	return s.signReserveAndSubmit(ctx, func(lastSeq uint64, prev oplog.Hash) (*oplog.Op, oplog.Hash, []byte, error) {
+		return s.signer.SignDevicePutAt(in, lastSeq, prev)
+	})
+}
+
+// SubmitDeviceTombstone reserves the next chain slot with the signed
+// EntityDevice Tombstone bytes before submitting them to the authority.
+func (s *Submitter) SubmitDeviceTombstone(ctx context.Context, in DeviceTombstone) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	return s.signReserveAndSubmit(ctx, func(lastSeq uint64, prev oplog.Hash) (*oplog.Op, oplog.Hash, []byte, error) {
+		return s.signer.SignDeviceTombstoneAt(in, lastSeq, prev)
+	})
+}
+
+// SubmitDeviceRevoke reserves the next chain slot with the signed EntityDevice
+// Revoke bytes before submitting them to the authority.
+func (s *Submitter) SubmitDeviceRevoke(ctx context.Context, in DeviceRevoke) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	return s.signReserveAndSubmit(ctx, func(lastSeq uint64, prev oplog.Hash) (*oplog.Op, oplog.Hash, []byte, error) {
+		return s.signer.SignDeviceRevokeAt(in, lastSeq, prev)
 	})
 }
 

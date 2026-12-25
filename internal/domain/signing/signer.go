@@ -1,10 +1,15 @@
 // Package signing signs MeshVPN oplog operations using delegated chain keys
 // (RoleAdmin or RoleService) without holding a root key or chain:* scope.
 //
-// Per ADR-0034 section 4 and ADR-0037, delegated admin and service keys must
-// not carry or sign users:write operations (users, devices, groups); those
-// operations are reserved for people signing with root keys until a delegation
-// ADR is accepted. res:lease remains permitted.
+// Per ADR-0034 section 4, ADR-0037 section 3, and ADR-0041 (including its
+// 2026-12-24 addendum):
+//   - RoleRoot, RoleRecovery, unknown roles, and any chain:* scope are always
+//     rejected.
+//   - RoleService keys (hosted web server keys) must never carry users:write;
+//     they may carry users:create for self-created (User, Put) and
+//     (Device, Put) operations alongside res:lease and res:*@own scopes.
+//   - Delegated RoleAdmin keys (non-root, no chain:*) may carry users:create
+//     or users:write for user and device management.
 //
 // This package is plain Go with no framework or engine imports (ADR-0034,
 // ADR-0037). It touches no wall-clock time, randomness, filesystem, or network.
@@ -27,8 +32,11 @@ const (
 	ownSuffix = "@own"
 	// chainScopePrefix forbids both chain:* and any hypothetical chain sub-scope.
 	chainScopePrefix = "chain:"
-	// usersWriteScope is reserved for people signing with root keys (ADR-0034 §4, ADR-0037).
+	// usersWriteScope grants full user/device/group mutations. Forbidden on
+	// RoleService keys per ADR-0041 addendum; permitted only on delegated RoleAdmin keys.
 	usersWriteScope = "users:write"
+	// usersCreateScope grants self-created (User, Put) and (Device, Put) ops (ADR-0041 addendum).
+	usersCreateScope = "users:create"
 )
 
 // Errors returned when constructing a DelegatedSigner or signing an operation.
@@ -78,6 +86,13 @@ var requiredScopes = map[[2]uint8]string{
 	{oplog.EntityQuotaPool, oplog.ActionTombstone}:        "res:policy",
 }
 
+// createScopeActions mirrors core/oplog's createScopeActions table (ADR-0041 addendum):
+// users:create authorizes only (User, Put) and (Device, Put).
+var createScopeActions = map[[2]uint8]bool{
+	{oplog.EntityUser, oplog.ActionPut}:   true,
+	{oplog.EntityDevice, oplog.ActionPut}: true,
+}
+
 // RequiredScope returns the oplog scope required for (entityType, action).
 func RequiredScope(entityType, action uint8) (string, bool) {
 	scope, ok := requiredScopes[[2]uint8{entityType, action}]
@@ -97,7 +112,8 @@ type DelegatedSigner struct {
 
 // NewDelegatedSigner validates key against state and returns a signer bound to
 // (networkID, trustHead, incarnation). Keys with RoleRoot, RoleRecovery, any
-// unknown role, any chain:* scope, or users:write are strictly rejected.
+// unknown role, or any chain:* scope are strictly rejected. RoleService keys
+// carrying users:write are also strictly rejected (ADR-0041 addendum).
 func NewDelegatedSigner(
 	state *chain.State,
 	networkID, trustHead chain.Hash,
@@ -128,8 +144,11 @@ func NewDelegatedSigner(
 		return nil, fmt.Errorf("%w: %d", ErrForbiddenRole, kd.Role)
 	}
 	for _, scope := range kd.Scopes {
-		if scope == chain.ScopeChain || strings.HasPrefix(scope, chainScopePrefix) || scope == usersWriteScope {
+		if scope == chain.ScopeChain || strings.HasPrefix(scope, chainScopePrefix) {
 			return nil, fmt.Errorf("%w: %q", ErrForbiddenScope, scope)
+		}
+		if kd.Role == chain.RoleService && scope == usersWriteScope {
+			return nil, fmt.Errorf("%w: %q is not permitted on service keys (use %q)", ErrForbiddenScope, scope, usersCreateScope)
 		}
 	}
 
@@ -187,14 +206,12 @@ func (s *DelegatedSigner) SignOp(op *oplog.Op) error {
 		return ErrKeyExpired
 	}
 
+	action := [2]uint8{op.Body.Entity.Type, op.Body.Action}
 	scope, ok := RequiredScope(op.Body.Entity.Type, op.Body.Action)
 	if !ok {
 		return fmt.Errorf("%w: entity=%d action=%d", ErrUnsupportedOp, op.Body.Entity.Type, op.Body.Action)
 	}
-	if scope == usersWriteScope {
-		return fmt.Errorf("%w: %q is reserved for root keys until a delegation ADR is accepted", ErrForbiddenScope, scope)
-	}
-	if !hasScope(&s.keyDef, scope) {
+	if !hasScopeForAction(&s.keyDef, action, scope) {
 		return fmt.Errorf("%w: need %q", ErrMissingScope, scope)
 	}
 
@@ -220,11 +237,14 @@ func (s *DelegatedSigner) SignOp(op *oplog.Op) error {
 	return nil
 }
 
-func hasScope(kd *chain.KeyDef, scope string) bool {
+func hasScopeForAction(kd *chain.KeyDef, action [2]uint8, scope string) bool {
 	if kd.HasScope(scope) {
 		return true
 	}
-	return strings.HasPrefix(scope, "res:") && kd.HasScope(scope+ownSuffix)
+	if strings.HasPrefix(scope, "res:") && kd.HasScope(scope+ownSuffix) {
+		return true
+	}
+	return createScopeActions[action] && kd.HasScope(usersCreateScope)
 }
 
 func cloneKeyDef(kd chain.KeyDef) chain.KeyDef {

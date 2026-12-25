@@ -219,9 +219,8 @@ func TestNewDelegatedSignerRejectsForbiddenKeys(t *testing.T) {
 		{name: "admin with chain:*", tag: 13, role: chain.RoleAdmin, scopes: []string{chain.ScopeChain, "res:lease"}, want: signing.ErrForbiddenScope},
 		{name: "service with chain:*", tag: 14, role: chain.RoleService, scopes: []string{chain.ScopeChain}, want: signing.ErrForbiddenScope},
 		{name: "admin with chain sub-scope", tag: 15, role: chain.RoleAdmin, scopes: []string{"chain:write"}, want: signing.ErrForbiddenScope},
-		{name: "admin with users:write", tag: 16, role: chain.RoleAdmin, scopes: []string{"users:write"}, want: signing.ErrForbiddenScope},
 		{name: "service with users:write", tag: 17, role: chain.RoleService, scopes: []string{"users:write"}, want: signing.ErrForbiddenScope},
-		{name: "admin with res:lease and users:write", tag: 18, role: chain.RoleAdmin, scopes: []string{"res:lease", "users:write"}, want: signing.ErrForbiddenScope},
+		{name: "service with res:lease and users:write", tag: 18, role: chain.RoleService, scopes: []string{"res:lease", "users:write"}, want: signing.ErrForbiddenScope},
 	}
 
 	for i, tc := range cases {
@@ -346,7 +345,7 @@ func TestSignOpRejectsUnauthorizedAndInvalid(t *testing.T) {
 		want error
 	}{
 		{
-			name: "forbidden users:write user put",
+			name: "missing scope for user put",
 			op: oplog.Op{
 				Version: 1,
 				Seq:     1,
@@ -356,10 +355,10 @@ func TestSignOpRejectsUnauthorizedAndInvalid(t *testing.T) {
 					Action: oplog.ActionPut,
 				},
 			},
-			want: signing.ErrForbiddenScope,
+			want: signing.ErrMissingScope,
 		},
 		{
-			name: "forbidden users:write user tombstone",
+			name: "missing scope for user tombstone",
 			op: oplog.Op{
 				Version: 1,
 				Seq:     1,
@@ -369,10 +368,10 @@ func TestSignOpRejectsUnauthorizedAndInvalid(t *testing.T) {
 					Action: oplog.ActionTombstone,
 				},
 			},
-			want: signing.ErrForbiddenScope,
+			want: signing.ErrMissingScope,
 		},
 		{
-			name: "forbidden users:write device put",
+			name: "missing scope for device put",
 			op: oplog.Op{
 				Version: 1,
 				Seq:     1,
@@ -382,10 +381,10 @@ func TestSignOpRejectsUnauthorizedAndInvalid(t *testing.T) {
 					Action: oplog.ActionPut,
 				},
 			},
-			want: signing.ErrForbiddenScope,
+			want: signing.ErrMissingScope,
 		},
 		{
-			name: "forbidden users:write device revoke",
+			name: "missing scope for device revoke",
 			op: oplog.Op{
 				Version: 1,
 				Seq:     1,
@@ -395,10 +394,10 @@ func TestSignOpRejectsUnauthorizedAndInvalid(t *testing.T) {
 					Action: oplog.ActionRevoke,
 				},
 			},
-			want: signing.ErrForbiddenScope,
+			want: signing.ErrMissingScope,
 		},
 		{
-			name: "forbidden users:write group put",
+			name: "missing scope for group put",
 			op: oplog.Op{
 				Version: 1,
 				Seq:     1,
@@ -408,10 +407,10 @@ func TestSignOpRejectsUnauthorizedAndInvalid(t *testing.T) {
 					Action: oplog.ActionPut,
 				},
 			},
-			want: signing.ErrForbiddenScope,
+			want: signing.ErrMissingScope,
 		},
 		{
-			name: "forbidden users:write group tombstone",
+			name: "missing scope for group tombstone",
 			op: oplog.Op{
 				Version: 1,
 				Seq:     1,
@@ -421,7 +420,7 @@ func TestSignOpRejectsUnauthorizedAndInvalid(t *testing.T) {
 					Action: oplog.ActionTombstone,
 				},
 			},
-			want: signing.ErrForbiddenScope,
+			want: signing.ErrMissingScope,
 		},
 		{
 			name: "missing scope for network",
@@ -629,4 +628,133 @@ func TestKeyDefReturnsDefensiveCopy(t *testing.T) {
 	if bytes.Equal(got.Public, kd.Public) {
 		t.Fatal("signer public key mutated")
 	}
+}
+
+func TestUsersCreateServiceKeyAndUsersWriteAdminKey(t *testing.T) {
+	root := testKey(t, 51)
+	webSvc := testKey(t, 52)
+	usersAdmin := testKey(t, 53)
+	now := hlc.New(1_700_000_000_000, 0)
+
+	c := chain.New()
+	var prev chain.Hash
+	add := func(a *chain.AUM) chain.Hash {
+		if prev != (chain.Hash{}) {
+			a.Prev = prev[:]
+		}
+		if err := a.Sign(root); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := a.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Add(raw); err != nil {
+			t.Fatal(err)
+		}
+		h, err := a.Hash()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prev = h
+		return h
+	}
+	netID := add(&chain.AUM{
+		Version: 1,
+		Kind:    chain.KindGenesis,
+		Key:     keyDef(root, chain.RoleRoot, 100, chain.ScopeChain),
+		Params:  &chain.Params{NetworkName: "users-scope-net", ChainThreshold: 100},
+		Created: 1,
+	})
+	add(&chain.AUM{
+		Version: 1,
+		Kind:    chain.KindAddKey,
+		Key:     keyDef(webSvc, chain.RoleService, 0, "users:create"),
+		Created: 2,
+	})
+	head := add(&chain.AUM{
+		Version: 1,
+		Kind:    chain.KindAddKey,
+		Key:     keyDef(usersAdmin, chain.RoleAdmin, 10, "users:write"),
+		Created: 3,
+	})
+	st, ok := c.State(head)
+	if !ok {
+		t.Fatal("missing chain state")
+	}
+	f := &fixture{chain: c, netID: netID, head: head, state: st, now: now}
+
+	// RoleService with users:create can sign self-created User Put and Device Put,
+	// and is rejected on User Tombstone, Device Revoke, Device Tombstone, and Group Put.
+	webSigner, err := signing.NewDelegatedSigner(st, netID, head, webSvc, 1)
+	if err != nil {
+		t.Fatalf("new web signer: %v", err)
+	}
+	wkid := webSigner.KeyID()
+	unonce := bytes.Repeat([]byte{0x0a}, 16)
+	uid := oplog.CreatorID(oplog.LabelUserID, wkid[:], unonce)
+	userPut := oplog.Op{
+		Version: 1,
+		Seq:     1,
+		Time:    now.Uint64(),
+		Body: oplog.OpBody{
+			Entity: oplog.EntityRef{Type: oplog.EntityUser, ID: uid},
+			Action: oplog.ActionPut,
+			Fields: map[uint64]cbor.RawMessage{
+				oplog.UserDisplayName: mustCBOR(t, "alice"),
+				oplog.UserStatus:      mustCBOR(t, uint64(1)),
+				oplog.UserCreatorKey:  mustCBOR(t, wkid[:]),
+				oplog.UserIDNonce:     mustCBOR(t, unonce),
+			},
+		},
+	}
+	if err := webSigner.SignOp(&userPut); err != nil {
+		t.Fatalf("webSigner User Put: %v", err)
+	}
+	verifyOp(t, f, &userPut)
+
+	for _, tc := range []struct {
+		name   string
+		etype  uint8
+		action uint8
+	}{
+		{"user tombstone", oplog.EntityUser, oplog.ActionTombstone},
+		{"device tombstone", oplog.EntityDevice, oplog.ActionTombstone},
+		{"device revoke", oplog.EntityDevice, oplog.ActionRevoke},
+		{"group put", oplog.EntityGroup, oplog.ActionPut},
+	} {
+		t.Run("users:create rejects "+tc.name, func(t *testing.T) {
+			op := oplog.Op{
+				Version: 1,
+				Seq:     2,
+				Time:    now.Uint64() + 1,
+				Body: oplog.OpBody{
+					Entity: oplog.EntityRef{Type: tc.etype, ID: bytes.Repeat([]byte{0x0b}, 16)},
+					Action: tc.action,
+				},
+			}
+			if err := webSigner.SignOp(&op); !errors.Is(err, signing.ErrMissingScope) {
+				t.Fatalf("got %v, want ErrMissingScope", err)
+			}
+		})
+	}
+
+	// Delegated RoleAdmin with users:write (no chain:*) can sign User Tombstone and Device Revoke.
+	adminSigner, err := signing.NewDelegatedSigner(st, netID, head, usersAdmin, 1)
+	if err != nil {
+		t.Fatalf("new users admin signer: %v", err)
+	}
+	tombOp := oplog.Op{
+		Version: 1,
+		Seq:     1,
+		Time:    now.Uint64() + 2,
+		Body: oplog.OpBody{
+			Entity: oplog.EntityRef{Type: oplog.EntityUser, ID: uid},
+			Action: oplog.ActionTombstone,
+		},
+	}
+	if err := adminSigner.SignOp(&tombOp); err != nil {
+		t.Fatalf("adminSigner User Tombstone: %v", err)
+	}
+	verifyOp(t, f, &tombOp)
 }
