@@ -523,6 +523,12 @@ async def run_scenarios(cfg: dict[str, Any]) -> dict[str, Any]:
             timeout=15.0,
             desc="navigation away from /login after submit",
         )
+        await cdp.wait_for(
+            "const el = document.querySelector(\"[data-testid='realtime-indicator']\"); "
+            "return !!el && (el.innerText || '').includes('Живые: вкл');",
+            timeout=15.0,
+            desc="Reverb live updates indicator connected",
+        )
         report["scenarios"]["login_and_health"] = "passed"
 
         # ------------------------------------------------------------------
@@ -808,9 +814,26 @@ async def run_scenarios(cfg: dict[str, Any]) -> dict[str, Any]:
             )
         await cdp.screenshot(shots_dir / "15-users-final.png")
 
-        # Return to Dashboard and wait for Fleet Summary + authority digest convergence
+        # Return to Dashboard and verify live Reverb update WITHOUT page reload
         await cdp.click_text("Обзор", tag_filter="a, button")
         await cdp.wait_for("return location.pathname === '/'", desc="Dashboard route")
+        await cdp.wait_for(
+            "const el = document.querySelector(\"[data-testid='realtime-indicator']\"); "
+            "return !!el && (el.innerText || '').includes('Живые: вкл');",
+            timeout=10.0,
+            desc="Reverb live updates indicator still connected on Dashboard",
+        )
+
+        # Mark the open JS window so we prove no page reload occurred
+        await cdp.eval_js("window.__e2eNoReloadMarker = 'alive-without-reload'; return true;")
+
+        # Trigger an external server-side mutation via API while browser sits on Dashboard
+        _, live_user, _ = api.request(
+            "POST",
+            f"/networks/{net_id}/users",
+            body={"displayName": "Борис Live", "tags": ["reverb"]},
+            expected_statuses=(201,),
+        )
 
         mesh_status_final = run_meshctl_status(cfg["meshctl_bin"], cfg["meshctl_state_dir"])
         auth_digest_final = (mesh_status_final.get("authorities") or [{}])[0].get("ops_digest") or ""
@@ -820,33 +843,32 @@ async def run_scenarios(cfg: dict[str, Any]) -> dict[str, Any]:
                 f"initial={auth_digest_initial!r} final={auth_digest_final!r}"
             )
 
-        final_summary: dict[str, Any] = {}
-        poll_deadline = time.monotonic() + 40.0
-        while time.monotonic() < poll_deadline:
-            _, cand, _ = api.request("GET", f"/networks/{net_id}/fleet/summary")
-            if extract_digest(cand) == auth_digest_final:
-                final_summary = cand
-                break
-            await asyncio.sleep(1.0)
-        if not final_summary:
-            _, last_cand, _ = api.request("GET", f"/networks/{net_id}/fleet/summary")
-            raise E2EFailure(
-                f"Fleet summary digest did not converge to authority ops_digest {auth_digest_final!r}; "
-                f"last summary: {last_cand}"
-            )
-
-        await cdp.navigate(ui_url)
+        # Wait for FleetPollTick -> Reverb fleet.authority.digest_changed -> UI REST resync without reload
         await cdp.wait_for(
             "const t = document.body.innerText || ''; "
-            "return t.includes('1 отозвано') && t.includes('Синхронны');",
-            timeout=15.0,
-            desc="Dashboard updated revoked people count & synced fleet summary",
+            "return window.__e2eNoReloadMarker === 'alive-without-reload' && "
+            "t.includes('Борис Live') && t.includes('1 отозвано') && t.includes('Синхронны');",
+            timeout=45.0,
+            desc="Dashboard live update via Reverb without page reload",
         )
+        no_reload_ok = await cdp.eval_js("return window.__e2eNoReloadMarker === 'alive-without-reload';")
+        if not no_reload_ok:
+            raise E2EFailure("Page reloaded unexpectedly during live update check")
+
+        _, final_summary, _ = api.request("GET", f"/networks/{net_id}/fleet/summary")
+        if extract_digest(final_summary) != auth_digest_final:
+            raise E2EFailure(
+                f"Fleet summary digest mismatch after live update: "
+                f"expected={auth_digest_final!r} got={extract_digest(final_summary)!r}"
+            )
+
         await cdp.screenshot(shots_dir / "16-dashboard-final.png")
         report["final_summary"] = {
             "summary": final_summary,
             "meshctl_status": mesh_status_final,
+            "live_user_id": live_user.get("id") if isinstance(live_user, dict) else None,
         }
+        report["scenarios"]["reverb_live_update_without_reload"] = "passed"
 
         # Verify updated opsDigest appears in ServerDetailView after FleetPollTick convergence
         await cdp.click_text("Серверы", tag_filter="a, button")

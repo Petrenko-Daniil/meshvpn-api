@@ -65,6 +65,7 @@ export XDG_DATA_HOME="${RUN_DIR}/xdg-data"
 export XDG_RUNTIME_DIR="${RUN_DIR}/xdg-runtime"
 
 MESHD_PID=""
+REVERB_PID=""
 API_PID=""
 UI_PID=""
 CHROMIUM_PID=""
@@ -89,6 +90,7 @@ cleanup() {
   stop_pid "${CHROMIUM_PID}"
   stop_pid "${UI_PID}"
   stop_pid "${API_PID}"
+  stop_pid "${REVERB_PID}"
   stop_pid "${MESHD_PID}"
   rm -f "${RUN_DIR}/e2e-config.json"
   exit "${rc}"
@@ -105,13 +107,13 @@ chmod 700 "${RUN_DIR}" "${XDG_RUNTIME_DIR}"
 rm -f "${SHOTS_DIR}"/*.png "${LOGS_DIR}"/*.log "${LOGS_DIR}"/*.json
 
 echo "[e2e] Allocating ephemeral localhost ports..."
-read -r AUTH_PORT API_PORT UI_PORT CDP_PORT < <(
+read -r AUTH_PORT API_PORT UI_PORT CDP_PORT REVERB_PORT < <(
   python3 - <<'PY'
 import socket
 socks = []
 ports = []
 try:
-    for _ in range(4):
+    for _ in range(5):
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.bind(("127.0.0.1", 0))
         ports.append(str(s.getsockname()[1]))
@@ -122,6 +124,10 @@ finally:
 print(" ".join(ports))
 PY
 )
+
+REVERB_APP_ID_VAL="e2e-meshvpn"
+REVERB_APP_KEY_VAL=$(python3 -c 'import secrets; print("e2e-key-" + secrets.token_hex(8))')
+REVERB_APP_SECRET_VAL=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
 
 echo "[e2e] Building meshd, meshctl, admin-api and live Admin UI bundle under build lock..."
 API_GOWORK="${API_GOWORK:-}"
@@ -142,6 +148,10 @@ fi
     cd "${UI_DIR}"
     VITE_API_MODE=http \
     VITE_API_BASE_URL="http://127.0.0.1:${API_PORT}/api/v1" \
+    VITE_REVERB_APP_KEY="${REVERB_APP_KEY_VAL}" \
+    VITE_REVERB_HOST="127.0.0.1" \
+    VITE_REVERB_PORT="${REVERB_PORT}" \
+    VITE_REVERB_SCHEME="http" \
     VITE_MOCK_PENDING=false \
     VITE_MOCK_LEGACY=false \
     nice -n 19 ./node_modules/.bin/vite build --outDir "${RUN_DIR}/ui-dist" --emptyOutDir > "${LOGS_DIR}/vite-build.log" 2>&1
@@ -261,8 +271,17 @@ export DATABASE_URL="sqlite://${RUN_DIR}/api.sqlite"
 export BCRYPT_ROUNDS="4"
 export SIGNER_MASTER_KEY="${SIGNER_MASTER_KEY_VAL}"
 export CACHE_STORE="database"
-export QUEUE_CONNECTION="database"
-export BROADCAST_CONNECTION="log"
+export QUEUE_CONNECTION="sync"
+export BROADCAST_CONNECTION="reverb"
+export REVERB_APP_ID="${REVERB_APP_ID_VAL}"
+export REVERB_APP_KEY="${REVERB_APP_KEY_VAL}"
+export REVERB_APP_SECRET="${REVERB_APP_SECRET_VAL}"
+export REVERB_SERVER_HOST="127.0.0.1"
+export REVERB_SERVER_PORT="${REVERB_PORT}"
+export REVERB_HOST="127.0.0.1"
+export REVERB_PORT="${REVERB_PORT}"
+export REVERB_SCHEME="http"
+export REVERB_APP_ACCEPT_CLIENT_EVENTS_FROM="none"
 export FLEET_STALE_AFTER="90s"
 export FLEET_DOWN_AFTER="5m"
 export FLEET_DOWN_FAILURES="3"
@@ -302,6 +321,24 @@ PY
 )
 
 unset DELEGATED_SEED_HEX PEERS_JSON SIGNER_MASTER_KEY_VAL
+
+echo "[e2e] Starting Reverb server on 127.0.0.1:${REVERB_PORT}..."
+(cd "${RUN_DIR}" && "${BIN_DIR}/admin-api" reverb:start --host 127.0.0.1 --port "${REVERB_PORT}" --debug > "${LOGS_DIR}/reverb.log" 2>&1) &
+REVERB_PID=$!
+
+python3 - <<'PY' "http://127.0.0.1:${REVERB_PORT}/up"
+import sys, time, urllib.request
+url = sys.argv[1]
+deadline = time.monotonic() + 15.0
+while time.monotonic() < deadline:
+    try:
+        with urllib.request.urlopen(url, timeout=1.0) as resp:
+            if resp.status == 200:
+                sys.exit(0)
+    except Exception:
+        time.sleep(0.15)
+raise SystemExit("reverb:start /up did not become ready in time")
+PY
 
 echo "[e2e] Starting admin-api on 127.0.0.1:${API_PORT}..."
 (cd "${RUN_DIR}" && "${BIN_DIR}/admin-api" serve --host 127.0.0.1 --port "${API_PORT}" > "${LOGS_DIR}/api.log" 2>&1) &
@@ -380,13 +417,14 @@ while time.monotonic() < deadline:
 raise SystemExit("headless Chromium CDP did not become ready in time")
 PY
 
-python3 - <<'PY' "${RUN_DIR}/e2e-config.json" "${UI_PORT}" "${API_PORT}" "${CDP_PORT}" "${NETWORK_ID}" "${NODE_ID}" "${OP_PASS_VAL}" "${BIN_DIR}/meshctl" "${MESHCTL_DIR}" "${SHOTS_DIR}" "${LOGS_DIR}"
+python3 - <<'PY' "${RUN_DIR}/e2e-config.json" "${UI_PORT}" "${API_PORT}" "${REVERB_PORT}" "${CDP_PORT}" "${NETWORK_ID}" "${NODE_ID}" "${OP_PASS_VAL}" "${BIN_DIR}/meshctl" "${MESHCTL_DIR}" "${SHOTS_DIR}" "${LOGS_DIR}"
 import json, os, sys
-out, ui_port, api_port, cdp_port, net_id, node_id, op_pass, meshctl_bin, meshctl_dir, shots_dir, logs_dir = sys.argv[1:]
+out, ui_port, api_port, reverb_port, cdp_port, net_id, node_id, op_pass, meshctl_bin, meshctl_dir, shots_dir, logs_dir = sys.argv[1:]
 cfg = {
     "ui_url": f"http://127.0.0.1:{ui_port}",
     "api_base_url": f"http://127.0.0.1:{api_port}/api/v1",
     "api_root_url": f"http://127.0.0.1:{api_port}",
+    "reverb_port": int(reverb_port),
     "cdp_port": int(cdp_port),
     "network_id": net_id,
     "node_id": node_id,
