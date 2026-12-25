@@ -41,7 +41,6 @@ const (
 	resLeaseScope    = "res:lease"
 	usersCreateScope = "users:create"
 	usersWriteScope  = "users:write"
-	maxChainAUMs     = 4096
 )
 
 var (
@@ -135,143 +134,9 @@ func ToClientPeers(peers []controlplane.AuthorityPeer) ([]authorityclient.Peer, 
 // LoadChainState fetches and cryptographically verifies the network trust chain
 // from a pinned authority using SyncDigest (DigestChain) and SyncOps (AUMIDs).
 func LoadChainState(ctx context.Context, client controlplane.AuthorityClient, networkID chain.Hash) (*chain.State, chain.Hash, error) {
-	var head chain.Hash
-	var aumIDs [][]byte
-	seenIDs := make(map[[32]byte]struct{})
-	seenDigCursors := make(map[string]struct{})
-	var cursor []byte
-
-	for {
-		dig, err := client.SyncDigest(ctx, &sync.SyncDigestRequest{
-			Version:   sync.ProtocolVersion,
-			NetworkID: bytes.Clone(networkID[:]),
-			Mode:      sync.DigestChain,
-			Cursor:    cursor,
-		})
-		if err != nil {
-			return nil, chain.Hash{}, fmt.Errorf("%w: sync digest: %w", ErrChainSyncFailed, err)
-		}
-		if len(dig.ChainHead) != len(head) {
-			return nil, chain.Hash{}, fmt.Errorf("%w: missing or invalid chain head", ErrChainSyncFailed)
-		}
-		var respHead chain.Hash
-		copy(respHead[:], dig.ChainHead)
-		if respHead == (chain.Hash{}) {
-			return nil, chain.Hash{}, fmt.Errorf("%w: empty chain head", ErrChainSyncFailed)
-		}
-		if head == (chain.Hash{}) {
-			head = respHead
-		} else if head != respHead {
-			return nil, chain.Hash{}, fmt.Errorf("%w: chain head changed during sync", ErrChainSyncFailed)
-		}
-		for _, entry := range dig.ChainEntries {
-			if len(entry.AUMHash) != 32 {
-				return nil, chain.Hash{}, fmt.Errorf("%w: invalid AUM hash length", ErrChainSyncFailed)
-			}
-			var id [32]byte
-			copy(id[:], entry.AUMHash)
-			if _, ok := seenIDs[id]; ok {
-				continue
-			}
-			if len(seenIDs) >= maxChainAUMs {
-				return nil, chain.Hash{}, fmt.Errorf("%w: chain exceeds %d AUMs", ErrChainSyncFailed, maxChainAUMs)
-			}
-			seenIDs[id] = struct{}{}
-			aumIDs = append(aumIDs, bytes.Clone(entry.AUMHash))
-		}
-		if len(dig.NextCursor) == 0 {
-			break
-		}
-		nextKey := string(dig.NextCursor)
-		if bytes.Equal(cursor, dig.NextCursor) {
-			return nil, chain.Hash{}, fmt.Errorf("%w: stalled digest cursor", ErrChainSyncFailed)
-		}
-		if _, dup := seenDigCursors[nextKey]; dup {
-			return nil, chain.Hash{}, fmt.Errorf("%w: cyclic digest cursor", ErrChainSyncFailed)
-		}
-		if len(seenDigCursors) >= maxChainAUMs {
-			return nil, chain.Hash{}, fmt.Errorf("%w: digest pagination exceeded limit", ErrChainSyncFailed)
-		}
-		seenDigCursors[nextKey] = struct{}{}
-		cursor = bytes.Clone(dig.NextCursor)
-	}
-
-	if len(aumIDs) == 0 {
-		return nil, chain.Hash{}, fmt.Errorf("%w: authority returned no AUMs", ErrChainSyncFailed)
-	}
-
-	var rawAUMs [][]byte
-	for start := 0; start < len(aumIDs); start += sync.MaxSyncOpsAUMIDs {
-		end := min(start+sync.MaxSyncOpsAUMIDs, len(aumIDs))
-		batch := aumIDs[start:end]
-		seenOpsCursors := make(map[string]struct{})
-		var opsCursor []byte
-		for {
-			req := &sync.SyncOpsRequest{
-				Version:   sync.ProtocolVersion,
-				NetworkID: bytes.Clone(networkID[:]),
-				Cursor:    opsCursor,
-			}
-			if len(opsCursor) == 0 {
-				req.AUMIDs = batch
-			}
-			resp, err := client.SyncOps(ctx, req)
-			if err != nil {
-				return nil, chain.Hash{}, fmt.Errorf("%w: sync ops: %w", ErrChainSyncFailed, err)
-			}
-			if len(resp.MissingIDs) > 0 {
-				return nil, chain.Hash{}, fmt.Errorf("%w: authority missing %d AUMs", ErrChainSyncFailed, len(resp.MissingIDs))
-			}
-			if len(rawAUMs)+len(resp.AUMs) > maxChainAUMs {
-				return nil, chain.Hash{}, fmt.Errorf("%w: sync ops exceeded %d AUMs", ErrChainSyncFailed, maxChainAUMs)
-			}
-			for _, raw := range resp.AUMs {
-				rawAUMs = append(rawAUMs, bytes.Clone(raw))
-			}
-			if len(resp.NextCursor) == 0 {
-				break
-			}
-			nextKey := string(resp.NextCursor)
-			if bytes.Equal(opsCursor, resp.NextCursor) {
-				return nil, chain.Hash{}, fmt.Errorf("%w: stalled sync ops cursor", ErrChainSyncFailed)
-			}
-			if _, dup := seenOpsCursors[nextKey]; dup {
-				return nil, chain.Hash{}, fmt.Errorf("%w: cyclic sync ops cursor", ErrChainSyncFailed)
-			}
-			if len(seenOpsCursors) >= maxChainAUMs {
-				return nil, chain.Hash{}, fmt.Errorf("%w: sync ops pagination exceeded limit", ErrChainSyncFailed)
-			}
-			seenOpsCursors[nextKey] = struct{}{}
-			opsCursor = bytes.Clone(resp.NextCursor)
-		}
-	}
-
-	c := chain.New()
-	pending := rawAUMs
-	for len(pending) > 0 {
-		var next [][]byte
-		var lastErr error
-		progressed := false
-		for _, raw := range pending {
-			if _, err := c.Add(raw); err != nil {
-				if errors.Is(err, chain.ErrBadPrev) {
-					next = append(next, raw)
-					lastErr = err
-					continue
-				}
-				return nil, chain.Hash{}, fmt.Errorf("%w: invalid AUM: %w", ErrChainSyncFailed, err)
-			}
-			progressed = true
-		}
-		if !progressed {
-			return nil, chain.Hash{}, fmt.Errorf("%w: unresolved AUM parent: %w", ErrChainSyncFailed, lastErr)
-		}
-		pending = next
-	}
-
-	gotNetID, ok := c.NetworkID()
-	if !ok || gotNetID != networkID {
-		return nil, chain.Hash{}, fmt.Errorf("%w: chain network_id mismatch", ErrChainSyncFailed)
+	c, head, err := controlplane.LoadChain(ctx, client, networkID)
+	if err != nil {
+		return nil, chain.Hash{}, fmt.Errorf("%w: %w", ErrChainSyncFailed, err)
 	}
 	state, ok := c.State(head)
 	if !ok {

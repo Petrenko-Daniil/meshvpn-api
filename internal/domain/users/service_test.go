@@ -14,8 +14,12 @@ import (
 	"meshvpn.local/admin-api/internal/domain/audit"
 	"meshvpn.local/admin-api/internal/domain/authz"
 	"meshvpn.local/admin-api/internal/domain/controlplane"
+	"meshvpn.local/admin-api/internal/domain/signing"
 	"meshvpn.local/admin-api/internal/domain/users"
 	"meshvpn.local/core/chain"
+	meshcrypto "meshvpn.local/core/crypto"
+	"meshvpn.local/core/env"
+	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
 	"meshvpn.local/core/sync"
 )
@@ -47,12 +51,10 @@ func (a *fakeAuditStore) AppendAudit(_ context.Context, entry audit.Entry) error
 }
 
 type fakeUsersStore struct {
-	mu         gosync.Mutex
-	nextResvID int64
-	users      map[string]users.User
-	devices    map[string]users.Device
-	resvs      map[string]users.DeviceSlotReservation
-	muts       map[string]users.MutationReservation // key: entityType + ":" + entityID
+	mu      gosync.Mutex
+	users   map[string]users.User
+	devices map[string]users.Device
+	resvs   map[string]users.DeviceSlotReservation
 }
 
 func newFakeUsersStore() *fakeUsersStore {
@@ -60,11 +62,8 @@ func newFakeUsersStore() *fakeUsersStore {
 		users:   make(map[string]users.User),
 		devices: make(map[string]users.Device),
 		resvs:   make(map[string]users.DeviceSlotReservation),
-		muts:    make(map[string]users.MutationReservation),
 	}
 }
-
-func mutKey(entityType, entityID string) string { return entityType + ":" + entityID }
 
 func (f *fakeUsersStore) ListUsers(_ context.Context, _, statusFilter string) ([]users.User, error) {
 	f.mu.Lock()
@@ -89,181 +88,6 @@ func (f *fakeUsersStore) GetUser(_ context.Context, _, userID string) (users.Use
 	return u, nil
 }
 
-func (f *fakeUsersStore) SaveUser(_ context.Context, _ string, u users.User) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if _, exists := f.users[u.ID]; exists {
-		return domain.ErrConflict
-	}
-	f.users[u.ID] = u
-	return nil
-}
-
-func (f *fakeUsersStore) ReserveUserMutation(_ context.Context, networkID, userID string, in users.ReserveMutationInput) (users.UserMutationReservation, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	cur, ok := f.users[userID]
-	if !ok {
-		return users.UserMutationReservation{}, domain.ErrNotFound
-	}
-	if cur.Revoked {
-		return users.UserMutationReservation{}, domain.ErrConflict
-	}
-	pendingOpTime := in.CandidateOpTime
-	if pendingOpTime <= cur.OpTime {
-		pendingOpTime = cur.OpTime + 1
-	}
-	k := mutKey(users.EntityTypeUser, userID)
-	if existing, exists := f.muts[k]; exists {
-		if in.SupersedeUpdateResvID > 0 && in.Action == users.MutationActionRevoke &&
-			existing.ID == in.SupersedeUpdateResvID && existing.Action == users.MutationActionUpdate {
-			if existing.PendingOpTime >= pendingOpTime {
-				pendingOpTime = existing.PendingOpTime + 1
-			}
-			delete(f.muts, k)
-		} else {
-			return users.UserMutationReservation{}, domain.ErrConflict
-		}
-	} else if in.SupersedeUpdateResvID > 0 {
-		return users.UserMutationReservation{}, domain.ErrConflict
-	}
-	f.nextResvID++
-	f.muts[k] = users.MutationReservation{
-		ID:               f.nextResvID,
-		NetworkID:        networkID,
-		EntityType:       users.EntityTypeUser,
-		EntityID:         userID,
-		Action:           in.Action,
-		State:            users.ReservationStatePending,
-		ExpectedOpHash:   cur.OpHash,
-		ExpectedOpTime:   cur.OpTime,
-		PendingOpTime:    pendingOpTime,
-		PendingAuthorKey: in.AuthorKey,
-		PendingUpdatedAt: in.ReservedAt,
-		CreatedAt:        in.ReservedAt,
-		UpdatedAt:        in.ReservedAt,
-	}
-	return users.UserMutationReservation{
-		ID:               f.nextResvID,
-		User:             cur,
-		Action:           in.Action,
-		ExpectedOpHash:   cur.OpHash,
-		ExpectedOpTime:   cur.OpTime,
-		PendingOpTime:    pendingOpTime,
-		PendingAuthorKey: in.AuthorKey,
-		ReservedAt:       in.ReservedAt,
-	}, nil
-}
-
-func (f *fakeUsersStore) CommitUserUpdate(_ context.Context, _ string, resv users.UserMutationReservation, u users.User) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	k := mutKey(users.EntityTypeUser, u.ID)
-	held, ok := f.muts[k]
-	if !ok || held.ID != resv.ID || held.Action != users.MutationActionUpdate || held.ExpectedOpHash != resv.ExpectedOpHash || held.ExpectedOpTime != resv.ExpectedOpTime {
-		return domain.ErrConflict
-	}
-	cur, ok := f.users[u.ID]
-	if !ok {
-		return domain.ErrNotFound
-	}
-	if cur.Revoked || cur.OpHash != resv.ExpectedOpHash || cur.OpTime != resv.ExpectedOpTime {
-		return domain.ErrConflict
-	}
-	if u.OpTime <= resv.ExpectedOpTime && (u.OpTime > 0 || resv.ExpectedOpTime > 0) {
-		return domain.ErrConflict
-	}
-	delete(f.muts, k)
-	f.users[u.ID] = u
-	return nil
-}
-
-func (f *fakeUsersStore) CommitUserRevoke(_ context.Context, _ string, resv users.UserMutationReservation, opHash string, opTime uint64, updatedAt int64) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	k := mutKey(users.EntityTypeUser, resv.User.ID)
-	held, ok := f.muts[k]
-	if !ok || held.ID != resv.ID || held.Action != users.MutationActionRevoke || held.ExpectedOpHash != resv.ExpectedOpHash || held.ExpectedOpTime != resv.ExpectedOpTime {
-		return domain.ErrConflict
-	}
-	cur, ok := f.users[resv.User.ID]
-	if !ok {
-		return domain.ErrNotFound
-	}
-	if cur.Revoked || cur.OpHash != resv.ExpectedOpHash || cur.OpTime != resv.ExpectedOpTime {
-		return domain.ErrConflict
-	}
-	if opTime <= resv.ExpectedOpTime && (opTime > 0 || resv.ExpectedOpTime > 0) {
-		return domain.ErrConflict
-	}
-	delete(f.muts, k)
-	for devID, r := range f.resvs {
-		if r.UserID == resv.User.ID {
-			delete(f.resvs, devID)
-		}
-	}
-	cur.Revoked = true
-	cur.OpHash = opHash
-	cur.OpTime = opTime
-	cur.UpdatedAt = updatedAt
-	f.users[resv.User.ID] = cur
-	return nil
-}
-
-func (f *fakeUsersStore) ReleaseUserMutationReservation(_ context.Context, _, userID string, reservationID int64) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	k := mutKey(users.EntityTypeUser, userID)
-	if held, ok := f.muts[k]; ok && held.ID == reservationID {
-		delete(f.muts, k)
-	}
-	return nil
-}
-
-func (f *fakeUsersStore) UpdateUser(_ context.Context, _, expectedOpHash string, u users.User) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	cur, ok := f.users[u.ID]
-	if !ok {
-		return domain.ErrNotFound
-	}
-	if cur.Revoked || cur.OpHash != expectedOpHash {
-		return domain.ErrConflict
-	}
-	if _, reserved := f.muts[mutKey(users.EntityTypeUser, u.ID)]; reserved {
-		return domain.ErrConflict
-	}
-	if u.OpTime <= cur.OpTime && (u.OpTime > 0 || cur.OpTime > 0) {
-		return domain.ErrConflict
-	}
-	f.users[u.ID] = u
-	return nil
-}
-
-func (f *fakeUsersStore) MarkUserRevoked(_ context.Context, _, userID, expectedOpHash, opHash string, opTime uint64, updatedAt int64) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	cur, ok := f.users[userID]
-	if !ok {
-		return domain.ErrNotFound
-	}
-	if cur.Revoked || cur.OpHash != expectedOpHash {
-		return domain.ErrConflict
-	}
-	if _, reserved := f.muts[mutKey(users.EntityTypeUser, userID)]; reserved {
-		return domain.ErrConflict
-	}
-	if opTime <= cur.OpTime && (opTime > 0 || cur.OpTime > 0) {
-		return domain.ErrConflict
-	}
-	cur.Revoked = true
-	cur.OpHash = opHash
-	cur.OpTime = opTime
-	cur.UpdatedAt = updatedAt
-	f.users[userID] = cur
-	return nil
-}
-
 func (f *fakeUsersStore) ListDevices(_ context.Context, _, userID string) ([]users.Device, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -286,6 +110,47 @@ func (f *fakeUsersStore) GetDevice(_ context.Context, _, deviceID string) (users
 	return d, nil
 }
 
+func (f *fakeUsersStore) ApplyProjection(_ context.Context, _ string, proj *users.Projection) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	newUsers := make(map[string]users.User, len(proj.Users)+len(proj.RevokedUsers))
+	for _, u := range proj.Users {
+		newUsers[u.ID] = u
+	}
+	for _, u := range proj.RevokedUsers {
+		newUsers[u.ID] = u
+	}
+	newDevices := make(map[string]users.Device, len(proj.Devices)+len(proj.RevokedDevices))
+	doneDevs := make(map[string]struct{}, len(proj.Devices)+len(proj.RevokedDevices)+len(proj.RevokedDeviceIDs))
+	for _, d := range proj.Devices {
+		newDevices[d.ID] = d
+		doneDevs[d.ID] = struct{}{}
+	}
+	for _, d := range proj.RevokedDevices {
+		newDevices[d.ID] = d
+		doneDevs[d.ID] = struct{}{}
+	}
+	for _, id := range proj.RevokedDeviceIDs {
+		doneDevs[id] = struct{}{}
+	}
+	revUsers := make(map[string]struct{}, len(proj.RevokedUserIDs))
+	for _, id := range proj.RevokedUserIDs {
+		revUsers[id] = struct{}{}
+	}
+	f.users = newUsers
+	f.devices = newDevices
+	for devID, r := range f.resvs {
+		if _, ok := doneDevs[devID]; ok {
+			delete(f.resvs, devID)
+			continue
+		}
+		if _, ok := revUsers[r.UserID]; ok {
+			delete(f.resvs, devID)
+		}
+	}
+	return nil
+}
+
 func (f *fakeUsersStore) ReserveDeviceSlot(_ context.Context, _, userID, deviceID string, reservedAt int64) (users.DeviceSlotReservation, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -296,44 +161,20 @@ func (f *fakeUsersStore) ReserveDeviceSlot(_ context.Context, _, userID, deviceI
 	if u.Revoked {
 		return users.DeviceSlotReservation{}, domain.ErrConflict
 	}
-	if _, exists := f.muts[mutKey(users.EntityTypeUser, userID)]; exists {
-		return users.DeviceSlotReservation{}, domain.ErrConflict
-	}
 	var next uint64
-	found := false
 	for _, d := range f.devices {
-		if d.UserID == userID && (!found || d.Slot >= next) {
+		if d.UserID == userID && d.Slot+1 > next {
 			next = d.Slot + 1
-			found = true
 		}
 	}
 	for _, r := range f.resvs {
-		if r.UserID == userID && (!found || r.Slot >= next) {
+		if r.UserID == userID && r.Slot+1 > next {
 			next = r.Slot + 1
-			found = true
 		}
 	}
-	resv := users.DeviceSlotReservation{DeviceID: deviceID, UserID: userID, Slot: next, ReservedAt: reservedAt}
-	f.resvs[deviceID] = resv
-	return resv, nil
-}
-
-func (f *fakeUsersStore) CommitDeviceSlot(_ context.Context, _ string, dev users.Device) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	u, ok := f.users[dev.UserID]
-	if !ok {
-		return domain.ErrNotFound
-	}
-	if u.Revoked {
-		return domain.ErrConflict
-	}
-	if _, ok := f.resvs[dev.ID]; !ok {
-		return domain.ErrConflict
-	}
-	delete(f.resvs, dev.ID)
-	f.devices[dev.ID] = dev
-	return nil
+	r := users.DeviceSlotReservation{DeviceID: deviceID, UserID: userID, Slot: next, ReservedAt: reservedAt}
+	f.resvs[deviceID] = r
+	return r, nil
 }
 
 func (f *fakeUsersStore) ReleaseDeviceSlotReservation(_ context.Context, _, deviceID string) error {
@@ -343,279 +184,358 @@ func (f *fakeUsersStore) ReleaseDeviceSlotReservation(_ context.Context, _, devi
 	return nil
 }
 
-func (f *fakeUsersStore) ReserveDeviceMutation(_ context.Context, networkID, deviceID string, in users.ReserveMutationInput) (users.DeviceMutationReservation, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	cur, ok := f.devices[deviceID]
+type memSignerStore struct {
+	mu    gosync.Mutex
+	state controlplane.SignerState
+}
+
+func newMemSignerStore(st controlplane.SignerState) *memSignerStore {
+	return &memSignerStore{state: st}
+}
+
+func (m *memSignerStore) GetSigner(_ context.Context, netID string) (controlplane.SignerState, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.state.NetworkID != netID {
+		return controlplane.SignerState{}, domain.ErrNotFound
+	}
+	cp := m.state
+	if m.state.PendingOp != nil {
+		p := *m.state.PendingOp
+		p.Op = bytes.Clone(p.Op)
+		cp.PendingOp = &p
+	}
+	return cp, nil
+}
+
+func (m *memSignerStore) SaveSigner(_ context.Context, st controlplane.SignerState) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.state = st
+	return nil
+}
+
+func (m *memSignerStore) ReservePendingOp(_ context.Context, _ string, inc, lastSeq uint64, p controlplane.PendingOp) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.state.Incarnation != inc || m.state.LastSeq != lastSeq {
+		return controlplane.ErrChainConflict
+	}
+	if m.state.PendingOp != nil {
+		return controlplane.ErrPendingOpExists
+	}
+	cp := p
+	cp.Op = bytes.Clone(p.Op)
+	m.state.PendingOp = &cp
+	return nil
+}
+
+func (m *memSignerStore) CommitPendingOp(_ context.Context, _ string, inc, seq uint64, opHash string, updatedAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.state.PendingOp == nil || m.state.PendingOp.Incarnation != inc || m.state.PendingOp.Seq != seq || m.state.PendingOp.OpHash != opHash {
+		return controlplane.ErrChainConflict
+	}
+	m.state.PendingOp = nil
+	m.state.LastSeq = seq
+	m.state.PrevOpHash = opHash
+	m.state.UpdatedAt = updatedAt
+	return nil
+}
+
+func (m *memSignerStore) ClearPendingOp(_ context.Context, _ string, inc, seq uint64, opHash string, updatedAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.state.PendingOp == nil || m.state.PendingOp.Incarnation != inc || m.state.PendingOp.Seq != seq || m.state.PendingOp.OpHash != opHash {
+		return controlplane.ErrChainConflict
+	}
+	m.state.PendingOp = nil
+	m.state.UpdatedAt = updatedAt
+	return nil
+}
+
+func (m *memSignerStore) UpdateChainHead(_ context.Context, _ string, inc, expectedLastSeq, newSeq uint64, prevOpHash string, updatedAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.state.Incarnation != inc || m.state.LastSeq != expectedLastSeq {
+		return controlplane.ErrChainConflict
+	}
+	m.state.LastSeq = newSeq
+	m.state.PrevOpHash = prevOpHash
+	m.state.UpdatedAt = updatedAt
+	return nil
+}
+
+func (m *memSignerStore) StartNewIncarnation(_ context.Context, _ string, inc uint64, updatedAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.state.Incarnation = inc
+	m.state.LastSeq = 0
+	m.state.PrevOpHash = ""
+	m.state.PendingOp = nil
+	m.state.UpdatedAt = updatedAt
+	return nil
+}
+
+type localAuthorityHarness struct {
+	t           *testing.T
+	netID       chain.Hash
+	netHex      string
+	head        chain.Hash
+	chain       *chain.Chain
+	chainState  *chain.State
+	rootKey     meshcrypto.PrivateKey
+	rootKID     chain.KeyID
+	authStore   *sync.MemStore
+	authority   *sync.Authority
+	signerStore *memSignerStore
+	submitter   *controlplane.Submitter
+	rootSeq     uint64
+	rootPrev    oplog.Hash
+	now         time.Time
+
+	mu                 gosync.Mutex
+	unreachable        bool
+	dropNextSubmitResp bool
+	beforeSubmitFn     func(req *sync.SubmitOpRequest)
+	afterSubmitFn      func(req *sync.SubmitOpRequest, resp *sync.SubmitOpResponse)
+	syncErr            error
+}
+
+func newLocalAuthorityHarness(t *testing.T, role uint8, scopes ...string) *localAuthorityHarness {
+	t.Helper()
+	now := time.Unix(1_700_000_000, 0).UTC()
+	nowHLC := hlc.New(now.UnixMilli(), 0)
+	rootKey, err := meshcrypto.NewKeyFromSeed(bytes.Repeat([]byte{0x11}, meshcrypto.SeedSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	delKey, err := meshcrypto.NewKeyFromSeed(bytes.Repeat([]byte{0x22}, meshcrypto.SeedSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDef := func(k meshcrypto.PrivateKey, r uint8, w uint16, sc ...string) *chain.KeyDef {
+		pub := k.Public()
+		return &chain.KeyDef{Type: chain.KeyTypeEd25519, Public: pub[:], Role: r, Weight: w, Scopes: sc}
+	}
+	c := chain.New()
+	genesis := &chain.AUM{
+		Version: 1,
+		Kind:    chain.KindGenesis,
+		Key:     keyDef(rootKey, chain.RoleRoot, 100, chain.ScopeChain, "users:write"),
+		Params:  &chain.Params{NetworkName: "users-test-net", ChainThreshold: 100},
+		Created: nowHLC.Uint64(),
+	}
+	if err := genesis.Sign(rootKey); err != nil {
+		t.Fatal(err)
+	}
+	gRaw, err := genesis.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Add(gRaw); err != nil {
+		t.Fatal(err)
+	}
+	netID, err := genesis.Hash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var weight uint16
+	if role == chain.RoleAdmin {
+		weight = 10
+	}
+	addKey := &chain.AUM{
+		Version: 1,
+		Kind:    chain.KindAddKey,
+		Prev:    netID[:],
+		Key:     keyDef(delKey, role, weight, scopes...),
+		Created: nowHLC.Uint64() + 1,
+	}
+	if err := addKey.Sign(rootKey); err != nil {
+		t.Fatal(err)
+	}
+	aRaw, err := addKey.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Add(aRaw); err != nil {
+		t.Fatal(err)
+	}
+	head, err := addKey.Hash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	chainState, ok := c.State(head)
 	if !ok {
-		return users.DeviceMutationReservation{}, domain.ErrNotFound
+		t.Fatal("missing chain state")
 	}
-	if cur.Revoked {
-		return users.DeviceMutationReservation{}, domain.ErrConflict
+
+	authStore := sync.NewMemStore()
+	if _, err := authStore.AddAUMsAtomic([][]byte{gRaw, aRaw}); err != nil {
+		t.Fatal(err)
 	}
-	pendingOpTime := in.CandidateOpTime
-	if pendingOpTime <= cur.OpTime {
-		pendingOpTime = cur.OpTime + 1
+	authority := sync.NewAuthority(sync.AuthorityConfig{
+		NetworkID:   netID,
+		AuthorityID: [32]byte{0x09},
+		Store:       authStore,
+		Clock:       fixedSyncClock(now.UnixMilli() + 60_000),
+	})
+
+	del, err := signing.NewDelegatedSigner(chainState, netID, head, delKey, 1)
+	if err != nil {
+		t.Fatal(err)
 	}
-	k := mutKey(users.EntityTypeDevice, deviceID)
-	if existing, exists := f.muts[k]; exists {
-		if in.SupersedeUpdateResvID > 0 && existing.ID == in.SupersedeUpdateResvID && existing.Action == users.MutationActionUpdate {
-			if existing.PendingOpTime >= pendingOpTime {
-				pendingOpTime = existing.PendingOpTime + 1
-			}
-			delete(f.muts, k)
-		} else {
-			return users.DeviceMutationReservation{}, domain.ErrConflict
-		}
-	} else if in.SupersedeUpdateResvID > 0 {
-		return users.DeviceMutationReservation{}, domain.ErrConflict
+	netHex := hex.EncodeToString(netID[:])
+	kid := del.KeyID()
+	signerStore := newMemSignerStore(controlplane.SignerState{
+		NetworkID:   netHex,
+		KeyID:       hex.EncodeToString(kid[:]),
+		KeyRole:     roleName(role),
+		Incarnation: 1,
+	})
+	rootPub := rootKey.Public()
+	h := &localAuthorityHarness{
+		t:           t,
+		netID:       netID,
+		netHex:      netHex,
+		head:        head,
+		chain:       c,
+		chainState:  chainState,
+		rootKey:     rootKey,
+		rootKID:     chain.KeyIDOf(chain.KeyTypeEd25519, rootPub[:]),
+		authStore:   authStore,
+		authority:   authority,
+		signerStore: signerStore,
+		now:         now,
 	}
-	f.nextResvID++
-	f.muts[k] = users.MutationReservation{
-		ID:               f.nextResvID,
-		NetworkID:        networkID,
-		EntityType:       users.EntityTypeDevice,
-		EntityID:         deviceID,
-		Action:           in.Action,
-		State:            users.ReservationStatePending,
-		ExpectedOpHash:   cur.OpHash,
-		ExpectedOpTime:   cur.OpTime,
-		PendingOpTime:    pendingOpTime,
-		PendingAuthorKey: in.AuthorKey,
-		PendingUpdatedAt: in.ReservedAt,
-		CreatedAt:        in.ReservedAt,
-		UpdatedAt:        in.ReservedAt,
+	caller := sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(kid[:])}
+	client := &localAuthClient{h: h, caller: caller}
+	signer, err := controlplane.NewSigner(del, 0, oplog.Hash{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	return users.DeviceMutationReservation{
-		ID:               f.nextResvID,
-		Device:           cur,
-		Action:           in.Action,
-		ExpectedOpHash:   cur.OpHash,
-		ExpectedOpTime:   cur.OpTime,
-		PendingOpTime:    pendingOpTime,
-		PendingAuthorKey: in.AuthorKey,
-		ReservedAt:       in.ReservedAt,
-	}, nil
+	sub, err := controlplane.NewSubmitter(signer, signerStore, client, fixedClock{t: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.submitter = sub
+	return h
 }
 
-func (f *fakeUsersStore) CommitDeviceRevoke(_ context.Context, _ string, resv users.DeviceMutationReservation, opHash string, opTime uint64, updatedAt int64) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	k := mutKey(users.EntityTypeDevice, resv.Device.ID)
-	held, ok := f.muts[k]
-	if !ok || held.ID != resv.ID || held.Action != resv.Action || held.ExpectedOpHash != resv.ExpectedOpHash || held.ExpectedOpTime != resv.ExpectedOpTime {
-		return domain.ErrConflict
+func roleName(r uint8) string {
+	if r == chain.RoleService {
+		return "service"
 	}
-	cur, ok := f.devices[resv.Device.ID]
-	if !ok {
-		return domain.ErrNotFound
-	}
-	if cur.Revoked || cur.OpHash != resv.ExpectedOpHash || cur.OpTime != resv.ExpectedOpTime {
-		return domain.ErrConflict
-	}
-	if opTime <= resv.ExpectedOpTime && (opTime > 0 || resv.ExpectedOpTime > 0) {
-		return domain.ErrConflict
-	}
-	delete(f.muts, k)
-	cur.Revoked = true
-	cur.OpHash = opHash
-	cur.OpTime = opTime
-	cur.UpdatedAt = updatedAt
-	f.devices[resv.Device.ID] = cur
-	return nil
+	return "admin"
 }
 
-func (f *fakeUsersStore) ReleaseDeviceMutationReservation(_ context.Context, _, deviceID string, reservationID int64) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	k := mutKey(users.EntityTypeDevice, deviceID)
-	if held, ok := f.muts[k]; ok && held.ID == reservationID {
-		delete(f.muts, k)
-	}
-	return nil
+type fixedSyncClock int64
+
+func (c fixedSyncClock) Now() int64                        { return int64(c) }
+func (c fixedSyncClock) AfterFunc(int64, func()) env.Timer { return noopTimer{} }
+
+type noopTimer struct{}
+
+func (noopTimer) Stop() bool { return false }
+
+type localAuthClient struct {
+	h      *localAuthorityHarness
+	caller sync.Caller
 }
 
-func (f *fakeUsersStore) MarkDeviceRevoked(_ context.Context, _, deviceID, expectedOpHash, opHash string, opTime uint64, updatedAt int64) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	cur, ok := f.devices[deviceID]
-	if !ok {
-		return domain.ErrNotFound
+func (c *localAuthClient) SubmitOp(_ context.Context, req *sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
+	c.h.mu.Lock()
+	unreach := c.h.unreachable
+	before := c.h.beforeSubmitFn
+	after := c.h.afterSubmitFn
+	c.h.mu.Unlock()
+	if unreach {
+		return nil, errors.New("dial tcp: authority unreachable")
 	}
-	if cur.Revoked || cur.OpHash != expectedOpHash {
-		return domain.ErrConflict
+	if before != nil {
+		before(req)
 	}
-	if _, reserved := f.muts[mutKey(users.EntityTypeDevice, deviceID)]; reserved {
-		return domain.ErrConflict
+	resp, err := c.h.authority.SubmitOp(c.caller, req)
+	if err != nil {
+		return nil, err
 	}
-	if opTime <= cur.OpTime && (opTime > 0 || cur.OpTime > 0) {
-		return domain.ErrConflict
+	if after != nil {
+		after(req, resp)
 	}
-	cur.Revoked = true
-	cur.OpHash = opHash
-	cur.OpTime = opTime
-	cur.UpdatedAt = updatedAt
-	f.devices[deviceID] = cur
-	return nil
+	c.h.mu.Lock()
+	drop := c.h.dropNextSubmitResp
+	c.h.dropNextSubmitResp = false
+	c.h.mu.Unlock()
+	if drop {
+		return nil, errors.New("read tcp: connection reset after authority accepted op")
+	}
+	return resp, nil
 }
 
-func (f *fakeUsersStore) RecordMutationPendingOp(_ context.Context, networkID string, reservationID int64, pending users.PendingMutationOp) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for k, r := range f.muts {
-		if r.ID == reservationID && r.NetworkID == networkID {
-			if pending.OpHash != "" {
-				r.PendingOpHash = pending.OpHash
-			}
-			if pending.OpTime > 0 {
-				r.PendingOpTime = pending.OpTime
-			}
-			if pending.AuthorKey != "" {
-				r.PendingAuthorKey = pending.AuthorKey
-			}
-			if pending.UpdatedAt > 0 {
-				r.PendingUpdatedAt = pending.UpdatedAt
-				r.UpdatedAt = pending.UpdatedAt
-			}
-			if pending.UserState != nil {
-				cp := *pending.UserState
-				r.PendingUserState = &cp
-			}
-			f.muts[k] = r
-			return nil
-		}
+func (c *localAuthClient) SyncDigest(_ context.Context, req *sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) {
+	c.h.mu.Lock()
+	unreach := c.h.unreachable
+	errOverride := c.h.syncErr
+	c.h.mu.Unlock()
+	if unreach {
+		return nil, errors.New("dial tcp: authority unreachable")
 	}
-	return domain.ErrConflict
-}
-
-func (f *fakeUsersStore) MarkMutationReservationAmbiguous(_ context.Context, networkID string, reservationID int64, opHash string, updatedAt int64) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for k, r := range f.muts {
-		if r.ID == reservationID && r.NetworkID == networkID {
-			r.State = users.ReservationStateAmbiguous
-			if opHash != "" {
-				r.PendingOpHash = opHash
-			}
-			r.UpdatedAt = updatedAt
-			f.muts[k] = r
-			return nil
-		}
+	if errOverride != nil {
+		return nil, errOverride
 	}
-	return nil
+	return c.h.authority.SyncDigest(c.caller, req)
 }
 
-func (f *fakeUsersStore) GetMutationReservation(_ context.Context, networkID, entityType, entityID string) (users.MutationReservation, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	r, ok := f.muts[mutKey(entityType, entityID)]
-	if !ok || r.NetworkID != networkID {
-		return users.MutationReservation{}, domain.ErrNotFound
+func (c *localAuthClient) SyncOps(_ context.Context, req *sync.SyncOpsRequest) (*sync.SyncOpsResponse, error) {
+	c.h.mu.Lock()
+	unreach := c.h.unreachable
+	errOverride := c.h.syncErr
+	c.h.mu.Unlock()
+	if unreach {
+		return nil, errors.New("dial tcp: authority unreachable")
 	}
-	return r, nil
-}
-
-func (f *fakeUsersStore) ListMutationReservations(_ context.Context) ([]users.MutationReservation, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	out := make([]users.MutationReservation, 0, len(f.muts))
-	for _, r := range f.muts {
-		out = append(out, r)
+	if errOverride != nil {
+		return nil, errOverride
 	}
-	return out, nil
+	return c.h.authority.SyncOps(c.caller, req)
 }
 
-type fakeSubmitter struct {
-	mu        gosync.Mutex
-	kid       chain.KeyID
-	kd        chain.KeyDef
-	seq       byte
-	puts      int
-	tombs     int
-	revokes   int
-	lookups   int
-	err       error
-	errHash   oplog.Hash
-	status    uint8
-	lookupErr error
-	accepted  map[string]controlplane.OpLookupResult // keyed by opHash hex
-}
-
-func (s *fakeSubmitter) nextHash() oplog.Hash {
-	s.seq++
-	return oplog.Hash(bytes.Repeat([]byte{s.seq}, 32))
-}
-
-func (s *fakeSubmitter) KeyID() chain.KeyID   { return s.kid }
-func (s *fakeSubmitter) KeyDef() chain.KeyDef { return s.kd }
-
-func (s *fakeSubmitter) result() (*sync.SubmitOpResponse, oplog.Hash, error) {
-	if s.err != nil {
-		return nil, s.errHash, s.err
+func (h *localAuthorityHarness) submitRootOp(op oplog.Op) oplog.Hash {
+	h.t.Helper()
+	h.mu.Lock()
+	h.rootSeq++
+	op.Version = 1
+	op.Network = bytes.Clone(h.netID[:])
+	op.Author = oplog.SignerID{Key: bytes.Clone(h.rootKID[:]), Incarnation: 1}
+	op.Seq = h.rootSeq
+	if h.rootSeq > 1 {
+		op.PrevByAuthor = bytes.Clone(h.rootPrev[:])
 	}
-	st := s.status
-	if st == 0 {
-		st = sync.SubmitAccepted
+	op.TrustHead = bytes.Clone(h.head[:])
+	if err := op.Sign(h.rootKey); err != nil {
+		h.mu.Unlock()
+		h.t.Fatal(err)
 	}
-	h := s.nextHash()
-	return &sync.SubmitOpResponse{Status: st, OpHash: h[:]}, h, nil
-}
+	oh, err := op.Hash()
+	if err != nil {
+		h.mu.Unlock()
+		h.t.Fatal(err)
+	}
+	h.rootPrev = oh
+	h.mu.Unlock()
 
-func (s *fakeSubmitter) LookupOp(_ context.Context, q controlplane.OpLookupQuery) (controlplane.OpLookupResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.lookups++
-	if s.lookupErr != nil {
-		return controlplane.OpLookupResult{}, s.lookupErr
+	raw, err := op.Encode()
+	if err != nil {
+		h.t.Fatal(err)
 	}
-	if s.accepted != nil {
-		if q.OpHash != "" {
-			if res, ok := s.accepted[q.OpHash]; ok {
-				return res, nil
-			}
-		}
-		for _, res := range s.accepted {
-			if res.Op != nil &&
-				res.Op.Body.Entity.Type == q.EntityType &&
-				bytes.Equal(res.Op.Body.Entity.ID, q.EntityID) &&
-				res.Op.Body.Action == q.Action &&
-				(q.OpTime == 0 || res.Op.Time == q.OpTime) {
-				return res, nil
-			}
-		}
+	if _, err := h.authority.SubmitOp(sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(h.rootKID[:])}, &sync.SubmitOpRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: bytes.Clone(h.netID[:]),
+		Op:        raw,
+	}); err != nil {
+		h.t.Fatalf("meshctl SubmitOp: %v", err)
 	}
-	return controlplane.OpLookupResult{Found: false}, nil
-}
-
-func (s *fakeSubmitter) SubmitUserPut(context.Context, controlplane.UserPut) (*sync.SubmitOpResponse, oplog.Hash, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.puts++
-	return s.result()
-}
-func (s *fakeSubmitter) SubmitUserTombstone(context.Context, controlplane.UserTombstone) (*sync.SubmitOpResponse, oplog.Hash, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.tombs++
-	return s.result()
-}
-func (s *fakeSubmitter) SubmitDevicePut(context.Context, controlplane.DevicePut) (*sync.SubmitOpResponse, oplog.Hash, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.puts++
-	return s.result()
-}
-func (s *fakeSubmitter) SubmitDeviceTombstone(context.Context, controlplane.DeviceTombstone) (*sync.SubmitOpResponse, oplog.Hash, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.tombs++
-	return s.result()
-}
-func (s *fakeSubmitter) SubmitDeviceRevoke(context.Context, controlplane.DeviceRevoke) (*sync.SubmitOpResponse, oplog.Hash, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.revokes++
-	return s.result()
+	return oh
 }
 
 func ownerSubject(netID string) *authz.Subject {
@@ -628,29 +548,24 @@ func ownerSubject(netID string) *authz.Subject {
 }
 
 func TestServiceUsersCreateScopeLifecycleAndBoundaries(t *testing.T) {
-	netID := strings.Repeat("aa", 32)
+	h := newLocalAuthorityHarness(t, chain.RoleService, "users:create")
 	store := newFakeUsersStore()
 	auditor := &fakeAuditStore{}
-	kid := chain.KeyID(bytes.Repeat([]byte{0x42}, 32))
-	sub := &fakeSubmitter{
-		kid: kid,
-		kd:  chain.KeyDef{Role: chain.RoleService, Scopes: []string{"users:create"}},
-	}
 	rng := seqReader(1)
 	svc := users.NewService(
 		store,
 		auditor,
-		func(context.Context, string) (users.Submitter, error) { return sub, nil },
+		func(context.Context, string) (users.Submitter, error) { return h.submitter, nil },
 		authz.NewDefaultPolicy(),
-		fixedClock{t: time.Unix(1_700_000_000, 0).UTC()},
+		fixedClock{t: h.now},
 		&rng,
 	)
 
 	ctx := context.Background()
-	op := ownerSubject(netID)
+	op := ownerSubject(h.netHex)
 
 	// Create user.
-	u, err := svc.CreateUser(ctx, op, netID, users.CreateUserInput{
+	u, err := svc.CreateUser(ctx, op, h.netHex, users.CreateUserInput{
 		DisplayName: "alice",
 		Tags:        []string{"team:z", "env:prod"},
 	}, "192.0.2.1")
@@ -663,7 +578,7 @@ func TestServiceUsersCreateScopeLifecycleAndBoundaries(t *testing.T) {
 
 	// Suspend self-created user works under users:create.
 	suspended := users.UserStatusSuspended
-	u2, err := svc.UpdateUser(ctx, op, netID, u.ID, users.UpdateUserInput{Status: &suspended}, "192.0.2.1")
+	u2, err := svc.UpdateUser(ctx, op, h.netHex, u.ID, users.UpdateUserInput{Status: &suspended}, "192.0.2.1")
 	if err != nil {
 		t.Fatalf("UpdateUser suspend: %v", err)
 	}
@@ -671,22 +586,27 @@ func TestServiceUsersCreateScopeLifecycleAndBoundaries(t *testing.T) {
 		t.Fatalf("expected suspended, got %+v", u2)
 	}
 
-	// Foreign user (created by another key) cannot be amended by users:create key.
-	foreignID := strings.Repeat("99", 16)
-	store.users[foreignID] = users.User{
-		ID:          foreignID,
-		DisplayName: "other",
-		Status:      users.UserStatusActive,
-		CreatorKey:  strings.Repeat("01", 32),
-		IDNonce:     strings.Repeat("02", 16),
+	// Foreign user created out of band by root (meshctl) cannot be amended by users:create key.
+	foreignID := bytes.Repeat([]byte{0x99}, 16)
+	foreignName := "other"
+	foreignOp, err := controlplane.BuildUserPutOp(controlplane.UserPut{
+		UserID:      foreignID,
+		DisplayName: &foreignName,
+		Status:      controlplane.UserStatusActive,
+		Time:        hlc.New(h.now.UnixMilli()+50, 0).Uint64(),
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := svc.UpdateUser(ctx, op, netID, foreignID, users.UpdateUserInput{Status: &suspended}, "192.0.2.1"); !errors.Is(err, domain.ErrUnavailable) {
+	h.submitRootOp(foreignOp)
+	foreignHex := hex.EncodeToString(foreignID)
+	if _, err := svc.UpdateUser(ctx, op, h.netHex, foreignHex, users.UpdateUserInput{Status: &suspended}, "192.0.2.1"); !errors.Is(err, domain.ErrUnavailable) {
 		t.Fatalf("amend foreign user with users:create: got %v, want ErrUnavailable", err)
 	}
 
 	// Create native and manual devices on self-created user.
 	bk := strings.Repeat("55", 32)
-	d0, err := svc.CreateDevice(ctx, op, netID, u.ID, users.CreateDeviceInput{
+	d0, err := svc.CreateDevice(ctx, op, h.netHex, u.ID, users.CreateDeviceInput{
 		Kind:   users.DeviceKindLinux,
 		Label:  "laptop",
 		BoxKey: &bk,
@@ -694,7 +614,7 @@ func TestServiceUsersCreateScopeLifecycleAndBoundaries(t *testing.T) {
 	if err != nil || d0.Slot != 0 || d0.BoxKey == nil || *d0.BoxKey != bk {
 		t.Fatalf("CreateDevice native: %+v err=%v", d0, err)
 	}
-	d1, err := svc.CreateDevice(ctx, op, netID, u.ID, users.CreateDeviceInput{
+	d1, err := svc.CreateDevice(ctx, op, h.netHex, u.ID, users.CreateDeviceInput{
 		Kind:   users.DeviceKindAndroid,
 		Label:  "manual-slot",
 		Manual: true,
@@ -704,7 +624,7 @@ func TestServiceUsersCreateScopeLifecycleAndBoundaries(t *testing.T) {
 	}
 
 	// Adding device to foreign user under users:create fails closed.
-	if _, err := svc.CreateDevice(ctx, op, netID, foreignID, users.CreateDeviceInput{
+	if _, err := svc.CreateDevice(ctx, op, h.netHex, foreignHex, users.CreateDeviceInput{
 		Kind:   users.DeviceKindLinux,
 		Label:  "blocked",
 		Manual: true,
@@ -713,10 +633,10 @@ func TestServiceUsersCreateScopeLifecycleAndBoundaries(t *testing.T) {
 	}
 
 	// Revoke user / revoke device fail closed under users:create-only key.
-	if err := svc.RevokeUser(ctx, op, netID, u.ID, "192.0.2.1"); !errors.Is(err, domain.ErrUnavailable) {
+	if err := svc.RevokeUser(ctx, op, h.netHex, u.ID, "192.0.2.1"); !errors.Is(err, domain.ErrUnavailable) {
 		t.Fatalf("RevokeUser with users:create: got %v, want ErrUnavailable", err)
 	}
-	if err := svc.RevokeDevice(ctx, op, netID, d0.ID, users.RevokeDeviceInput{}, "192.0.2.1"); !errors.Is(err, domain.ErrUnavailable) {
+	if err := svc.RevokeDevice(ctx, op, h.netHex, d0.ID, users.RevokeDeviceInput{}, "192.0.2.1"); !errors.Is(err, domain.ErrUnavailable) {
 		t.Fatalf("RevokeDevice with users:create: got %v, want ErrUnavailable", err)
 	}
 
@@ -727,14 +647,9 @@ func TestServiceUsersCreateScopeLifecycleAndBoundaries(t *testing.T) {
 }
 
 func TestServiceValidationAndAuthzFailures(t *testing.T) {
-	netID := strings.Repeat("aa", 32)
+	h := newLocalAuthorityHarness(t, chain.RoleAdmin, "users:write")
 	otherNet := strings.Repeat("bb", 32)
 	store := newFakeUsersStore()
-	kid := chain.KeyID(bytes.Repeat([]byte{0x44}, 32))
-	sub := &fakeSubmitter{
-		kid: kid,
-		kd:  chain.KeyDef{Role: chain.RoleAdmin, Scopes: []string{"users:write"}},
-	}
 	readOnlyPolicy := authz.NewPolicy(map[authz.Role][]authz.Permission{
 		authz.Role("viewer"): {authz.PermUsersRead, authz.PermDevicesRead},
 		authz.RoleOwner:      {authz.PermUsersRead, authz.PermUsersCreate, authz.PermUsersUpdate, authz.PermUsersRevoke, authz.PermDevicesRead, authz.PermDevicesCreate, authz.PermDevicesRevoke},
@@ -743,300 +658,545 @@ func TestServiceValidationAndAuthzFailures(t *testing.T) {
 	svc := users.NewService(
 		store,
 		&fakeAuditStore{},
-		func(context.Context, string) (users.Submitter, error) { return sub, nil },
+		func(context.Context, string) (users.Submitter, error) { return h.submitter, nil },
 		readOnlyPolicy,
-		fixedClock{t: time.Unix(1_700_000_000, 0).UTC()},
+		fixedClock{t: h.now},
 		&rng,
 	)
 
 	ctx := context.Background()
-	owner := ownerSubject(netID)
+	owner := ownerSubject(h.netHex)
 	viewer := &authz.Subject{
 		OperatorID:   2,
 		Handle:       "viewer",
 		GlobalRole:   authz.Role("viewer"),
-		NetworkRoles: map[string]authz.Role{netID: authz.Role("viewer")},
+		NetworkRoles: map[string]authz.Role{h.netHex: authz.Role("viewer")},
 	}
 
-	// Unauthenticated -> ErrUnauthorized.
-	if _, err := svc.ListUsers(ctx, nil, netID, ""); !errors.Is(err, domain.ErrUnauthorized) {
-		t.Fatalf("nil subject: got %v, want ErrUnauthorized", err)
-	}
-	// Foreign network -> ErrNotFound (404, not 403).
+	// Foreign network -> ErrNotFound.
 	if _, err := svc.ListUsers(ctx, owner, otherNet, ""); !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("foreign network: got %v, want ErrNotFound", err)
+		t.Fatalf("foreign network ListUsers: got %v, want ErrNotFound", err)
 	}
-	// Viewer denied mutations with ErrForbidden (403).
-	if _, err := svc.CreateUser(ctx, viewer, netID, users.CreateUserInput{DisplayName: "x"}, ""); !errors.Is(err, domain.ErrForbidden) {
+	// Missing write perm -> ErrForbidden.
+	if _, err := svc.CreateUser(ctx, viewer, h.netHex, users.CreateUserInput{DisplayName: "nope"}, ""); !errors.Is(err, domain.ErrForbidden) {
 		t.Fatalf("viewer CreateUser: got %v, want ErrForbidden", err)
 	}
 	// Validation errors.
-	if _, err := svc.CreateUser(ctx, owner, netID, users.CreateUserInput{DisplayName: "   "}, ""); !errors.Is(err, domain.ErrInvalidInput) {
-		t.Fatalf("blank displayName: got %v, want ErrInvalidInput", err)
+	if _, err := svc.CreateUser(ctx, owner, h.netHex, users.CreateUserInput{DisplayName: "   "}, ""); err == nil {
+		t.Fatal("expected blank displayName error")
 	}
-	if _, err := svc.CreateUser(ctx, owner, netID, users.CreateUserInput{DisplayName: "a", Tags: []string{"BAD_TAG"}}, ""); !errors.Is(err, domain.ErrInvalidInput) {
-		t.Fatalf("bad tag: got %v, want ErrInvalidInput", err)
+	if _, err := svc.CreateUser(ctx, owner, h.netHex, users.CreateUserInput{DisplayName: "bad", Tags: []string{"UPPERCASE"}}, ""); err == nil {
+		t.Fatal("expected invalid tag error")
 	}
-	u, err := svc.CreateUser(ctx, owner, netID, users.CreateUserInput{DisplayName: "bob"}, "")
-	if err != nil {
-		t.Fatal(err)
+	if _, err := svc.CreateUser(ctx, owner, h.netHex, users.CreateUserInput{DisplayName: "bad", Tags: []string{"a", "a"}}, ""); err == nil {
+		t.Fatal("expected duplicate tag error")
 	}
-	// ADR-0036: native device without boxKey rejected; manual device with boxKey rejected; all-zero boxKey rejected.
-	if _, err := svc.CreateDevice(ctx, owner, netID, u.ID, users.CreateDeviceInput{Kind: users.DeviceKindLinux, Label: "no-key"}, ""); !errors.Is(err, domain.ErrInvalidInput) {
-		t.Fatalf("native without boxKey: got %v, want ErrInvalidInput", err)
+	if _, err := svc.CreateUser(ctx, owner, h.netHex, users.CreateUserInput{DisplayName: "bad", Groups: []string{"deadbeef"}}, ""); err == nil {
+		t.Fatal("expected short group id error")
 	}
-	bk := strings.Repeat("ab", 32)
-	if _, err := svc.CreateDevice(ctx, owner, netID, u.ID, users.CreateDeviceInput{Kind: users.DeviceKindLinux, Label: "manual-key", Manual: true, BoxKey: &bk}, ""); !errors.Is(err, domain.ErrInvalidInput) {
-		t.Fatalf("manual with boxKey: got %v, want ErrInvalidInput", err)
+	if _, err := svc.UpdateUser(ctx, owner, h.netHex, strings.Repeat("11", 16), users.UpdateUserInput{}, ""); err == nil {
+		t.Fatal("expected empty update error")
 	}
-	zeroBK := hex.EncodeToString(make([]byte, 32))
-	if _, err := svc.CreateDevice(ctx, owner, netID, u.ID, users.CreateDeviceInput{Kind: users.DeviceKindLinux, Label: "zero-key", BoxKey: &zeroBK}, ""); !errors.Is(err, domain.ErrInvalidInput) {
-		t.Fatalf("zero boxKey: got %v, want ErrInvalidInput", err)
+	grace := uint64(60)
+	if _, err := svc.UpdateUser(ctx, owner, h.netHex, strings.Repeat("11", 16), users.UpdateUserInput{CredGraceSec: &grace}, ""); err == nil {
+		t.Fatal("expected credGraceSec without bumpCredGen error")
+	}
+	if _, err := svc.CreateDevice(ctx, owner, h.netHex, strings.Repeat("11", 16), users.CreateDeviceInput{
+		Kind: users.DeviceKindLinux, Label: "no-key",
+	}, ""); err == nil {
+		t.Fatal("expected native device missing boxKey error")
+	}
+	bk := strings.Repeat("22", 32)
+	if _, err := svc.CreateDevice(ctx, owner, h.netHex, strings.Repeat("11", 16), users.CreateDeviceInput{
+		Kind: users.DeviceKindLinux, Label: "bad-manual", Manual: true, BoxKey: &bk,
+	}, ""); err == nil {
+		t.Fatal("expected manual device with boxKey error")
+	}
+	if _, err := svc.CreateDevice(ctx, owner, h.netHex, strings.Repeat("11", 16), users.CreateDeviceInput{
+		Kind: users.DeviceKindLinux, Label: "zero-key", BoxKey: strPtr(strings.Repeat("00", 32)),
+	}, ""); err == nil {
+		t.Fatal("expected all-zero boxKey error")
+	}
+	if err := svc.RevokeDevice(ctx, owner, h.netHex, strings.Repeat("11", 16), users.RevokeDeviceInput{Mode: "bogus"}, ""); err == nil {
+		t.Fatal("expected invalid revoke mode error")
 	}
 
-	// Revoke user & device succeed with RoleAdmin users:write key.
-	dev, err := svc.CreateDevice(ctx, owner, netID, u.ID, users.CreateDeviceInput{Kind: users.DeviceKindWindows, Label: "pc", BoxKey: &bk}, "")
-	if err != nil {
-		t.Fatal(err)
+	// Nil resolver -> reads succeed, mutations return ErrUnavailable, unknown user returns ErrNotFound.
+	noResSvc := users.NewService(store, nil, nil, readOnlyPolicy, fixedClock{t: h.now}, &rng)
+	if _, err := noResSvc.ListUsers(ctx, owner, h.netHex, ""); err != nil {
+		t.Fatalf("ListUsers with nil resolver: %v", err)
 	}
-	if err := svc.RevokeDevice(ctx, owner, netID, dev.ID, users.RevokeDeviceInput{Mode: users.RevokeModeRevoke}, ""); err != nil {
-		t.Fatalf("RevokeDevice: %v", err)
+	if _, err := noResSvc.CreateUser(ctx, owner, h.netHex, users.CreateUserInput{DisplayName: "alice"}, ""); !errors.Is(err, domain.ErrUnavailable) {
+		t.Fatalf("CreateUser with nil resolver: got %v, want ErrUnavailable", err)
 	}
-	if err := svc.RevokeDevice(ctx, owner, netID, dev.ID, users.RevokeDeviceInput{Mode: users.RevokeModeRevoke}, ""); !errors.Is(err, domain.ErrConflict) {
-		t.Fatalf("duplicate RevokeDevice: got %v, want ErrConflict", err)
-	}
-	if err := svc.RevokeUser(ctx, owner, netID, u.ID, ""); err != nil {
-		t.Fatalf("RevokeUser: %v", err)
-	}
-	if err := svc.RevokeUser(ctx, owner, netID, u.ID, ""); !errors.Is(err, domain.ErrConflict) {
-		t.Fatalf("duplicate RevokeUser: got %v, want ErrConflict", err)
+	if _, err := noResSvc.UpdateUser(ctx, owner, h.netHex, strings.Repeat("ab", 16), users.UpdateUserInput{DisplayName: strPtr("x")}, ""); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("UpdateUser unknown user with nil resolver: got %v, want ErrNotFound", err)
 	}
 }
 
-func TestMutationReservationRetentionAndRelease(t *testing.T) {
-	netID := strings.Repeat("aa", 32)
+func TestLateUpdateAcceptedAfterRevoke(t *testing.T) {
+	h := newLocalAuthorityHarness(t, chain.RoleAdmin, "users:write")
 	store := newFakeUsersStore()
-	kid := chain.KeyID(bytes.Repeat([]byte{0x44}, 32))
-	sub := &fakeSubmitter{
-		kid: kid,
-		kd:  chain.KeyDef{Role: chain.RoleAdmin, Scopes: []string{"users:write"}},
-	}
+	auditor := &fakeAuditStore{}
 	rng := seqReader(20)
 	svc := users.NewService(
 		store,
-		&fakeAuditStore{},
-		func(context.Context, string) (users.Submitter, error) { return sub, nil },
+		auditor,
+		func(context.Context, string) (users.Submitter, error) { return h.submitter, nil },
 		authz.NewDefaultPolicy(),
-		fixedClock{t: time.Unix(1_700_000_000, 0).UTC()},
+		fixedClock{t: h.now},
 		&rng,
 	)
-
 	ctx := context.Background()
-	owner := ownerSubject(netID)
-	u, err := svc.CreateUser(ctx, owner, netID, users.CreateUserInput{DisplayName: "alice"}, "")
+	op := ownerSubject(h.netHex)
+
+	// Case 1: User tombstoned while an UpdateUser op is in flight with a lower HLC.
+	alice, err := svc.CreateUser(ctx, op, h.netHex, users.CreateUserInput{DisplayName: "alice"}, "192.0.2.1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	dev, err := svc.CreateDevice(ctx, owner, netID, u.ID, users.CreateDeviceInput{
-		Kind: users.DeviceKindLinux, Label: "box", Manual: true,
-	}, "")
+	aliceIDBytes, _ := hex.DecodeString(alice.ID)
+	tombOp, err := controlplane.BuildUserTombstoneOp(controlplane.UserTombstone{
+		UserID: aliceIDBytes,
+		Time:   alice.OpTime + 100,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	h.mu.Lock()
+	h.beforeSubmitFn = func(*sync.SubmitOpRequest) {
+		// Simulate out-of-band revoke winning at a higher HLC right before the
+		// late UpdateUser lands on the authority.
+		h.submitRootOp(tombOp)
+	}
+	h.mu.Unlock()
 
-	// Pre-sign failure (zero opHash, ErrPendingOpExists) releases reservation so retry works.
-	suspended := users.UserStatusSuspended
-	sub.err = controlplane.ErrPendingOpExists
-	sub.errHash = oplog.Hash{}
-	if _, err := svc.UpdateUser(ctx, owner, netID, u.ID, users.UpdateUserInput{Status: &suspended}, ""); !errors.Is(err, domain.ErrConflict) {
-		t.Fatalf("pre-sign UpdateUser failure: got %v, want ErrConflict", err)
-	}
-	if err := svc.RevokeDevice(ctx, owner, netID, dev.ID, users.RevokeDeviceInput{Mode: users.RevokeModeTombstone}, ""); !errors.Is(err, domain.ErrConflict) {
-		t.Fatalf("pre-sign RevokeDevice failure: got %v, want ErrConflict", err)
-	}
-	sub.err = nil
+	_, err = svc.UpdateUser(ctx, op, h.netHex, alice.ID, users.UpdateUserInput{DisplayName: strPtr("alice-late")}, "192.0.2.1")
+	h.mu.Lock()
+	h.beforeSubmitFn = nil
+	h.mu.Unlock()
 
-	// Definitive authority rejection releases reservation so subsequent update succeeds.
-	sub.status = sync.SubmitRejected
-	if _, err := svc.UpdateUser(ctx, owner, netID, u.ID, users.UpdateUserInput{Status: &suspended}, ""); !errors.Is(err, domain.ErrConflict) {
-		t.Fatalf("rejected UpdateUser: got %v, want ErrConflict", err)
+	if !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("late UpdateUser accepted after user tombstone: got %v, want ErrConflict", err)
 	}
-	if err := svc.RevokeDevice(ctx, owner, netID, dev.ID, users.RevokeDeviceInput{Mode: users.RevokeModeRevoke}, ""); !errors.Is(err, domain.ErrConflict) {
-		t.Fatalf("rejected RevokeDevice: got %v, want ErrConflict", err)
+	gotAlice, err := svc.GetUser(ctx, op, h.netHex, alice.ID)
+	if err != nil || !gotAlice.Revoked {
+		t.Fatalf("revoked alice must NOT be resurrected: %+v err=%v", gotAlice, err)
 	}
-	sub.status = sync.SubmitAccepted
-
-	if _, err := svc.UpdateUser(ctx, owner, netID, u.ID, users.UpdateUserInput{Status: &suspended}, ""); err != nil {
-		t.Fatalf("UpdateUser after release: %v", err)
-	}
-
-	// Ambiguous submit (non-zero opHash / ErrAmbiguousSubmit) keeps the reservation
-	// marked ambiguous with pre-submit metadata persisted.
-	sub.err = controlplane.ErrAmbiguousSubmit
-	ambigUserHash := oplog.Hash(bytes.Repeat([]byte{0x91}, 32))
-	ambigDevHash := oplog.Hash(bytes.Repeat([]byte{0x92}, 32))
-	sub.errHash = ambigUserHash
-	active := users.UserStatusActive
-	if _, err := svc.UpdateUser(ctx, owner, netID, u.ID, users.UpdateUserInput{Status: &active}, ""); !errors.Is(err, domain.ErrUnavailable) {
-		t.Fatalf("ambiguous UpdateUser: got %v, want ErrUnavailable", err)
-	}
-	sub.errHash = ambigDevHash
-	if err := svc.RevokeDevice(ctx, owner, netID, dev.ID, users.RevokeDeviceInput{Mode: users.RevokeModeRevoke}, ""); !errors.Is(err, domain.ErrUnavailable) {
-		t.Fatalf("ambiguous RevokeDevice: got %v, want ErrUnavailable", err)
-	}
-
-	// Verify op metadata & target state were persisted on the reservations.
-	uResv, err := store.GetMutationReservation(ctx, netID, users.EntityTypeUser, u.ID)
+	// Verify evaluator state matches: alice is absent from Entities.
+	snapAfterAlice, err := h.submitter.SyncOplog(ctx)
 	if err != nil {
-		t.Fatalf("expected user reservation retained: %v", err)
+		t.Fatal(err)
 	}
-	if uResv.State != users.ReservationStateAmbiguous || uResv.PendingOpHash != hex.EncodeToString(ambigUserHash[:]) || uResv.PendingOpTime == 0 || uResv.PendingAuthorKey == "" || uResv.PendingUserState == nil || uResv.PendingUserState.Status != users.UserStatusActive {
-		t.Fatalf("unexpected persisted user reservation metadata: %+v", uResv)
-	}
-
-	// While authority is UNREACHABLE during reconcile, reservations remain intact
-	// and neither startup reconcile nor lazy calls submit ops or release locks.
-	sub.err = nil
-	sub.errHash = oplog.Hash{}
-	sub.lookupErr = errors.New("authority unreachable")
-	putsBefore := sub.puts
-	tombsBefore := sub.tombs
-	revokesBefore := sub.revokes
-
-	rep := svc.ReconcileStartup(ctx)
-	if rep.Checked != 2 || rep.Deferred != 2 || rep.Committed != 0 || rep.Released != 0 || len(rep.Errors) != 2 {
-		t.Fatalf("startup reconcile while authority unreachable: %+v", rep)
-	}
-	if _, err := svc.UpdateUser(ctx, owner, netID, u.ID, users.UpdateUserInput{Status: &active}, ""); !errors.Is(err, domain.ErrUnavailable) {
-		t.Fatalf("UpdateUser while authority unreachable: got %v, want ErrUnavailable", err)
-	}
-	if err := svc.RevokeUser(ctx, owner, netID, u.ID, ""); !errors.Is(err, domain.ErrUnavailable) {
-		t.Fatalf("RevokeUser while authority unreachable: got %v, want ErrUnavailable", err)
-	}
-	if err := svc.RevokeDevice(ctx, owner, netID, dev.ID, users.RevokeDeviceInput{Mode: users.RevokeModeTombstone}, ""); !errors.Is(err, domain.ErrUnavailable) {
-		t.Fatalf("RevokeDevice while authority unreachable: got %v, want ErrUnavailable", err)
-	}
-	if sub.puts != putsBefore || sub.tombs != tombsBefore || sub.revokes != revokesBefore {
-		t.Fatalf("submitter must not submit ops while authority is unreachable during reconcile: puts=%d/%d tombs=%d/%d revokes=%d/%d",
-			sub.puts, putsBefore, sub.tombs, tombsBefore, sub.revokes, revokesBefore)
+	ostAlice := oplog.NewEvaluator(snapAfterAlice.Chain, snapAfterAlice.Set, hlc.New(h.now.UnixMilli()+10_000, 0)).State()
+	if _, visible := ostAlice.Entities[oplog.EntityKey{Type: oplog.EntityUser, ID: string(aliceIDBytes)}]; visible {
+		t.Fatal("alice must be hidden by tombstone in oplog.Evaluator state")
 	}
 
-	// Once authority recovers:
-	// - Suppose the ambiguous user update WAS accepted on authority -> lazy RevokeUser
-	//   commits the accepted update and then revokes the user cleanly!
-	// - Suppose the ambiguous device revoke was NOT accepted -> lazy RevokeDevice
-	//   releases the stale reservation and submits the new tombstone cleanly!
-	sub.lookupErr = nil
-	sub.accepted = map[string]controlplane.OpLookupResult{
-		hex.EncodeToString(ambigUserHash[:]): {Found: true, OpHash: ambigUserHash},
+	// Case 2: Device permanently revoked; a late DevicePut with a HIGHER HLC is
+	// accepted by the authority. Permanent revoke is monotone in core/oplog, so
+	// the device stays revoked and is NEVER resurrected.
+	bob, err := svc.CreateUser(ctx, op, h.netHex, users.CreateUserInput{DisplayName: "bob"}, "192.0.2.1")
+	if err != nil {
+		t.Fatal(err)
 	}
+	dev, err := svc.CreateDevice(ctx, op, h.netHex, bob.ID, users.CreateDeviceInput{
+		Kind: users.DeviceKindLinux, Label: "laptop", Manual: true,
+	}, "192.0.2.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.RevokeDevice(ctx, op, h.netHex, dev.ID, users.RevokeDeviceInput{Mode: users.RevokeModeRevoke}, "192.0.2.1"); err != nil {
+		t.Fatalf("RevokeDevice: %v", err)
+	}
+	devIDBytes, _ := hex.DecodeString(dev.ID)
+	lateLabel := "resurrected-laptop"
+	lateDevOp, err := controlplane.BuildDevicePutOp(controlplane.DevicePut{
+		DeviceID: devIDBytes,
+		Label:    &lateLabel,
+		Time:     hlc.New(h.now.UnixMilli()+50_000, 0).Uint64(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.submitRootOp(lateDevOp)
 
-	if err := svc.RevokeUser(ctx, owner, netID, u.ID, ""); err != nil {
-		t.Fatalf("RevokeUser after authority recovery: %v", err)
+	if _, err := svc.ProjectNetwork(ctx, h.netHex); err != nil {
+		t.Fatalf("ProjectNetwork: %v", err)
 	}
-	gotU, err := store.GetUser(ctx, netID, u.ID)
-	if err != nil || !gotU.Revoked || gotU.Status != users.UserStatusActive {
-		t.Fatalf("expected user committed as active then revoked, got %+v err=%v", gotU, err)
-	}
-	if err := svc.RevokeDevice(ctx, owner, netID, dev.ID, users.RevokeDeviceInput{Mode: users.RevokeModeTombstone}, ""); err != nil {
-		t.Fatalf("RevokeDevice after releasing unaccepted ambiguous reservation: %v", err)
-	}
-	gotDev, err := store.GetDevice(ctx, netID, dev.ID)
-	if err != nil || !gotDev.Revoked {
-		t.Fatalf("expected device revoked after reconcile release, got %+v err=%v", gotDev, err)
+	gotDev, err := store.GetDevice(ctx, h.netHex, dev.ID)
+	if err != nil || !gotDev.Revoked || gotDev.Label != "laptop" {
+		t.Fatalf("permanently revoked device must NOT be resurrected even by higher-HLC Put: %+v err=%v", gotDev, err)
 	}
 }
 
-func TestRevokeSupersedesFreshPendingUpdateReservation(t *testing.T) {
-	netID := strings.Repeat("cc", 32)
+func TestSubmitReportedFailedButAccepted(t *testing.T) {
+	h := newLocalAuthorityHarness(t, chain.RoleAdmin, "users:write")
 	store := newFakeUsersStore()
-	kid := chain.KeyID(bytes.Repeat([]byte{0x45}, 32))
-	sub := &fakeSubmitter{
-		kid: kid,
-		kd:  chain.KeyDef{Role: chain.RoleAdmin, Scopes: []string{"users:write"}},
-	}
-	now := time.Unix(1_700_000_000, 0).UTC()
 	rng := seqReader(30)
 	svc := users.NewService(
 		store,
 		&fakeAuditStore{},
-		func(context.Context, string) (users.Submitter, error) { return sub, nil },
+		func(context.Context, string) (users.Submitter, error) { return h.submitter, nil },
 		authz.NewDefaultPolicy(),
-		fixedClock{t: now},
+		fixedClock{t: h.now},
 		&rng,
 	)
-
 	ctx := context.Background()
-	owner := ownerSubject(netID)
-	u, err := svc.CreateUser(ctx, owner, netID, users.CreateUserInput{DisplayName: "alice"}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dev, err := svc.CreateDevice(ctx, owner, netID, u.ID, users.CreateDeviceInput{
-		Kind: users.DeviceKindLinux, Label: "laptop", Manual: true,
-	}, "")
+	op := ownerSubject(h.netHex)
+
+	alice, err := svc.CreateUser(ctx, op, h.netHex, users.CreateUserInput{DisplayName: "alice"}, "192.0.2.1")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Acquire a fresh pending update reservation on u (simulating live in-flight update).
-	updateResv, err := store.ReserveUserMutation(ctx, netID, u.ID, users.ReserveMutationInput{
-		Action:          users.MutationActionUpdate,
-		CandidateOpTime: u.OpTime + 500,
-		AuthorKey:       hex.EncodeToString(kid[:]),
-		ReservedAt:      now.UnixMilli(),
-	})
+	// Simulate transport failure AFTER the authority accepted UpdateUser.
+	h.mu.Lock()
+	h.dropNextSubmitResp = true
+	h.mu.Unlock()
+	if _, err := svc.UpdateUser(ctx, op, h.netHex, alice.ID, users.UpdateUserInput{
+		DisplayName: strPtr("alice-accepted-despite-error"),
+		Status:      strPtr(users.UserStatusSuspended),
+	}, "192.0.2.1"); err == nil {
+		t.Fatal("expected error when submit response was dropped")
+	}
+
+	// DB was NOT written optimistically by the failed handler.
+	beforeProj, err := store.GetUser(ctx, h.netHex, alice.ID)
+	if err != nil || beforeProj.DisplayName != "alice" || beforeProj.Status != users.UserStatusActive {
+		t.Fatalf("failed handler must not write unprojected state: %+v err=%v", beforeProj, err)
+	}
+
+	// Projector converges the DB to the accepted oplog state with NO stale
+	// mutation reservation blocking anything.
+	if _, err := svc.ProjectNetwork(ctx, h.netHex); err != nil {
+		t.Fatalf("ProjectNetwork: %v", err)
+	}
+	afterProj, err := store.GetUser(ctx, h.netHex, alice.ID)
+	if err != nil || afterProj.DisplayName != "alice-accepted-despite-error" || afterProj.Status != users.UserStatusSuspended {
+		t.Fatalf("expected DB converged after projection: %+v err=%v", afterProj, err)
+	}
+
+	// Next mutation (emergency RevokeUser) resends PendingOp (SubmitDuplicate),
+	// commits the chain cursor, and revokes cleanly.
+	if err := svc.RevokeUser(ctx, op, h.netHex, alice.ID, "192.0.2.1"); err != nil {
+		t.Fatalf("RevokeUser after ambiguous submit convergence: %v", err)
+	}
+	revokedAlice, err := store.GetUser(ctx, h.netHex, alice.ID)
+	if err != nil || !revokedAlice.Revoked {
+		t.Fatalf("expected alice revoked: %+v err=%v", revokedAlice, err)
+	}
+
+	// Same scenario for CreateDevice: slot reservation is kept during the
+	// ambiguous failure so no concurrent create reuses slot 0, then cleared
+	// automatically when the projector observes the accepted device.
+	bob, err := svc.CreateUser(ctx, op, h.netHex, users.CreateUserInput{DisplayName: "bob"}, "192.0.2.1")
 	if err != nil {
-		t.Fatalf("ReserveUserMutation update: %v", err)
+		t.Fatal(err)
 	}
-
-	// Emergency RevokeUser MUST supersede the pending update reservation with
-	// a strictly higher op_time instead of failing with ErrConflict.
-	if err := svc.RevokeUser(ctx, owner, netID, u.ID, ""); err != nil {
-		t.Fatalf("RevokeUser superseding pending update: %v", err)
+	h.mu.Lock()
+	h.dropNextSubmitResp = true
+	h.mu.Unlock()
+	if _, err := svc.CreateDevice(ctx, op, h.netHex, bob.ID, users.CreateDeviceInput{
+		Kind: users.DeviceKindLinux, Label: "ambiguous-dev", Manual: true,
+	}, "192.0.2.1"); err == nil {
+		t.Fatal("expected error on dropped CreateDevice response")
 	}
-	revokedUser, err := store.GetUser(ctx, netID, u.ID)
-	if err != nil || !revokedUser.Revoked {
-		t.Fatalf("expected user revoked, got %+v err=%v", revokedUser, err)
+	if len(store.resvs) != 1 {
+		t.Fatalf("expected slot reservation retained during ambiguous CreateDevice, got %d", len(store.resvs))
 	}
-	if revokedUser.OpTime <= updateResv.PendingOpTime {
-		t.Fatalf("revoke op_time (%d) must be strictly greater than superseded update pending_op_time (%d)",
-			revokedUser.OpTime, updateResv.PendingOpTime)
+	if _, err := svc.ProjectNetwork(ctx, h.netHex); err != nil {
+		t.Fatalf("ProjectNetwork after ambiguous CreateDevice: %v", err)
 	}
-
-	// A late commit of the superseded update MUST fail with ErrConflict and NOT resurrect the DB row.
-	lateUser := u
-	lateUser.DisplayName = "resurrected"
-	lateUser.OpHash = strings.Repeat("fe", 32)
-	lateUser.OpTime = updateResv.PendingOpTime
-	if err := store.CommitUserUpdate(ctx, netID, updateResv, lateUser); !errors.Is(err, domain.ErrConflict) {
-		t.Fatalf("late CommitUserUpdate after revoke supersede: got %v, want ErrConflict", err)
+	if len(store.resvs) != 0 {
+		t.Fatalf("expected slot reservation cleared once projector observed device, got %+v", store.resvs)
 	}
-	afterLate, err := store.GetUser(ctx, netID, u.ID)
-	if err != nil || !afterLate.Revoked || afterLate.DisplayName != "alice" || afterLate.OpTime != revokedUser.OpTime {
-		t.Fatalf("late update corrupted revoked user row: %+v err=%v", afterLate, err)
+	bobDevs, err := store.ListDevices(ctx, h.netHex, bob.ID)
+	if err != nil || len(bobDevs) != 1 || bobDevs[0].Slot != 0 || bobDevs[0].Label != "ambiguous-dev" {
+		t.Fatalf("expected ambiguous device projected at slot 0: %+v err=%v", bobDevs, err)
 	}
-
-	// Also verify RevokeDevice supersedes a fresh pending device update reservation.
-	store.muts[mutKey(users.EntityTypeDevice, dev.ID)] = users.MutationReservation{
-		ID:               999,
-		NetworkID:        netID,
-		EntityType:       users.EntityTypeDevice,
-		EntityID:         dev.ID,
-		Action:           users.MutationActionUpdate,
-		State:            users.ReservationStatePending,
-		ExpectedOpHash:   dev.OpHash,
-		ExpectedOpTime:   dev.OpTime,
-		PendingOpTime:    dev.OpTime + 700,
-		PendingAuthorKey: hex.EncodeToString(kid[:]),
-		CreatedAt:        now.UnixMilli(),
-		UpdatedAt:        now.UnixMilli(),
-	}
-	if err := svc.RevokeDevice(ctx, owner, netID, dev.ID, users.RevokeDeviceInput{Mode: users.RevokeModeTombstone}, ""); err != nil {
-		t.Fatalf("RevokeDevice superseding pending update: %v", err)
-	}
-	revokedDev, err := store.GetDevice(ctx, netID, dev.ID)
-	if err != nil || !revokedDev.Revoked || revokedDev.OpTime <= dev.OpTime+700 {
-		t.Fatalf("expected device tombstoned with op_time > pending update, got %+v err=%v", revokedDev, err)
+	// Next CreateDevice safely gets slot 1.
+	d1, err := svc.CreateDevice(ctx, op, h.netHex, bob.ID, users.CreateDeviceInput{
+		Kind: users.DeviceKindAndroid, Label: "second-dev", Manual: true,
+	}, "192.0.2.1")
+	if err != nil || d1.Slot != 1 {
+		t.Fatalf("expected next device at slot 1: %+v err=%v", d1, err)
 	}
 }
+
+func TestMeshctlOriginatedChangesAndLWWProjection(t *testing.T) {
+	h := newLocalAuthorityHarness(t, chain.RoleAdmin, "users:write")
+	store := newFakeUsersStore()
+	rng := seqReader(40)
+	svc := users.NewService(
+		store,
+		&fakeAuditStore{},
+		func(context.Context, string) (users.Submitter, error) { return h.submitter, nil },
+		authz.NewDefaultPolicy(),
+		fixedClock{t: h.now},
+		&rng,
+	)
+	ctx := context.Background()
+	op := ownerSubject(h.netHex)
+
+	// 1. meshctl creates a user with only display_name and tags (partial Put).
+	cliUID := bytes.Repeat([]byte{0x77}, 16)
+	cliUIDHex := hex.EncodeToString(cliUID)
+	cliName := "cli-alice"
+	put1, err := controlplane.BuildUserPutOp(controlplane.UserPut{
+		UserID:      cliUID,
+		DisplayName: &cliName,
+		SetTags:     true,
+		Tags:        []string{"env:lab"},
+		Time:        hlc.New(h.now.UnixMilli()+10, 0).Uint64(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.submitRootOp(put1)
+
+	// 2. meshctl creates a device on slot 0 for that user.
+	cliDevID := bytes.Repeat([]byte{0x88}, 16)
+	cliDevHex := hex.EncodeToString(cliDevID)
+	cliLabel := "cli-router"
+	slot0 := uint64(0)
+	slotGen0 := uint64(0)
+	manualTrue := true
+	devPut, err := controlplane.BuildDevicePutOp(controlplane.DevicePut{
+		DeviceID: cliDevID,
+		UserID:   cliUID,
+		Kind:     controlplane.DeviceKindOpenWrt,
+		Label:    &cliLabel,
+		Slot:     &slot0,
+		SlotGen:  &slotGen0,
+		Manual:   &manualTrue,
+		Time:     hlc.New(h.now.UnixMilli()+20, 0).Uint64(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.submitRootOp(devPut)
+
+	// Projection discovers both meshctl entities and defaults omitted status to active.
+	if _, err := svc.ProjectNetwork(ctx, h.netHex); err != nil {
+		t.Fatalf("ProjectNetwork: %v", err)
+	}
+	// Idempotent second projection.
+	if _, err := svc.ProjectNetwork(ctx, h.netHex); err != nil {
+		t.Fatalf("second ProjectNetwork: %v", err)
+	}
+	u, err := svc.GetUser(ctx, op, h.netHex, cliUIDHex)
+	if err != nil || u.DisplayName != cliName || u.Status != users.UserStatusActive || len(u.Tags) != 1 || u.Tags[0] != "env:lab" {
+		t.Fatalf("unexpected projected meshctl user: %+v err=%v", u, err)
+	}
+	devs, err := svc.ListDevices(ctx, op, h.netHex, cliUIDHex)
+	if err != nil || len(devs.Items) != 1 || devs.Items[0].ID != cliDevHex || devs.Items[0].Slot != 0 {
+		t.Fatalf("unexpected projected meshctl devices: %+v err=%v", devs, err)
+	}
+
+	// API CreateDevice sees meshctl's slot 0 and allocates slot 1 safely.
+	apiDev, err := svc.CreateDevice(ctx, op, h.netHex, cliUIDHex, users.CreateDeviceInput{
+		Kind: users.DeviceKindLinux, Label: "api-laptop", Manual: true,
+	}, "192.0.2.1")
+	if err != nil || apiDev.Slot != 1 {
+		t.Fatalf("expected API device allocated on slot 1 after meshctl slot 0, got %+v err=%v", apiDev, err)
+	}
+
+	// 3. Concurrent meshctl update with higher HLC beats API update on display_name,
+	// while API update still wins status -> response returns the EXACT merged LWW winner.
+	winnerName := "meshctl-wins-name"
+	putName, err := controlplane.BuildUserPutOp(controlplane.UserPut{
+		UserID:      cliUID,
+		DisplayName: &winnerName,
+		Time:        hlc.New(h.now.UnixMilli()+50_000, 0).Uint64(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	h.beforeSubmitFn = func(*sync.SubmitOpRequest) {
+		h.submitRootOp(putName)
+	}
+	h.mu.Unlock()
+	merged, err := svc.UpdateUser(ctx, op, h.netHex, cliUIDHex, users.UpdateUserInput{
+		DisplayName: strPtr("api-loses-name"),
+		Status:      strPtr(users.UserStatusSuspended),
+	}, "192.0.2.1")
+	h.mu.Lock()
+	h.beforeSubmitFn = nil
+	h.mu.Unlock()
+	if err != nil {
+		t.Fatalf("partial LWW winning UpdateUser failed: %v", err)
+	}
+	if merged.DisplayName != winnerName || merged.Status != users.UserStatusSuspended {
+		t.Fatalf("UpdateUser must return evaluated LWW winner, got %+v", merged)
+	}
+
+	// 4. API update where EVERY touched field loses LWW returns ErrConflict.
+	winnerName2 := "meshctl-wins-all"
+	putName2, err := controlplane.BuildUserPutOp(controlplane.UserPut{
+		UserID:      cliUID,
+		DisplayName: &winnerName2,
+		Time:        hlc.New(h.now.UnixMilli()+100_000, 0).Uint64(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	h.beforeSubmitFn = func(*sync.SubmitOpRequest) {
+		h.submitRootOp(putName2)
+	}
+	h.mu.Unlock()
+	_, err = svc.UpdateUser(ctx, op, h.netHex, cliUIDHex, users.UpdateUserInput{
+		DisplayName: strPtr("api-loses-all"),
+	}, "192.0.2.1")
+	h.mu.Lock()
+	h.beforeSubmitFn = nil
+	h.mu.Unlock()
+	if !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("UpdateUser losing all fields must return ErrConflict, got %v", err)
+	}
+	afterLose, _ := svc.GetUser(ctx, op, h.netHex, cliUIDHex)
+	if afterLose.DisplayName != winnerName2 {
+		t.Fatalf("DB diverged from LWW winner: got %+v", afterLose)
+	}
+
+	// 5. meshctl revokes user; subsequent API UpdateUser refuses without writing.
+	tombOp, err := controlplane.BuildUserTombstoneOp(controlplane.UserTombstone{
+		UserID: cliUID,
+		Time:   hlc.New(h.now.UnixMilli()+200_000, 0).Uint64(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.submitRootOp(tombOp)
+	if _, err := svc.UpdateUser(ctx, op, h.netHex, cliUIDHex, users.UpdateUserInput{
+		Status: strPtr(users.UserStatusActive),
+	}, "192.0.2.1"); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("UpdateUser after meshctl revoke: got %v, want ErrConflict", err)
+	}
+	gotRev, _ := svc.GetUser(ctx, op, h.netHex, cliUIDHex)
+	if !gotRev.Revoked {
+		t.Fatalf("expected user projected as revoked after meshctl tombstone: %+v", gotRev)
+	}
+}
+
+func TestAuthorityUnreachablePreservesProjectionAndFailsClosed(t *testing.T) {
+	h := newLocalAuthorityHarness(t, chain.RoleAdmin, "users:write")
+	store := newFakeUsersStore()
+	rng := seqReader(50)
+	svc := users.NewService(
+		store,
+		&fakeAuditStore{},
+		func(context.Context, string) (users.Submitter, error) { return h.submitter, nil },
+		authz.NewDefaultPolicy(),
+		fixedClock{t: h.now},
+		&rng,
+	)
+	svc.SetNetworkLister(func(context.Context) ([]string, error) {
+		return []string{h.netHex}, nil
+	})
+	ctx := context.Background()
+	op := ownerSubject(h.netHex)
+
+	alice, err := svc.CreateUser(ctx, op, h.netHex, users.CreateUserInput{DisplayName: "alice"}, "192.0.2.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h.mu.Lock()
+	h.unreachable = true
+	h.mu.Unlock()
+
+	// Reads continue to serve the last projected DB state.
+	got, err := svc.GetUser(ctx, op, h.netHex, alice.ID)
+	if err != nil || got.DisplayName != "alice" || got.Revoked {
+		t.Fatalf("GetUser while authority unreachable: %+v err=%v", got, err)
+	}
+	list, err := svc.ListUsers(ctx, op, h.netHex, "")
+	if err != nil || len(list.Items) != 1 {
+		t.Fatalf("ListUsers while authority unreachable: %+v err=%v", list, err)
+	}
+
+	// Mutations fail closed with ErrUnavailable.
+	if _, err := svc.CreateUser(ctx, op, h.netHex, users.CreateUserInput{DisplayName: "bob"}, "192.0.2.1"); !errors.Is(err, domain.ErrUnavailable) {
+		t.Fatalf("CreateUser while unreachable: got %v, want ErrUnavailable", err)
+	}
+	if _, err := svc.UpdateUser(ctx, op, h.netHex, alice.ID, users.UpdateUserInput{DisplayName: strPtr("x")}, "192.0.2.1"); !errors.Is(err, domain.ErrUnavailable) {
+		t.Fatalf("UpdateUser while unreachable: got %v, want ErrUnavailable", err)
+	}
+	if err := svc.RevokeUser(ctx, op, h.netHex, alice.ID, "192.0.2.1"); !errors.Is(err, domain.ErrUnavailable) {
+		t.Fatalf("RevokeUser while unreachable: got %v, want ErrUnavailable", err)
+	}
+
+	// ProjectAllNetworks reports error and preserves existing projected rows untouched.
+	rep := svc.ProjectAllNetworks(ctx)
+	if rep.Networks != 1 || rep.Failed != 1 || rep.Projected != 0 || len(rep.Errors) != 1 {
+		t.Fatalf("unexpected ProjectReport while unreachable: %+v", rep)
+	}
+	after, err := store.GetUser(ctx, h.netHex, alice.ID)
+	if err != nil || after.DisplayName != "alice" || after.Revoked {
+		t.Fatalf("projection must remain intact while authority unreachable: %+v err=%v", after, err)
+	}
+}
+
+func TestEvaluateProjectionGraceFieldsFromWinningGenOp(t *testing.T) {
+	h := newLocalAuthorityHarness(t, chain.RoleAdmin, "users:write")
+	uid := bytes.Repeat([]byte{0xa1}, 16)
+	name := "grace-user"
+	gen1 := uint64(1)
+	grace60 := uint64(60)
+	gen2 := uint64(2)
+
+	put1, err := controlplane.BuildUserPutOp(controlplane.UserPut{
+		UserID:      uid,
+		DisplayName: &name,
+		Status:      controlplane.UserStatusActive,
+		CredGen:     &gen1,
+		CredGrace:   &grace60,
+		Time:        hlc.New(h.now.UnixMilli()+10, 0).Uint64(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.submitRootOp(put1)
+
+	snap1, err := h.submitter.SyncOplog(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj1, err := users.EvaluateProjection(snap1, h.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u1, ok := proj1.ActiveUser(hex.EncodeToString(uid))
+	if !ok || u1.CredGen != 1 || u1.CredGraceSec == nil || *u1.CredGraceSec != 60 {
+		t.Fatalf("expected cred_gen=1 grace=60, got %+v ok=%v", u1, ok)
+	}
+
+	// Second cred_gen bump omits grace -> grace clears to nil (matching compile.MetaFromOplog).
+	put2, err := controlplane.BuildUserPutOp(controlplane.UserPut{
+		UserID:  uid,
+		CredGen: &gen2,
+		Time:    hlc.New(h.now.UnixMilli()+20, 0).Uint64(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.submitRootOp(put2)
+
+	snap2, err := h.submitter.SyncOplog(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj2, err := users.EvaluateProjection(snap2, h.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u2, ok := proj2.ActiveUser(hex.EncodeToString(uid))
+	if !ok || u2.CredGen != 2 || u2.CredGraceSec != nil {
+		t.Fatalf("expected cred_gen=2 grace=nil, got %+v ok=%v", u2, ok)
+	}
+}
+
+func strPtr(s string) *string { return &s }

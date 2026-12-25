@@ -84,6 +84,22 @@ func selectPendingOp(ctx context.Context, networkID string) (*controlplane.Pendi
 	}, nil
 }
 
+// ListNetworkIDs returns all network IDs that have a persisted delegated signer.
+func (SignerStore) ListNetworkIDs(ctx context.Context) ([]string, error) {
+	type netRow struct {
+		NetworkID string `db:"network_id"`
+	}
+	rows, err := db.Select[netRow](ctx, "select network_id from network_signers order by network_id asc")
+	if err != nil {
+		return nil, mapDBError(err)
+	}
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.NetworkID)
+	}
+	return out, nil
+}
+
 // GetSigner returns the stored signer state for networkID.
 func (SignerStore) GetSigner(ctx context.Context, networkID string) (controlplane.SignerState, error) {
 	row, err := selectSigner(ctx, networkID, false)

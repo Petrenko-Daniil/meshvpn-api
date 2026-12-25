@@ -4,7 +4,6 @@ package bootstrap
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 	"time"
 
 	laravel "go.laravel.com"
@@ -31,10 +30,10 @@ func Options() laravel.Options {
 	return opts
 }
 
-// UsersReconcileTickName is the registered tick that reconciles stale user and
-// device mutation reservations against network authorities at startup and
-// periodically thereafter.
-const UsersReconcileTickName = "users-reconcile-reservations"
+// UsersProjectTickName is the registered tick that syncs user and device ops
+// from network authorities and projects evaluated oplog state into the DB at
+// startup and periodically thereafter.
+const UsersProjectTickName = "users-project-oplog"
 
 // BuildOptions constructs laravel.Options alongside a closure that returns the
 // declared RouteAccess entries collected during route registration, used by
@@ -42,7 +41,6 @@ const UsersReconcileTickName = "users-reconcile-reservations"
 func BuildOptions() (laravel.Options, func() []httpx.RouteAccess) {
 	var declared []httpx.RouteAccess
 	var pathPrefix string
-	var startupReconciled atomic.Bool
 
 	opts := laravel.Options{
 		Configure: func(cfg *config.Config, env *config.Env) {
@@ -87,7 +85,7 @@ func BuildOptions() (laravel.Options, func() []httpx.RouteAccess) {
 		Services:   laravel.BuildServices(services.New),
 		Ticks: []laravel.Tick{
 			{
-				Name:        UsersReconcileTickName,
+				Name:        UsersProjectTickName,
 				Every:       1 * time.Minute,
 				Immediately: true,
 				When:        func(host laravel.Host) bool { return host.IsServer() },
@@ -96,14 +94,7 @@ func BuildOptions() (laravel.Options, func() []httpx.RouteAccess) {
 					if svc == nil {
 						return nil
 					}
-					if !startupReconciled.Load() {
-						report := svc.ReconcileStartup(ctx)
-						if len(report.Errors) == 0 {
-							startupReconciled.Store(true)
-						}
-						return errors.Join(report.Errors...)
-					}
-					return errors.Join(svc.ReconcileStaleReservations(ctx).Errors...)
+					return errors.Join(svc.ProjectAllNetworks(ctx).Errors...)
 				},
 			},
 		},

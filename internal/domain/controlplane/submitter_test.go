@@ -6,13 +6,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"strings"
 	gosync "sync"
 	"testing"
 	"time"
 
 	"meshvpn.local/admin-api/internal/domain/controlplane"
 	"meshvpn.local/admin-api/internal/domain/signing"
+	"meshvpn.local/core/chain"
 	"meshvpn.local/core/oplog"
 	"meshvpn.local/core/sync"
 )
@@ -650,8 +650,8 @@ func TestSubmitterRejectsNilResponseAndOpHashMismatchAsAmbiguous(t *testing.T) {
 	}
 }
 
-func TestSubmitterBeforeSubmitHookAndLookupOp(t *testing.T) {
-	_, aums, netID, head, chainState, _, adminKey, now := newUsersChainFixture(t)
+func TestLoadChainAndSyncNetworkOplog(t *testing.T) {
+	_, aums, netID, head, chainState, rootKey, adminKey, now := newUsersChainFixture(t)
 	del, err := signing.NewDelegatedSigner(chainState, netID, head, adminKey, 1)
 	if err != nil {
 		t.Fatal(err)
@@ -719,150 +719,102 @@ func TestSubmitterBeforeSubmitHookAndLookupOp(t *testing.T) {
 	userID := bytes.Repeat([]byte{0x51}, 16)
 	name := "alice"
 
-	// 1. BeforeSubmit error aborts before ReservePendingOp and before SubmitOp.
-	sentinel := errors.New("reservation superseded")
-	abortCtx := controlplane.WithBeforeSubmit(ctx, func(context.Context, oplog.Hash) error {
-		return sentinel
-	})
-	_, abortedHash, err := sub.SubmitUserPut(abortCtx, controlplane.UserPut{
+	// 1. Submit one op via delegated admin key and one out-of-band op via root (meshctl).
+	_, putHash, err := sub.SubmitUserPut(ctx, controlplane.UserPut{
 		UserID:      userID,
 		DisplayName: &name,
 		Status:      controlplane.UserStatusActive,
 		Time:        now.Uint64() + 1,
 	})
-	if !errors.Is(err, sentinel) {
-		t.Fatalf("aborted SubmitUserPut err=%v, want %v", err, sentinel)
-	}
-	if abortedHash != (oplog.Hash{}) {
-		t.Fatalf("aborted SubmitUserPut must return zero hash, got %x", abortedHash)
-	}
-	if len(client.calls) != 0 {
-		t.Fatalf("SubmitOp must not be called when BeforeSubmit fails, got %d calls", len(client.calls))
-	}
-	st, _ := store.GetSigner(ctx, netHex)
-	if st.PendingOp != nil || st.LastSeq != 0 {
-		t.Fatalf("expected clean signer state after BeforeSubmit abort, got seq=%d pending=%v", st.LastSeq, st.PendingOp)
-	}
-
-	// 2. BeforeSubmit observes opHash before ReservePendingOp / SubmitOp.
-	var hookHash oplog.Hash
-	var sawPendingDuringHook bool
-	var callsDuringHook int
-	recordCtx := controlplane.WithBeforeSubmit(ctx, func(bCtx context.Context, h oplog.Hash) error {
-		hookHash = h
-		stCur, _ := store.GetSigner(bCtx, netHex)
-		sawPendingDuringHook = stCur.PendingOp != nil
-		callsDuringHook = len(client.calls)
-		return nil
-	})
-	tPut := now.Uint64() + 2
-	_, putHash, err := sub.SubmitUserPut(recordCtx, controlplane.UserPut{
-		UserID:      userID,
-		DisplayName: &name,
-		Status:      controlplane.UserStatusActive,
-		Time:        tPut,
-	})
 	if err != nil {
 		t.Fatalf("SubmitUserPut: %v", err)
 	}
-	if hookHash != putHash {
-		t.Fatalf("BeforeSubmit hash = %x, want %x", hookHash, putHash)
+
+	// Sign an out-of-band op directly with the root key (simulating meshctl).
+	rootUserID := bytes.Repeat([]byte{0x62}, 16)
+	rootName := "cli-user"
+	op, err := controlplane.BuildUserPutOp(controlplane.UserPut{
+		UserID:      rootUserID,
+		DisplayName: &rootName,
+		Status:      controlplane.UserStatusActive,
+		Time:        now.Uint64() + 2,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if sawPendingDuringHook || callsDuringHook != 0 {
-		t.Fatalf("BeforeSubmit must run before ReservePendingOp and SubmitOp: pending=%v calls=%d", sawPendingDuringHook, callsDuringHook)
+	rootPub := rootKey.Public()
+	rootKID := chain.KeyIDOf(chain.KeyTypeEd25519, rootPub[:])
+	op.Network = bytes.Clone(netID[:])
+	op.Author = oplog.SignerID{Key: bytes.Clone(rootKID[:]), Incarnation: 1}
+	op.Seq = 1
+	op.TrustHead = bytes.Clone(head[:])
+	if err := op.Sign(rootKey); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := op.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.SubmitOp(sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(rootKID[:])}, &sync.SubmitOpRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: bytes.Clone(netID[:]),
+		Op:        raw,
+	}); err != nil {
+		t.Fatalf("meshctl SubmitOp: %v", err)
 	}
 
-	// 3. LookupOp by exact hash (found & missing).
-	foundByHash, err := sub.LookupOp(ctx, controlplane.OpLookupQuery{
-		OpHash:     hex.EncodeToString(putHash[:]),
-		EntityType: oplog.EntityUser,
-		EntityID:   userID,
-		Action:     oplog.ActionPut,
-		AuthorKey:  kid[:],
-		OpTime:     tPut,
-	})
-	if err != nil || !foundByHash.Found || foundByHash.OpHash != putHash || foundByHash.Op == nil {
-		t.Fatalf("LookupOp by hash: res=%+v err=%v", foundByHash, err)
+	// 2. SyncOplog returns the verified chain and BOTH authors' ops.
+	snap, err := sub.SyncOplog(ctx)
+	if err != nil {
+		t.Fatalf("SyncOplog: %v", err)
+	}
+	if snap.ChainHead != head || snap.NetworkID != netID {
+		t.Fatalf("unexpected snapshot identity: net=%x head=%x", snap.NetworkID, snap.ChainHead)
+	}
+	if snap.Set.Len() != 2 {
+		t.Fatalf("expected 2 ops in synced snapshot, got %d", snap.Set.Len())
+	}
+	if _, ok := snap.Set.Copies(putHash); !ok {
+		t.Fatalf("expected delegated op %x in synced snapshot", putHash)
 	}
 
-	missingHash := strings.Repeat("aa", 32)
-	notFoundByHash, err := sub.LookupOp(ctx, controlplane.OpLookupQuery{
-		OpHash:     missingHash,
-		EntityType: oplog.EntityUser,
-		EntityID:   userID,
-		Action:     oplog.ActionPut,
-		AuthorKey:  kid[:],
-		OpTime:     tPut,
-	})
-	if err != nil || notFoundByHash.Found {
-		t.Fatalf("LookupOp missing hash: res=%+v err=%v", notFoundByHash, err)
-	}
-
-	// 4. LookupOp without OpHash (fallback to SyncDigest + SyncOps author range).
-	foundByAuthor, err := sub.LookupOp(ctx, controlplane.OpLookupQuery{
-		EntityType: oplog.EntityUser,
-		EntityID:   userID,
-		Action:     oplog.ActionPut,
-		AuthorKey:  kid[:],
-		OpTime:     tPut,
-	})
-	if err != nil || !foundByAuthor.Found || foundByAuthor.OpHash != putHash {
-		t.Fatalf("LookupOp by author+time: res=%+v err=%v", foundByAuthor, err)
-	}
-	notFoundByTime, err := sub.LookupOp(ctx, controlplane.OpLookupQuery{
-		EntityType: oplog.EntityUser,
-		EntityID:   userID,
-		Action:     oplog.ActionPut,
-		AuthorKey:  kid[:],
-		OpTime:     tPut + 999,
-	})
-	if err != nil || notFoundByTime.Found {
-		t.Fatalf("LookupOp missing opTime: res=%+v err=%v", notFoundByTime, err)
-	}
-
-	// 5. Ambiguous tombstone submit leaves PendingOp; LookupOp fails while authority
-	// is unreachable and resolves PendingOp + returns Found=true once reachable.
+	// 3. Ambiguous submit leaves PendingOp; SyncOplog fails while unreachable
+	// and observes the accepted tombstone once reachable without mutating PendingOp.
 	dropNextSubmitResp = true
-	tTomb := now.Uint64() + 3
 	_, tombHash, err := sub.SubmitUserTombstone(ctx, controlplane.UserTombstone{
 		UserID: userID,
 		Deps:   []oplog.Hash{putHash},
-		Time:   tTomb,
+		Time:   now.Uint64() + 3,
 	})
 	if !errors.Is(err, controlplane.ErrAmbiguousSubmit) {
 		t.Fatalf("ambiguous tombstone err=%v, want ErrAmbiguousSubmit", err)
 	}
 
 	unreachable = true
-	if _, err := sub.LookupOp(ctx, controlplane.OpLookupQuery{
-		OpHash:     hex.EncodeToString(tombHash[:]),
-		EntityType: oplog.EntityUser,
-		EntityID:   userID,
-		Action:     oplog.ActionTombstone,
-		AuthorKey:  kid[:],
-		OpTime:     tTomb,
-	}); err == nil {
-		t.Fatal("expected LookupOp to fail while authority is unreachable")
+	if _, err := sub.SyncOplog(ctx); err == nil {
+		t.Fatal("expected SyncOplog to fail while authority is unreachable")
 	}
-	st, _ = store.GetSigner(ctx, netHex)
+	unreachable = false
+
+	snapAfter, err := sub.SyncOplog(ctx)
+	if err != nil {
+		t.Fatalf("SyncOplog after recovery: %v", err)
+	}
+	if _, ok := snapAfter.Set.Copies(tombHash); !ok {
+		t.Fatalf("expected accepted tombstone %x in synced snapshot", tombHash)
+	}
+	st, _ := store.GetSigner(ctx, netHex)
 	if st.PendingOp == nil {
-		t.Fatal("PendingOp must remain intact while authority is unreachable")
+		t.Fatal("SyncOplog must remain read-only and leave PendingOp for Submitter retry")
 	}
 
-	unreachable = false
-	foundTomb, err := sub.LookupOp(ctx, controlplane.OpLookupQuery{
-		OpHash:     hex.EncodeToString(tombHash[:]),
-		EntityType: oplog.EntityUser,
-		EntityID:   userID,
-		Action:     oplog.ActionTombstone,
-		AuthorKey:  kid[:],
-		OpTime:     tTomb,
-	})
-	if err != nil || !foundTomb.Found || foundTomb.OpHash != tombHash {
-		t.Fatalf("LookupOp after recovery: res=%+v err=%v", foundTomb, err)
+	// 4. RetryPending receives SubmitDuplicate and clears PendingOp cleanly.
+	retryResp, _, err := sub.RetryPending(ctx)
+	if err != nil || retryResp.Status != sync.SubmitDuplicate {
+		t.Fatalf("RetryPending: resp=%+v err=%v", retryResp, err)
 	}
 	st, _ = store.GetSigner(ctx, netHex)
 	if st.PendingOp != nil || st.LastSeq != 2 {
-		t.Fatalf("expected PendingOp committed and LastSeq=2 after LookupOp, got seq=%d pending=%v", st.LastSeq, st.PendingOp)
+		t.Fatalf("expected PendingOp committed and LastSeq=2, got seq=%d pending=%v", st.LastSeq, st.PendingOp)
 	}
 }

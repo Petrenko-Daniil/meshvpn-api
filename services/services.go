@@ -69,6 +69,7 @@ func New(env *config.Env, app *laravel.App) Services {
 	fleetSvc := fleet.NewService(dbstore.FleetStore{}, policy)
 	seatsSvc := seats.NewService(dbstore.SeatsStore{}, authStore, signerResolver.Resolve, policy, clk)
 	usersSvc := users.NewService(dbstore.UsersStore{}, authStore, signerResolver.ResolveUsers, policy, clk, nil)
+	usersSvc.SetNetworkLister(dbstore.SignerStore{}.ListNetworkIDs)
 
 	// Behind a secret path prefix the framework's publisher cannot reach the
 	// Reverb server, so publish over a connection that adds the prefix.

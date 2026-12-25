@@ -2,7 +2,6 @@ package routes_test
 
 import (
 	"bytes"
-	"context"
 	"crypto/ed25519"
 	"crypto/tls"
 	"encoding/hex"
@@ -415,26 +414,37 @@ func TestUsersAndDevicesServiceKeyUsersCreateEndToEnd(t *testing.T) {
 		Delete("/api/v1/networks/" + h.netIDHex + "/devices/" + dev0.ID).
 		AssertStatus(http.StatusServiceUnavailable)
 
-	foreignUserID := strings.Repeat("9e", 16)
-	now := time.Now().UTC()
-	if _, err := db.Table("users").InsertGetID(client.Context(), db.Values{
-		"network_id":     h.netIDHex,
-		"user_id":        foreignUserID,
-		"display_name":   "created-by-meshctl",
-		"status":         "active",
-		"cred_gen":       0,
-		"groups_json":    "[]",
-		"tags_json":      "[]",
-		"revoked":        false,
-		"creator_key":    "",
-		"id_nonce":       "",
-		"create_op_hash": "",
-		"op_hash":        "",
-		"updated_at_ms":  now.UnixMilli(),
-		"created_at":     now,
-		"updated_at":     now,
-	}); err != nil {
+	foreignIDBytes := bytes.Repeat([]byte{0x9e}, 16)
+	foreignUserID := hex.EncodeToString(foreignIDBytes)
+	head, ok := h.chain.Head()
+	if !ok {
+		t.Fatal("missing chain head")
+	}
+	rootPub := rootKey.Public()
+	rootKID := chain.KeyIDOf(chain.KeyTypeEd25519, rootPub[:])
+	foreignName := "created-by-meshctl"
+	foreignOp, err := controlplane.BuildUserPutOp(controlplane.UserPut{
+		UserID:      foreignIDBytes,
+		DisplayName: &foreignName,
+		Status:      controlplane.UserStatusActive,
+		Time:        hlc.New(h.nowMs+500, 0).Uint64(),
+	})
+	if err != nil {
 		t.Fatal(err)
+	}
+	foreignOp.Network = bytes.Clone(h.netID[:])
+	foreignOp.Author = oplog.SignerID{Key: bytes.Clone(rootKID[:]), Incarnation: 1}
+	foreignOp.Seq = 1
+	foreignOp.TrustHead = bytes.Clone(head[:])
+	if err := foreignOp.Sign(rootKey); err != nil {
+		t.Fatal(err)
+	}
+	foreignRaw, err := foreignOp.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.syncStore.PutOp(foreignRaw); err != nil {
+		t.Fatalf("put meshctl foreign user op: %v", err)
 	}
 	client.WithHeader("Authorization", authHeader).
 		PatchJSON("/api/v1/networks/"+h.netIDHex+"/users/"+foreignUserID, map[string]any{"status": "suspended"}).
@@ -571,7 +581,7 @@ func TestUsersAndDevicesDelegatedAdminKeyFullLifecycleEndToEnd(t *testing.T) {
 	}
 }
 
-func TestUsersStartupReconciliationTickAndEmergencyRevokeEndToEnd(t *testing.T) {
+func TestUsersOplogProjectionTickMeshctlAndEmergencyRevokeEndToEnd(t *testing.T) {
 	rootKey := testKey(t, 91)
 	authKey := testKey(t, 92)
 	adminKey := testKey(t, 93)
@@ -594,87 +604,108 @@ func TestUsersStartupReconciliationTickAndEmergencyRevokeEndToEnd(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	// Simulate a crash right after SubmitUserPut (suspend) was accepted by the
-	// real TLS 1.3 mTLS authority, before CommitUserUpdate ran.
+	// 1. Out-of-band meshctl (root key) creates a user directly on the authority.
 	ctx := client.Context()
+	head, ok := h.chain.Head()
+	if !ok {
+		t.Fatal("missing chain head")
+	}
+	rootPub := rootKey.Public()
+	rootKID := chain.KeyIDOf(chain.KeyTypeEd25519, rootPub[:])
+	cliUserID := bytes.Repeat([]byte{0xc1}, 16)
+	cliUserHex := hex.EncodeToString(cliUserID)
+	cliName := "meshctl-user"
+	cliOp, err := controlplane.BuildUserPutOp(controlplane.UserPut{
+		UserID:      cliUserID,
+		DisplayName: &cliName,
+		Status:      controlplane.UserStatusActive,
+		Time:        hlc.New(h.nowMs+1000, 0).Uint64(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliOp.Network = bytes.Clone(h.netID[:])
+	cliOp.Author = oplog.SignerID{Key: bytes.Clone(rootKID[:]), Incarnation: 1}
+	cliOp.Seq = 1
+	cliOp.TrustHead = bytes.Clone(head[:])
+	if err := cliOp.Sign(rootKey); err != nil {
+		t.Fatal(err)
+	}
+	cliRaw, err := cliOp.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.syncStore.PutOp(cliRaw); err != nil {
+		t.Fatalf("add meshctl op to authority: %v", err)
+	}
+
+	// 2. Submit a suspend op for eve directly to the real TLS 1.3 mTLS authority
+	// (simulating an accepted submit whose HTTP response was lost before the API
+	// projected it).
 	sub, err := services.From(ctx).Signers.ResolveUsers(ctx, h.netIDHex)
 	if err != nil {
 		t.Fatalf("ResolveUsers: %v", err)
 	}
-	kid := sub.KeyID()
-	kidHex := hex.EncodeToString(kid[:])
-	nowMs := time.Now().UTC().UnixMilli()
-	resv, err := (dbstore.UsersStore{}).ReserveUserMutation(ctx, h.netIDHex, u.ID, users.ReserveMutationInput{
-		Action:          users.MutationActionUpdate,
-		CandidateOpTime: hlc.New(nowMs, 0).Uint64() + 10,
-		AuthorKey:       kidHex,
-		ReservedAt:      nowMs,
-	})
-	if err != nil {
-		t.Fatalf("ReserveUserMutation: %v", err)
-	}
-	if err := (dbstore.UsersStore{}).RecordMutationPendingOp(ctx, h.netIDHex, resv.ID, users.PendingMutationOp{
-		OpTime:    resv.PendingOpTime,
-		AuthorKey: kidHex,
-		UpdatedAt: nowMs,
-		UserState: &users.PendingUserUpdate{
-			DisplayName: u.DisplayName,
-			Status:      users.UserStatusSuspended,
-			CredGen:     u.CredGen,
-			Groups:      []string{},
-			Tags:        []string{},
-		},
-	}); err != nil {
-		t.Fatalf("RecordMutationPendingOp: %v", err)
-	}
 	uidBytes, _ := hex.DecodeString(u.ID)
-	submitCtx := controlplane.WithBeforeSubmit(ctx, func(bCtx context.Context, opHash oplog.Hash) error {
-		return (dbstore.UsersStore{}).RecordMutationPendingOp(bCtx, h.netIDHex, resv.ID, users.PendingMutationOp{
-			OpHash:    hex.EncodeToString(opHash[:]),
-			UpdatedAt: nowMs,
-		})
-	})
-	if _, _, err := sub.SubmitUserPut(submitCtx, controlplane.UserPut{
+	if _, _, err := sub.SubmitUserPut(ctx, controlplane.UserPut{
 		UserID: uidBytes,
 		Status: controlplane.UserStatusSuspended,
-		Time:   resv.PendingOpTime,
+		Time:   hlc.New(h.nowMs+2000, 0).Uint64(),
 	}); err != nil {
 		t.Fatalf("SubmitUserPut: %v", err)
 	}
 
-	// 1. While authority is unreachable, startup tick reports an error and keeps
-	// the reservation intact without releasing or modifying the user.
+	// 3. While authority is unreachable, projection tick returns an error and
+	// reads continue to serve the last projected DB state without corruption.
 	h.unreachable.Store(true)
-	if err := client.Tick(bootstrap.UsersReconcileTickName); err == nil {
-		t.Fatal("expected startup reconcile tick to return error while authority is unreachable")
+	if err := client.Tick(bootstrap.UsersProjectTickName); err == nil {
+		t.Fatal("expected projection tick to return error while authority is unreachable")
 	}
-	if _, err := (dbstore.UsersStore{}).GetMutationReservation(ctx, h.netIDHex, users.EntityTypeUser, u.ID); err != nil {
-		t.Fatalf("expected reservation preserved while authority unreachable: %v", err)
+	client.WithHeader("Authorization", authHeader).
+		Get("/api/v1/networks/" + h.netIDHex + "/users/" + u.ID).
+		AssertStatus(http.StatusOK)
+
+	// 4. Authority comes back online: projection tick syncs real SyncDigest +
+	// SyncOps over TLS 1.3 mTLS and projects both the suspended eve and the
+	// meshctl-created user idempotently.
+	h.unreachable.Store(false)
+	if err := client.Tick(bootstrap.UsersProjectTickName); err != nil {
+		t.Fatalf("projection tick after authority recovery: %v", err)
+	}
+	// Second tick is a clean no-op / idempotent re-projection.
+	if err := client.Tick(bootstrap.UsersProjectTickName); err != nil {
+		t.Fatalf("idempotent second projection tick: %v", err)
 	}
 
-	// 2. Authority comes back online: startup tick queries real SyncOps over
-	// TLS 1.3 mTLS, commits the accepted suspend update, and clears the reservation.
-	h.unreachable.Store(false)
-	if err := client.Tick(bootstrap.UsersReconcileTickName); err != nil {
-		t.Fatalf("startup reconcile tick after authority recovery: %v", err)
-	}
 	showResp := client.WithHeader("Authorization", authHeader).
 		Get("/api/v1/networks/" + h.netIDHex + "/users/" + u.ID)
 	showResp.AssertStatus(http.StatusOK)
-	var afterReconcile users.User
-	if err := json.Unmarshal([]byte(showResp.Body), &afterReconcile); err != nil {
+	var afterProject users.User
+	if err := json.Unmarshal([]byte(showResp.Body), &afterProject); err != nil {
 		t.Fatal(err)
 	}
-	if afterReconcile.Status != users.UserStatusSuspended || afterReconcile.Revoked {
-		t.Fatalf("expected user reconciled to suspended, got %+v", afterReconcile)
+	if afterProject.Status != users.UserStatusSuspended || afterProject.Revoked {
+		t.Fatalf("expected eve projected as suspended, got %+v", afterProject)
 	}
 
-	// 3. Emergency DELETE /users/{id} succeeds with 204 and compiled oplog has 0 active users.
+	cliResp := client.WithHeader("Authorization", authHeader).
+		Get("/api/v1/networks/" + h.netIDHex + "/users/" + cliUserHex)
+	cliResp.AssertStatus(http.StatusOK)
+	var cliUser users.User
+	if err := json.Unmarshal([]byte(cliResp.Body), &cliUser); err != nil {
+		t.Fatal(err)
+	}
+	if cliUser.DisplayName != cliName || cliUser.Status != users.UserStatusActive {
+		t.Fatalf("unexpected meshctl projected user: %+v", cliUser)
+	}
+
+	// 5. Emergency DELETE /users/{id} succeeds with 204 and compiled oplog
+	// contains only the meshctl user.
 	client.WithHeader("Authorization", authHeader).
 		Delete("/api/v1/networks/" + h.netIDHex + "/users/" + u.ID).
 		AssertStatus(http.StatusNoContent)
 	_, cst := h.compileState(t)
-	if len(cst.Users) != 0 {
-		t.Fatalf("expected 0 compiled users after emergency revoke, got %+v", cst.Users)
+	if len(cst.Users) != 1 || hex.EncodeToString(cst.Users[0].ID) != cliUserHex {
+		t.Fatalf("expected only meshctl user after emergency revoke, got %+v", cst.Users)
 	}
 }
