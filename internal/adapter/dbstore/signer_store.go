@@ -3,6 +3,7 @@ package dbstore
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 
 	"meshvpn.local/admin-api/internal/domain"
 	"meshvpn.local/admin-api/internal/domain/controlplane"
+	"meshvpn.local/core/oplog"
 )
 
 // SignerStore implements controlplane.SignerStore using go.laravel.com/db.
@@ -455,7 +457,8 @@ func (SignerStore) CommitPendingOp(ctx context.Context, networkID string, incarn
 	})
 }
 
-// ClearPendingOp removes a rejected pending op without advancing the chain head.
+// ClearPendingOp removes a rejected pending op without advancing the chain head
+// and releases any matching device slot reservation for that rejected op.
 func (SignerStore) ClearPendingOp(ctx context.Context, networkID string, incarnation, seq uint64, opHash string, updatedAt time.Time) error {
 	if incarnation < 1 || seq < 1 || incarnation > math.MaxInt64 || seq > math.MaxInt64 || len(opHash) != 64 {
 		return controlplane.ErrChainConflict
@@ -470,6 +473,20 @@ func (SignerStore) ClearPendingOp(ctx context.Context, networkID string, incarna
 	return db.Transaction(ctx, func(txCtx context.Context) error {
 		if _, err := selectSigner(txCtx, networkID, true); err != nil {
 			return err
+		}
+		type pendingBytesRow struct {
+			OpBytes []byte `db:"op_bytes"`
+		}
+		pRow, err := db.SelectOne[pendingBytesRow](txCtx,
+			"select op_bytes from network_signer_pending_ops where network_id = ? and incarnation = ? and seq = ? and op_hash = ?",
+			networkID, incarnationDB, seqDB, opHash,
+		)
+		if err != nil {
+			var notFound *db.NotFoundError
+			if errors.As(err, &notFound) {
+				return controlplane.ErrChainConflict
+			}
+			return mapDBError(err)
 		}
 		res, err := db.Exec(txCtx,
 			"delete from network_signer_pending_ops where network_id = ? and incarnation = ? and seq = ? and op_hash = ?",
@@ -490,6 +507,18 @@ func (SignerStore) ClearPendingOp(ctx context.Context, networkID string, incarna
 			now, networkID,
 		); err != nil {
 			return mapDBError(err)
+		}
+		if op, decErr := oplog.Decode(pRow.OpBytes); decErr == nil &&
+			op.Body.Entity.Type == oplog.EntityDevice &&
+			op.Body.Action == oplog.ActionPut &&
+			len(op.Body.Entity.ID) > 0 {
+			deviceID := hex.EncodeToString(op.Body.Entity.ID)
+			if _, err := db.Exec(txCtx,
+				"delete from device_slot_reservations where network_id = ? and device_id = ?",
+				networkID, deviceID,
+			); err != nil {
+				return mapDBError(err)
+			}
 		}
 		return nil
 	})

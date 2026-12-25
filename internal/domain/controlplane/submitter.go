@@ -7,11 +7,18 @@ import (
 	"errors"
 	"fmt"
 	gosync "sync"
+	"time"
 
 	"meshvpn.local/admin-api/internal/domain"
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/oplog"
 	"meshvpn.local/core/sync"
+)
+
+const (
+	maxReserveAttempts    = 6
+	reserveRetryBaseDelay = 2 * time.Millisecond
+	reserveRetryMaxDelay  = 32 * time.Millisecond
 )
 
 // ErrNilStore indicates a nil SignerStore was supplied to Submitter.
@@ -27,11 +34,12 @@ var ErrNilClient = errors.New("controlplane: authority client is required")
 // signed for the same (Incarnation, Seq, PrevOpHash) slot while a PendingOp
 // exists.
 type Submitter struct {
-	mu     gosync.Mutex
-	signer *Signer
-	store  SignerStore
-	client AuthorityClient
-	clock  domain.Clock
+	mu        gosync.Mutex
+	signer    *Signer
+	store     SignerStore
+	client    AuthorityClient
+	clock     domain.Clock
+	waitRetry func(ctx context.Context, attempt int, delay time.Duration) error
 }
 
 // NewSubmitter constructs a Submitter backed by signer, store, client, and clock.
@@ -164,8 +172,10 @@ func (s *Submitter) signReserveAndSubmit(
 	netID := s.signer.NetworkID()
 	netHex := hex.EncodeToString(netID[:])
 
-	const maxReserveAttempts = 16
 	for attempt := range maxReserveAttempts {
+		if err := ctx.Err(); err != nil {
+			return nil, oplog.Hash{}, err
+		}
 		st, err := s.store.GetSigner(ctx, netHex)
 		if err != nil {
 			return nil, oplog.Hash{}, err
@@ -183,7 +193,13 @@ func (s *Submitter) signReserveAndSubmit(
 				return nil, oplog.Hash{}, err
 			}
 			if st.PendingOp != nil {
-				return nil, oplog.Hash{}, ErrPendingOpExists
+				if attempt+1 >= maxReserveAttempts {
+					return nil, oplog.Hash{}, ErrPendingOpExists
+				}
+				if wErr := s.waitForRetry(ctx, attempt); wErr != nil {
+					return nil, oplog.Hash{}, wErr
+				}
+				continue
 			}
 		}
 		if st.Incarnation != s.signer.Incarnation() {
@@ -213,17 +229,15 @@ func (s *Submitter) signReserveAndSubmit(
 		if (!errors.Is(err, ErrPendingOpExists) && !errors.Is(err, ErrChainConflict)) || attempt+1 >= maxReserveAttempts {
 			return nil, oplog.Hash{}, err
 		}
-		// Another instance sharing SignerStore may have reserved or committed an op
-		// between GetSigner and ReservePendingOp; re-read to verify progress.
+		// Another instance sharing SignerStore may have reserved, committed, or
+		// cleared a rejected op between GetSigner and ReservePendingOp; stop only
+		// if our incarnation changed, otherwise back off and retry.
 		cur, gErr := s.store.GetSigner(ctx, netHex)
-		if gErr != nil {
-			return nil, oplog.Hash{}, err
-		}
-		if cur.Incarnation != s.signer.Incarnation() {
+		if gErr == nil && cur.Incarnation != s.signer.Incarnation() {
 			return nil, oplog.Hash{}, ErrChainConflict
 		}
-		if cur.LastSeq == st.LastSeq && cur.PendingOp == nil {
-			return nil, oplog.Hash{}, err
+		if wErr := s.waitForRetry(ctx, attempt); wErr != nil {
+			return nil, oplog.Hash{}, wErr
 		}
 	}
 	return nil, oplog.Hash{}, ErrChainConflict
@@ -269,11 +283,12 @@ func (s *Submitter) submitAndReconcile(ctx context.Context, netID [32]byte, netH
 		if len(resp.OpHash) > 0 && !bytes.Equal(resp.OpHash, h[:]) {
 			return nil, h, fmt.Errorf("%w: response op_hash mismatch", ErrAmbiguousSubmit)
 		}
-		if err := s.store.CommitPendingOp(ctx, netHex, pending.Incarnation, pending.Seq, pending.OpHash, now); err != nil {
+		if err := s.store.CommitPendingOp(context.WithoutCancel(ctx), netHex, pending.Incarnation, pending.Seq, pending.OpHash, now); err != nil {
 			if errors.Is(err, ErrChainConflict) {
-				if cur, gErr := s.store.GetSigner(ctx, netHex); gErr == nil && isPendingOpCommitted(cur, pending) {
+				if cur, gErr := s.store.GetSigner(ctx, netHex); gErr == nil && s.isPendingOpCommitted(ctx, netID, cur, pending, h) {
 					return resp, h, nil
 				}
+				return resp, h, fmt.Errorf("%w: %s", ErrAmbiguousSubmit, err.Error())
 			}
 			// The authority already accepted/stored the op; keep PendingOp so a
 			// subsequent RetryPending receives SubmitDuplicate and commits cleanly.
@@ -281,7 +296,7 @@ func (s *Submitter) submitAndReconcile(ctx context.Context, netID [32]byte, netH
 		}
 		return resp, h, nil
 	case sync.SubmitRejected:
-		if err := s.store.ClearPendingOp(ctx, netHex, pending.Incarnation, pending.Seq, pending.OpHash, now); err != nil {
+		if err := s.store.ClearPendingOp(context.WithoutCancel(ctx), netHex, pending.Incarnation, pending.Seq, pending.OpHash, now); err != nil {
 			if errors.Is(err, ErrChainConflict) {
 				if cur, gErr := s.store.GetSigner(ctx, netHex); gErr == nil && isPendingOpCleared(cur, pending) {
 					return resp, h, nil
@@ -295,7 +310,15 @@ func (s *Submitter) submitAndReconcile(ctx context.Context, netID [32]byte, netH
 	}
 }
 
-func isPendingOpCommitted(st SignerState, pending PendingOp) bool {
+func (s *Submitter) waitForRetry(ctx context.Context, attempt int) error {
+	delay := domain.BackoffDelay(attempt, reserveRetryBaseDelay, reserveRetryMaxDelay, nil)
+	if s.waitRetry != nil {
+		return s.waitRetry(ctx, attempt, delay)
+	}
+	return domain.SleepContext(ctx, delay)
+}
+
+func (s *Submitter) isPendingOpCommitted(ctx context.Context, netID [32]byte, st SignerState, pending PendingOp, h oplog.Hash) bool {
 	if st.Incarnation != pending.Incarnation {
 		return false
 	}
@@ -305,7 +328,32 @@ func isPendingOpCommitted(st SignerState, pending PendingOp) bool {
 	if st.LastSeq == pending.Seq {
 		return st.PrevOpHash == pending.OpHash
 	}
-	return st.LastSeq > pending.Seq
+	if st.LastSeq > pending.Seq {
+		return s.authorityHasOp(ctx, netID, h)
+	}
+	return false
+}
+
+func (s *Submitter) authorityHasOp(ctx context.Context, netID [32]byte, h oplog.Hash) bool {
+	resp, err := s.client.SyncOps(ctx, &sync.SyncOpsRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: bytes.Clone(netID[:]),
+		OpIDs:     [][]byte{bytes.Clone(h[:])},
+	})
+	if err != nil || resp == nil || len(resp.MissingIDs) > 0 {
+		return false
+	}
+	for _, raw := range resp.Ops {
+		op, decErr := oplog.Decode(raw)
+		if decErr != nil {
+			continue
+		}
+		got, hashErr := op.Hash()
+		if hashErr == nil && got == h {
+			return true
+		}
+	}
+	return false
 }
 
 func isPendingOpCleared(st SignerState, pending PendingOp) bool {

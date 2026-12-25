@@ -670,3 +670,180 @@ func TestSeatsStoreConcurrentRevokeAndNegativeCapacity(t *testing.T) {
 		t.Fatalf("MarkSeatReleased on released seat: got %v, want ErrConflict", err)
 	}
 }
+
+type raceSyncMissingClient struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c *raceSyncMissingClient) SubmitOp(_ context.Context, req *sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
+	op, err := oplog.Decode(req.Op)
+	if err != nil {
+		return nil, err
+	}
+	h, err := op.Hash()
+	if err != nil {
+		return nil, err
+	}
+	close(c.entered)
+	<-c.release
+	return &sync.SubmitOpResponse{Version: sync.ProtocolVersion, Status: sync.SubmitAccepted, OpHash: h[:]}, nil
+}
+
+func (c *raceSyncMissingClient) SyncDigest(context.Context, *sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) {
+	return nil, errors.New("unexpected SyncDigest")
+}
+
+func (c *raceSyncMissingClient) SyncOps(_ context.Context, req *sync.SyncOpsRequest) (*sync.SyncOpsResponse, error) {
+	return &sync.SyncOpsResponse{
+		Version:    sync.ProtocolVersion,
+		NetworkID:  bytes.Clone(req.NetworkID),
+		MissingIDs: req.OpIDs,
+	}, nil
+}
+
+func TestIssueSeatDoesNotFalseConfirmWhenLastSeqAdvancesWithoutAuthorityOp(t *testing.T) {
+	rootKey, err := meshcrypto.NewKeyFromSeed(bytes.Repeat([]byte{7}, meshcrypto.SeedSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcKey, err := meshcrypto.NewKeyFromSeed(bytes.Repeat([]byte{8}, meshcrypto.SeedSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_700_000_000, 0).UTC()
+	nowHLC := hlc.New(now.UnixMilli(), 0)
+
+	c := chain.New()
+	keyDef := func(k meshcrypto.PrivateKey, role uint8, weight uint16, scopes ...string) *chain.KeyDef {
+		pub := k.Public()
+		return &chain.KeyDef{Type: chain.KeyTypeEd25519, Public: pub[:], Role: role, Weight: weight, Scopes: scopes}
+	}
+	genesis := &chain.AUM{
+		Version: 1,
+		Kind:    chain.KindGenesis,
+		Key:     keyDef(rootKey, chain.RoleRoot, 100, chain.ScopeChain, "res:write"),
+		Params:  &chain.Params{NetworkName: "seats-hash-net", ChainThreshold: 100},
+		Created: nowHLC.Uint64(),
+	}
+	if err := genesis.Sign(rootKey); err != nil {
+		t.Fatal(err)
+	}
+	gRaw, _ := genesis.Encode()
+	if _, err := c.Add(gRaw); err != nil {
+		t.Fatal(err)
+	}
+	netID, _ := genesis.Hash()
+	addKey := &chain.AUM{
+		Version: 1,
+		Kind:    chain.KindAddKey,
+		Prev:    netID[:],
+		Key:     keyDef(svcKey, chain.RoleService, 0, "res:lease"),
+		Created: nowHLC.Uint64() + 1,
+	}
+	if err := addKey.Sign(rootKey); err != nil {
+		t.Fatal(err)
+	}
+	aRaw, _ := addKey.Encode()
+	if _, err := c.Add(aRaw); err != nil {
+		t.Fatal(err)
+	}
+	head, _ := addKey.Hash()
+	st, ok := c.State(head)
+	if !ok {
+		t.Fatal("missing chain state")
+	}
+
+	del, err := signing.NewDelegatedSigner(st, netID, head, svcKey, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := controlplane.NewSigner(del, 0, oplog.Hash{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	netHex := hex.EncodeToString(netID[:])
+	svcKID := del.KeyID()
+	signerStore := &memSignerStore{
+		states: map[string]controlplane.SignerState{
+			netHex: {
+				NetworkID:   netHex,
+				KeyID:       hex.EncodeToString(svcKID[:]),
+				KeyRole:     "service",
+				Incarnation: 1,
+			},
+		},
+	}
+	authClient := &raceSyncMissingClient{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	submitter, err := controlplane.NewSubmitter(signer, signerStore, authClient, fixedDomainClock(now))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dbURL, _ := testenv.NewIsolatedDB(t, "seats_lastseq_hash")
+	ctx, _ := openSharedDBInstance(t, dbURL, true)
+	resID := strings.Repeat("aa", 16)
+	nodeA := strings.Repeat("bb", 32)
+	if err := db.Table("networks").Insert(ctx, db.Values{
+		"id": netHex, "name": "seats-hash-net", "authority_node": "192.0.2.10:8443",
+		"peers_count": 1, "region": "eu-central", "created_at": now, "updated_at": now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Table("resources").InsertGetID(ctx, db.Values{
+		"network_id": netHex, "resource_id": resID, "label": "pool", "kind": "ext_sub",
+		"delivery": "gateway", "capacity_mode": "unlimited", "source_gen": 1,
+		"status": "active", "tags_json": "[]", "updated_at_ms": now.UnixMilli(),
+		"created_at": now, "updated_at": now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	owner := &authz.Subject{
+		OperatorID: 1, Handle: "op-owner", GlobalRole: authz.RoleOwner,
+		NetworkRoles: map[string]authz.Role{netHex: authz.RoleOwner},
+	}
+	svc := seats.NewService(dbstore.SeatsStore{}, nil, func(context.Context, string) (seats.Submitter, error) {
+		return submitter, nil
+	}, authz.NewDefaultPolicy(), fixedDomainClock(now))
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := svc.IssueSeat(ctx, owner, netHex, resID, seats.CreateSeatLeaseInput{
+			SeatIdx: 0, HolderKind: seats.HolderKindNode, HolderID: nodeA,
+		}, "192.0.2.1")
+		errCh <- err
+	}()
+	<-authClient.entered
+
+	// Clear pending op and advance LastSeq=2 with another hash while op is absent from authority.
+	cur, err := signerStore.GetSigner(ctx, netHex)
+	if err != nil || cur.PendingOp == nil {
+		t.Fatalf("expected pending op: %+v err=%v", cur, err)
+	}
+	if err := signerStore.ClearPendingOp(ctx, netHex, 1, 1, cur.PendingOp.OpHash, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := signerStore.UpdateChainHead(ctx, netHex, 1, 0, 2, strings.Repeat("ff", 32), now); err != nil {
+		t.Fatal(err)
+	}
+	close(authClient.release)
+
+	gotErr := <-errCh
+	if !errors.Is(gotErr, domain.ErrUnavailable) {
+		t.Fatalf("IssueSeat when LastSeq > pending.Seq and op missing in authority: got %v, want ErrUnavailable", gotErr)
+	}
+	leases, err := (dbstore.SeatsStore{}).ListSeats(ctx, netHex, resID)
+	if err != nil || len(leases) != 0 {
+		t.Fatalf("must not commit unconfirmed seat lease, got %+v err=%v", leases, err)
+	}
+	// Seat reservation must be retained so another caller cannot re-issue the same epoch.
+	if _, err := svc.IssueSeat(ctx, owner, netHex, resID, seats.CreateSeatLeaseInput{
+		SeatIdx: 0, HolderKind: seats.HolderKindNode, HolderID: nodeA,
+	}, "192.0.2.1"); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("expected seat 0 reservation retained (ErrConflict), got %v", err)
+	}
+}

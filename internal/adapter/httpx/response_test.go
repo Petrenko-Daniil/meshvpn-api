@@ -15,6 +15,7 @@ import (
 	"meshvpn.local/admin-api/internal/adapter/httpx"
 	domainauth "meshvpn.local/admin-api/internal/domain/auth"
 	"meshvpn.local/admin-api/internal/domain/authz"
+	"meshvpn.local/admin-api/internal/domain/users"
 	"meshvpn.local/admin-api/internal/testenv"
 )
 
@@ -123,5 +124,16 @@ func TestRateLimitMiddlewareReturns429WithRetryAfter(t *testing.T) {
 	// Separate operator on the same IP gets its own bucket.
 	if res := run("op-2", "192.0.2.10"); res.Status != http.StatusNoContent {
 		t.Fatalf("first request for op-2 status=%d, want 204", res.Status)
+	}
+}
+
+func TestOutcomeUnconfirmedMapsTo503ServiceUnavailable(t *testing.T) {
+	raw := httptest.NewRequest(http.MethodPost, "/test", nil)
+	res := httpx.Error(web.NewRequest(raw), users.ErrOutcomeUnconfirmed)
+	if res.Status != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d, want 503", res.Status)
+	}
+	if !strings.Contains(string(res.Body), `"code":"service_unavailable"`) {
+		t.Fatalf("expected service_unavailable code, got %s", string(res.Body))
 	}
 }

@@ -1221,8 +1221,98 @@ func TestUsersStoreDeterministicCrossInstanceCommitAndProjectionRaces(t *testing
 	if err != nil || len(carolDevs) != 2 {
 		t.Fatalf("carol devices count=%d err=%v, want 2", len(carolDevs), err)
 	}
-	_, cst := auth.eval(t, now.Add(5*time.Second))
-	if len(cst.Users) != 1 || hex.EncodeToString(cst.Users[0].ID) != carol.ID || len(cst.Devices) != 2 {
-		t.Fatalf("compiled users=%d devices=%d, want 1 user (%s) and 2 devices", len(cst.Users), len(cst.Devices), carol.ID)
+
+	// 7. Ambiguous CreateDevice op later rejected by another instance must release
+	// the original device_slot_reservations row via ClearPendingOp so the slot is not leaked.
+	errClientA := &ambiguousOnceAuthClient{dbAuthClient: clientA.dbAuthClient}
+	subAAmbig := auth.makeSubmitterWithClient(ctxA, t, errClientA)
+	svcAAmbig := users.NewService(dbstore.UsersStore{}, nil, func(context.Context, string) (users.Submitter, error) { return subAAmbig, nil }, policy, fixedDomainClock(now), &deterministicSeqReader{b: 200})
+
+	dave, err := svcAAmbig.CreateUser(ctxA, owner, auth.netHex, users.CreateUserInput{DisplayName: "dave"}, "192.0.2.1")
+	if err != nil {
+		t.Fatalf("CreateUser dave: %v", err)
 	}
+	errClientA.failNext = true
+	_, err = svcAAmbig.CreateDevice(ctxA, owner, auth.netHex, dave.ID, users.CreateDeviceInput{
+		Kind: users.DeviceKindLinux, Label: "ambig-rejected-dev", Manual: true,
+	}, "192.0.2.1")
+	if !errors.Is(err, domain.ErrUnavailable) {
+		t.Fatalf("ambiguous CreateDevice err=%v, want ErrUnavailable", err)
+	}
+
+	// Verify slot 0 is reserved in device_slot_reservations while pending op exists.
+	var resvCount int64
+	type cntRow struct {
+		C int64 `db:"c"`
+	}
+	rowCnt, err := db.SelectOne[cntRow](ctxA, "select count(*) as c from device_slot_reservations where network_id = ? and user_id = ?", auth.netHex, dave.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resvCount = rowCnt.C
+	if resvCount != 1 {
+		t.Fatalf("expected 1 device_slot_reservations row before cross-instance reject, got %d", resvCount)
+	}
+
+	// Instance B runs another mutation; it resolves svcA's pending op, receives SubmitRejected,
+	// and ClearPendingOp must free dave's slot 0 reservation.
+	stDavePending, err := (dbstore.SignerStore{}).GetSigner(ctxB, auth.netHex)
+	if err != nil || stDavePending.PendingOp == nil {
+		t.Fatalf("expected pending op from svcA: %+v err=%v", stDavePending, err)
+	}
+	var daveRejHash oplog.Hash
+	bDaveRej, _ := hex.DecodeString(stDavePending.PendingOp.OpHash)
+	copy(daveRejHash[:], bDaveRej)
+	clientB.mu.Lock()
+	clientB.rejectSubmitFn = func(req *sync.SubmitOpRequest) (bool, oplog.Hash) {
+		op, decErr := oplog.Decode(req.Op)
+		if decErr != nil {
+			return false, oplog.Hash{}
+		}
+		oh, _ := op.Hash()
+		if oh == daveRejHash {
+			return true, oh
+		}
+		return false, oplog.Hash{}
+	}
+	clientB.mu.Unlock()
+
+	if _, err := svcB.CreateUser(ctxB, owner, auth.netHex, users.CreateUserInput{DisplayName: "erin"}, "192.0.2.2"); err != nil {
+		t.Fatalf("svcB CreateUser resolving rejected device pending op: %v", err)
+	}
+	clientB.mu.Lock()
+	clientB.rejectSubmitFn = nil
+	clientB.mu.Unlock()
+
+	rowCntAfter, err := db.SelectOne[cntRow](ctxA, "select count(*) as c from device_slot_reservations where network_id = ? and user_id = ?", auth.netHex, dave.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rowCntAfter.C != 0 {
+		t.Fatalf("expected device_slot_reservations freed after cross-instance ClearPendingOp, got %d", rowCntAfter.C)
+	}
+	daveDev, err := svcA.CreateDevice(ctxA, owner, auth.netHex, dave.ID, users.CreateDeviceInput{
+		Kind: users.DeviceKindLinux, Label: "dave-slot0", Manual: true,
+	}, "192.0.2.1")
+	if err != nil || daveDev.Slot != 0 {
+		t.Fatalf("expected dave's next device to reuse freed slot 0: dev=%+v err=%v", daveDev, err)
+	}
+
+	_, cst := auth.eval(t, now.Add(5*time.Second))
+	if len(cst.Users) != 3 || len(cst.Devices) != 3 {
+		t.Fatalf("compiled users=%d devices=%d, want 3 users and 3 devices", len(cst.Users), len(cst.Devices))
+	}
+}
+
+type ambiguousOnceAuthClient struct {
+	*dbAuthClient
+	failNext bool
+}
+
+func (c *ambiguousOnceAuthClient) SubmitOp(ctx context.Context, req *sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
+	if c.failNext {
+		c.failNext = false
+		return nil, fmt.Errorf("%w: connection reset after dispatch", controlplane.ErrAmbiguousSubmit)
+	}
+	return c.dbAuthClient.SubmitOp(ctx, req)
 }

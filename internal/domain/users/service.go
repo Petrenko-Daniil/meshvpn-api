@@ -26,14 +26,21 @@ import (
 )
 
 const (
-	maxEntityIDLen   = 32
-	groupIDLen       = 16
-	boxKeyLen        = 32
-	idNonceLen       = 16
-	maxNameBytes     = 255
-	usersWriteScope  = "users:write"
-	usersCreateScope = "users:create"
+	maxEntityIDLen           = 32
+	groupIDLen               = 16
+	boxKeyLen                = 32
+	idNonceLen               = 16
+	maxNameBytes             = 255
+	usersWriteScope          = "users:write"
+	usersCreateScope         = "users:create"
+	maxProjectionAttempts    = 5
+	projectionRetryBaseDelay = 2 * time.Millisecond
+	projectionRetryMaxDelay  = 32 * time.Millisecond
 )
+
+// ErrOutcomeUnconfirmed indicates the authority accepted the operation, but
+// its final outcome could not be confirmed from a fresh authority snapshot.
+var ErrOutcomeUnconfirmed = fmt.Errorf("users: operation accepted by authority, outcome unconfirmed: %w", domain.ErrUnavailable)
 
 // DeviceSlotReservation holds an atomically allocated per-user device slot
 // while the EntityDevice Put op is being submitted to an authority.
@@ -105,8 +112,9 @@ type Service struct {
 	clock         domain.Clock
 	rng           io.Reader
 
-	hlcMu   gosync.Mutex
-	lastHLC uint64
+	hlcMu     gosync.Mutex
+	lastHLC   uint64
+	waitRetry func(ctx context.Context, attempt int, delay time.Duration) error
 }
 
 // NewService constructs a users Service. resolver may be nil; read endpoints
@@ -182,61 +190,71 @@ type watermarkSyncer interface {
 	SyncOplogWithWatermark(ctx context.Context, minWatermark *controlplane.ProjectionWatermark) (*controlplane.OplogSnapshot, error)
 }
 
-func (s *Service) tryProjectFromSubmitter(ctx context.Context, networkID string, submitter Submitter) (applied, lastEval *Projection, firstWM *controlplane.ProjectionWatermark, err error) {
-	const maxProjectionAttempts = 16
+func (s *Service) tryProjectFromSubmitter(ctx context.Context, networkID string, submitter Submitter) (applied *Projection, firstWM *controlplane.ProjectionWatermark, err error) {
 	for attempt := range maxProjectionAttempts {
+		if err := ctx.Err(); err != nil {
+			return nil, firstWM, err
+		}
 		wm, err := s.store.GetProjectionWatermark(ctx, networkID)
 		if err != nil {
-			return nil, lastEval, firstWM, err
+			return nil, firstWM, err
 		}
 		if attempt == 0 {
 			firstWM = wm
 		}
-		var snap *controlplane.OplogSnapshot
-		if ws, ok := submitter.(watermarkSyncer); ok {
-			snap, err = ws.SyncOplogWithWatermark(ctx, wm)
-		} else {
-			snap, err = submitter.SyncOplog(ctx)
-		}
+		snap, err := s.syncSnapshot(ctx, submitter, wm)
 		if err != nil {
-			return nil, lastEval, firstWM, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
+			return nil, firstWM, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
 		}
 		proj, err := EvaluateProjection(snap, s.clock.NowUTC(ctx))
 		if err != nil {
-			return nil, lastEval, firstWM, err
+			return nil, firstWM, err
 		}
-		lastEval = proj
 		err = s.store.ApplyProjection(ctx, networkID, proj)
 		if err == nil {
 			s.advanceHLC(proj.MaxHLC)
-			return proj, proj, firstWM, nil
+			return proj, firstWM, nil
 		}
 		if errors.Is(err, ErrStaleProjection) && attempt+1 < maxProjectionAttempts {
+			if wErr := s.waitForRetry(ctx, attempt); wErr != nil {
+				return nil, firstWM, wErr
+			}
 			continue
 		}
-		return nil, lastEval, firstWM, err
+		return nil, firstWM, err
 	}
-	return nil, lastEval, firstWM, ErrStaleProjection
+	return nil, firstWM, ErrStaleProjection
+}
+
+func (s *Service) syncSnapshot(ctx context.Context, submitter Submitter, wm *controlplane.ProjectionWatermark) (*controlplane.OplogSnapshot, error) {
+	if ws, ok := submitter.(watermarkSyncer); ok {
+		return ws.SyncOplogWithWatermark(ctx, wm)
+	}
+	return submitter.SyncOplog(ctx)
+}
+
+func (s *Service) waitForRetry(ctx context.Context, attempt int) error {
+	delay := domain.BackoffDelay(attempt, projectionRetryBaseDelay, projectionRetryMaxDelay, s.rng)
+	if s.waitRetry != nil {
+		return s.waitRetry(ctx, attempt, delay)
+	}
+	return domain.SleepContext(ctx, delay)
 }
 
 func (s *Service) projectFromSubmitter(ctx context.Context, networkID string, submitter Submitter) (*Projection, error) {
-	applied, _, _, err := s.tryProjectFromSubmitter(ctx, networkID, submitter)
+	applied, _, err := s.tryProjectFromSubmitter(ctx, networkID, submitter)
 	return applied, err
 }
 
 func (s *Service) projectForPrep(ctx context.Context, networkID string, submitter Submitter) (*Projection, error) {
-	applied, lastEval, firstWM, err := s.tryProjectFromSubmitter(ctx, networkID, submitter)
+	applied, firstWM, err := s.tryProjectFromSubmitter(ctx, networkID, submitter)
 	if err == nil {
 		return applied, nil
 	}
 	if errors.Is(err, ErrStaleProjection) {
 		if curWM, wmErr := s.store.GetProjectionWatermark(ctx, networkID); wmErr == nil && curWM != nil && !watermarksEqual(firstWM, curWM) {
-			maxHLC := curWM.MaxHLC
-			if lastEval != nil && lastEval.MaxHLC > maxHLC {
-				maxHLC = lastEval.MaxHLC
-			}
-			s.advanceHLC(maxHLC)
-			return &Projection{MaxHLC: maxHLC}, nil
+			s.advanceHLC(curWM.MaxHLC)
+			return &Projection{MaxHLC: curWM.MaxHLC}, nil
 		}
 	}
 	return nil, err
@@ -379,8 +397,11 @@ func (s *Service) CreateUser(ctx context.Context, sub *authz.Subject, networkID 
 	}
 
 	opHashHex := hex.EncodeToString(opHash[:])
-	appliedProj, lastEval, _, projErr := s.tryProjectFromSubmitter(ctx, networkID, submitter)
-	created, err := s.confirmCreatedUser(ctx, networkID, userIDHex, opHashHex, appliedProj, lastEval, projErr)
+	proj, err := s.confirmProjection(ctx, networkID, submitter)
+	var created User
+	if err == nil {
+		created, err = evalCreatedUser(proj, userIDHex, opHashHex)
+	}
 	if err != nil {
 		_ = s.appendAudit(ctx, sub, networkID, "user.created", audit.OutcomeFailure, "user", userIDHex, remoteIP, map[string]any{
 			"user_id": userIDHex,
@@ -508,8 +529,11 @@ func (s *Service) UpdateUser(ctx context.Context, sub *authz.Subject, networkID,
 	}
 
 	opHashHex := hex.EncodeToString(opHash[:])
-	appliedProj, lastEval, _, projErr := s.tryProjectFromSubmitter(ctx, networkID, submitter)
-	projected, err := s.confirmUpdatedUser(ctx, networkID, userID, opHashHex, appliedProj, lastEval, projErr)
+	proj, err := s.confirmProjection(ctx, networkID, submitter)
+	var projected User
+	if err == nil {
+		projected, err = evalUpdatedUser(proj, userID, opHashHex)
+	}
 	if err != nil {
 		_ = s.appendAudit(ctx, sub, networkID, action, audit.OutcomeFailure, "user", userID, remoteIP, map[string]any{
 			"user_id": userID,
@@ -585,8 +609,11 @@ func (s *Service) RevokeUser(ctx context.Context, sub *authz.Subject, networkID,
 	}
 
 	opHashHex := hex.EncodeToString(opHash[:])
-	appliedProj, lastEval, _, projErr := s.tryProjectFromSubmitter(ctx, networkID, submitter)
-	if err := s.confirmRevokedUser(ctx, networkID, userID, opHashHex, appliedProj, lastEval, projErr); err != nil {
+	proj, err := s.confirmProjection(ctx, networkID, submitter)
+	if err == nil {
+		err = evalRevokedUser(proj, userID, opHashHex)
+	}
+	if err != nil {
 		_ = s.appendAudit(ctx, sub, networkID, "user.revoked", audit.OutcomeFailure, "user", userID, remoteIP, map[string]any{
 			"user_id": userID,
 		})
@@ -724,7 +751,7 @@ func (s *Service) CreateDevice(ctx context.Context, sub *authz.Subject, networkI
 		return Device{}, fmt.Errorf("%w: empty submit response", domain.ErrUnavailable)
 	}
 	if resp.Status == sync.SubmitRejected {
-		_ = s.store.ReleaseDeviceSlotReservation(ctx, networkID, deviceIDHex)
+		_ = s.store.ReleaseDeviceSlotReservation(context.WithoutCancel(ctx), networkID, deviceIDHex)
 		_ = s.appendAudit(ctx, sub, networkID, "device.created", audit.OutcomeFailure, "device", deviceIDHex, remoteIP, map[string]any{
 			"user_id":   userID,
 			"device_id": deviceIDHex,
@@ -736,8 +763,14 @@ func (s *Service) CreateDevice(ctx context.Context, sub *authz.Subject, networkI
 	}
 
 	opHashHex := hex.EncodeToString(opHash[:])
-	appliedProj, lastEval, _, projErr := s.tryProjectFromSubmitter(ctx, networkID, submitter)
-	dev, releaseSlot, err := s.confirmCreatedDevice(ctx, networkID, userID, deviceIDHex, opHashHex, appliedProj, lastEval, projErr)
+	proj, err := s.confirmProjection(ctx, networkID, submitter)
+	var (
+		dev         Device
+		releaseSlot bool
+	)
+	if err == nil {
+		dev, releaseSlot, err = evalCreatedDevice(proj, userID, deviceIDHex, opHashHex)
+	}
 	if err != nil {
 		if releaseSlot {
 			_ = s.store.ReleaseDeviceSlotReservation(context.WithoutCancel(ctx), networkID, deviceIDHex)
@@ -846,8 +879,11 @@ func (s *Service) RevokeDevice(ctx context.Context, sub *authz.Subject, networkI
 	}
 
 	opHashHex := hex.EncodeToString(opHash[:])
-	appliedProj, lastEval, _, projErr := s.tryProjectFromSubmitter(ctx, networkID, submitter)
-	if err := s.confirmRevokedDevice(ctx, networkID, deviceID, mode, opHashHex, appliedProj, lastEval, projErr); err != nil {
+	proj, err := s.confirmProjection(ctx, networkID, submitter)
+	if err == nil {
+		err = evalRevokedDevice(proj, deviceID, mode, opHashHex)
+	}
+	if err != nil {
 		_ = s.appendAudit(ctx, sub, networkID, "device.revoked", audit.OutcomeFailure, "device", deviceID, remoteIP, map[string]any{
 			"user_id":   existing.UserID,
 			"device_id": deviceID,
@@ -863,12 +899,42 @@ func (s *Service) RevokeDevice(ctx context.Context, sub *authz.Subject, networkI
 	})
 }
 
+func (s *Service) confirmProjection(ctx context.Context, networkID string, submitter Submitter) (*Projection, error) {
+	proj, err := s.projectFromSubmitter(ctx, networkID, submitter)
+	if err == nil {
+		return proj, nil
+	}
+	if !errors.Is(err, ErrStaleProjection) {
+		return nil, fmt.Errorf("%w: %w", ErrOutcomeUnconfirmed, err)
+	}
+	// ApplyProjection lost a DB watermark race or refused an unrevoke; perform a
+	// fresh authority sync without applying to DB and evaluate our op there.
+	freshProj, syncErr := s.syncFreshProjection(ctx, networkID, submitter)
+	if syncErr != nil {
+		return nil, fmt.Errorf("%w: %w", ErrOutcomeUnconfirmed, syncErr)
+	}
+	s.advanceHLC(freshProj.MaxHLC)
+	return freshProj, nil
+}
+
+func (s *Service) syncFreshProjection(ctx context.Context, networkID string, submitter Submitter) (*Projection, error) {
+	wm, err := s.store.GetProjectionWatermark(ctx, networkID)
+	if err != nil {
+		return nil, err
+	}
+	snap, err := s.syncSnapshot(ctx, submitter, wm)
+	if err != nil {
+		return nil, err
+	}
+	return EvaluateProjection(snap, s.clock.NowUTC(ctx))
+}
+
 func evalCreatedUser(proj *Projection, userIDHex, opHashHex string) (User, error) {
+	if !proj.HasValidOp(opHashHex) {
+		return User{}, fmt.Errorf("%w: user create op not yet visible in authority oplog", ErrOutcomeUnconfirmed)
+	}
 	if !proj.UserOpWon(userIDHex, opHashHex) {
-		if proj.HasValidOp(opHashHex) {
-			return User{}, fmt.Errorf("%w: user create op did not take effect", domain.ErrConflict)
-		}
-		return User{}, fmt.Errorf("%w: user create op not yet visible in authority oplog", domain.ErrUnavailable)
+		return User{}, fmt.Errorf("%w: user create op did not take effect", domain.ErrConflict)
 	}
 	created, ok := proj.ActiveUser(userIDHex)
 	if !ok {
@@ -877,37 +943,12 @@ func evalCreatedUser(proj *Projection, userIDHex, opHashHex string) (User, error
 	return created, nil
 }
 
-func (s *Service) confirmCreatedUser(ctx context.Context, networkID, userIDHex, opHashHex string, appliedProj, lastEval *Projection, projErr error) (User, error) {
-	if projErr == nil {
-		return evalCreatedUser(appliedProj, userIDHex, opHashHex)
-	}
-	if !errors.Is(projErr, ErrStaleProjection) {
-		return User{}, projErr
-	}
-	if u, gErr := s.store.GetUser(ctx, networkID, userIDHex); gErr == nil {
-		if u.Revoked {
-			return User{}, fmt.Errorf("%w: user create op did not take effect", domain.ErrConflict)
-		}
-		s.advanceHLC(u.OpTime)
-		return u, nil
-	}
-	if lastEval == nil {
-		return User{}, fmt.Errorf("%w: %w", domain.ErrUnavailable, projErr)
-	}
-	created, err := evalCreatedUser(lastEval, userIDHex, opHashHex)
-	if err != nil {
-		return User{}, err
-	}
-	s.advanceHLC(lastEval.MaxHLC)
-	return created, nil
-}
-
 func evalUpdatedUser(proj *Projection, userID, opHashHex string) (User, error) {
+	if !proj.HasValidOp(opHashHex) {
+		return User{}, fmt.Errorf("%w: user update op not yet visible in authority oplog", ErrOutcomeUnconfirmed)
+	}
 	if !proj.UserOpWon(userID, opHashHex) {
-		if proj.HasValidOp(opHashHex) {
-			return User{}, fmt.Errorf("%w: user update op did not take effect", domain.ErrConflict)
-		}
-		return User{}, fmt.Errorf("%w: user update op not yet visible in authority oplog", domain.ErrUnavailable)
+		return User{}, fmt.Errorf("%w: user update op did not take effect", domain.ErrConflict)
 	}
 	projected, ok := proj.ActiveUser(userID)
 	if !ok {
@@ -916,77 +957,24 @@ func evalUpdatedUser(proj *Projection, userID, opHashHex string) (User, error) {
 	return projected, nil
 }
 
-func (s *Service) confirmUpdatedUser(ctx context.Context, networkID, userID, opHashHex string, appliedProj, lastEval *Projection, projErr error) (User, error) {
-	if projErr == nil {
-		return evalUpdatedUser(appliedProj, userID, opHashHex)
-	}
-	if !errors.Is(projErr, ErrStaleProjection) {
-		return User{}, projErr
-	}
-	u, gErr := s.store.GetUser(ctx, networkID, userID)
-	if gErr == nil {
-		if u.Revoked {
-			return User{}, fmt.Errorf("%w: user update op did not take effect", domain.ErrConflict)
-		}
-		if u.OpHash == opHashHex {
-			s.advanceHLC(u.OpTime)
-			return u, nil
-		}
-	}
-	if lastEval == nil {
-		return User{}, fmt.Errorf("%w: %w", domain.ErrUnavailable, projErr)
-	}
-	projected, err := evalUpdatedUser(lastEval, userID, opHashHex)
-	if err != nil {
-		return User{}, err
-	}
-	if gErr == nil && u.OpTime > projected.OpTime {
-		s.advanceHLC(u.OpTime)
-		return u, nil
-	}
-	s.advanceHLC(lastEval.MaxHLC)
-	return projected, nil
-}
-
 func evalRevokedUser(proj *Projection, userID, opHashHex string) error {
+	if !proj.HasValidOp(opHashHex) {
+		return fmt.Errorf("%w: user revocation op not yet visible in authority oplog", ErrOutcomeUnconfirmed)
+	}
 	outcome, ok := proj.UserOutcome(userID)
 	if !ok || outcome.Kind != OutcomeRevoked || outcome.OpHash != opHashHex {
-		if proj.HasValidOp(opHashHex) {
-			return fmt.Errorf("%w: user revocation op did not take effect", domain.ErrConflict)
-		}
-		return fmt.Errorf("%w: user revocation op not yet visible in authority oplog", domain.ErrUnavailable)
+		return fmt.Errorf("%w: user revocation op did not take effect", domain.ErrConflict)
 	}
-	return nil
-}
-
-func (s *Service) confirmRevokedUser(ctx context.Context, networkID, userID, opHashHex string, appliedProj, lastEval *Projection, projErr error) error {
-	if projErr == nil {
-		return evalRevokedUser(appliedProj, userID, opHashHex)
-	}
-	if !errors.Is(projErr, ErrStaleProjection) {
-		return projErr
-	}
-	if u, gErr := s.store.GetUser(ctx, networkID, userID); gErr == nil && u.Revoked && u.OpHash == opHashHex {
-		s.advanceHLC(u.OpTime)
-		return nil
-	}
-	if lastEval == nil {
-		return fmt.Errorf("%w: %w", domain.ErrUnavailable, projErr)
-	}
-	if err := evalRevokedUser(lastEval, userID, opHashHex); err != nil {
-		return err
-	}
-	s.advanceHLC(lastEval.MaxHLC)
 	return nil
 }
 
 func evalCreatedDevice(proj *Projection, userID, deviceIDHex, opHashHex string) (dev Device, releaseSlot bool, err error) {
+	if !proj.HasValidOp(opHashHex) {
+		return Device{}, false, fmt.Errorf("%w: device create op not yet visible in authority oplog", ErrOutcomeUnconfirmed)
+	}
 	userOutcome, uOK := proj.UserOutcome(userID)
 	if !uOK || userOutcome.Kind != OutcomeActive || !proj.DeviceOpWon(deviceIDHex, opHashHex) {
-		if proj.HasValidOp(opHashHex) {
-			return Device{}, true, fmt.Errorf("%w: device create op did not take effect", domain.ErrConflict)
-		}
-		return Device{}, uOK && userOutcome.Kind == OutcomeRevoked, fmt.Errorf("%w: device create op not yet visible in authority oplog", domain.ErrUnavailable)
+		return Device{}, true, fmt.Errorf("%w: device create op did not take effect", domain.ErrConflict)
 	}
 	dev, ok := proj.ActiveDevice(deviceIDHex)
 	if !ok {
@@ -995,68 +983,15 @@ func evalCreatedDevice(proj *Projection, userID, deviceIDHex, opHashHex string) 
 	return dev, false, nil
 }
 
-func (s *Service) confirmCreatedDevice(ctx context.Context, networkID, userID, deviceIDHex, opHashHex string, appliedProj, lastEval *Projection, projErr error) (dev Device, releaseSlot bool, err error) {
-	if projErr == nil {
-		return evalCreatedDevice(appliedProj, userID, deviceIDHex, opHashHex)
-	}
-	if !errors.Is(projErr, ErrStaleProjection) {
-		return Device{}, false, projErr
-	}
-	u, uErr := s.store.GetUser(ctx, networkID, userID)
-	d, gErr := s.store.GetDevice(ctx, networkID, deviceIDHex)
-	if (uErr == nil && u.Revoked) || (gErr == nil && d.Revoked) {
-		return Device{}, true, fmt.Errorf("%w: device create op did not take effect", domain.ErrConflict)
-	}
-	if gErr == nil {
-		s.advanceHLC(d.OpTime)
-		return d, false, nil
-	}
-	if lastEval == nil {
-		return Device{}, false, fmt.Errorf("%w: %w", domain.ErrUnavailable, projErr)
-	}
-	dev, releaseSlot, err = evalCreatedDevice(lastEval, userID, deviceIDHex, opHashHex)
-	if err != nil {
-		return Device{}, releaseSlot, err
-	}
-	s.advanceHLC(lastEval.MaxHLC)
-	return dev, false, nil
-}
-
 func evalRevokedDevice(proj *Projection, deviceID, mode, opHashHex string) error {
+	if !proj.HasValidOp(opHashHex) {
+		return fmt.Errorf("%w: device revocation op not yet visible in authority oplog", ErrOutcomeUnconfirmed)
+	}
 	outcome, ok := proj.DeviceOutcome(deviceID)
 	effective := ok && outcome.Kind == OutcomeRevoked && (mode == RevokeModeRevoke && outcome.Permanent || outcome.OpHash == opHashHex)
 	if !effective {
-		if proj.HasValidOp(opHashHex) {
-			return fmt.Errorf("%w: device revocation op did not take effect", domain.ErrConflict)
-		}
-		return fmt.Errorf("%w: device revocation op not yet visible in authority oplog", domain.ErrUnavailable)
+		return fmt.Errorf("%w: device revocation op did not take effect", domain.ErrConflict)
 	}
-	return nil
-}
-
-func (s *Service) confirmRevokedDevice(ctx context.Context, networkID, deviceID, mode, opHashHex string, appliedProj, lastEval *Projection, projErr error) error {
-	if projErr == nil {
-		return evalRevokedDevice(appliedProj, deviceID, mode, opHashHex)
-	}
-	if !errors.Is(projErr, ErrStaleProjection) {
-		return projErr
-	}
-	d, gErr := s.store.GetDevice(ctx, networkID, deviceID)
-	if gErr == nil && d.Revoked && d.OpHash == opHashHex {
-		s.advanceHLC(d.OpTime)
-		return nil
-	}
-	if lastEval == nil {
-		if gErr == nil && d.Revoked && mode == RevokeModeRevoke {
-			s.advanceHLC(d.OpTime)
-			return nil
-		}
-		return fmt.Errorf("%w: %w", domain.ErrUnavailable, projErr)
-	}
-	if err := evalRevokedDevice(lastEval, deviceID, mode, opHashHex); err != nil {
-		return err
-	}
-	s.advanceHLC(lastEval.MaxHLC)
 	return nil
 }
 
@@ -1418,13 +1353,7 @@ func shouldReleaseSlotReservation(err error, opHash oplog.Hash) bool {
 	if opHash != (oplog.Hash{}) {
 		return false
 	}
-	if errors.Is(err, controlplane.ErrAmbiguousSubmit) {
-		return false
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	return true
+	return !errors.Is(err, controlplane.ErrAmbiguousSubmit)
 }
 
 func mapSubmitError(err error) error {

@@ -226,7 +226,7 @@ func (s *Service) IssueSeat(ctx context.Context, sub *authz.Subject, networkID, 
 	resp, opHash, err := submitter.SubmitSeatLeasePut(ctx, put)
 	if err != nil {
 		if shouldReleaseReservation(err, opHash) {
-			_ = s.store.ReleaseSeatReservation(ctx, networkID, resourceID, seatID)
+			_ = s.store.ReleaseSeatReservation(context.WithoutCancel(ctx), networkID, resourceID, seatID)
 		}
 		_ = s.appendAudit(ctx, sub, networkID, "seat.issued", audit.OutcomeFailure, resourceID, remoteIP, map[string]any{
 			"resource_id": resourceID,
@@ -238,7 +238,7 @@ func (s *Service) IssueSeat(ctx context.Context, sub *authz.Subject, networkID, 
 		return SeatLease{}, mapSubmitError(err)
 	}
 	if resp.Status == sync.SubmitRejected {
-		_ = s.store.ReleaseSeatReservation(ctx, networkID, resourceID, seatID)
+		_ = s.store.ReleaseSeatReservation(context.WithoutCancel(ctx), networkID, resourceID, seatID)
 		_ = s.appendAudit(ctx, sub, networkID, "seat.issued", audit.OutcomeFailure, resourceID, remoteIP, map[string]any{
 			"resource_id": resourceID,
 			"seat_idx":    in.SeatIdx,
@@ -336,7 +336,7 @@ func (s *Service) RevokeSeat(ctx context.Context, sub *authz.Subject, networkID,
 	resp, opHash, err := submitter.SubmitSeatLeaseTombstone(ctx, tombstone)
 	if err != nil {
 		if shouldReleaseReservation(err, opHash) {
-			_ = s.store.ReleaseSeatReservation(ctx, networkID, resourceID, seatID)
+			_ = s.store.ReleaseSeatReservation(context.WithoutCancel(ctx), networkID, resourceID, seatID)
 		}
 		_ = s.appendAudit(ctx, sub, networkID, "seat.revoked", audit.OutcomeFailure, seatID, remoteIP, map[string]any{
 			"resource_id": resourceID,
@@ -346,7 +346,7 @@ func (s *Service) RevokeSeat(ctx context.Context, sub *authz.Subject, networkID,
 		return mapSubmitError(err)
 	}
 	if resp.Status == sync.SubmitRejected {
-		_ = s.store.ReleaseSeatReservation(ctx, networkID, resourceID, seatID)
+		_ = s.store.ReleaseSeatReservation(context.WithoutCancel(ctx), networkID, resourceID, seatID)
 		_ = s.appendAudit(ctx, sub, networkID, "seat.revoked", audit.OutcomeFailure, seatID, remoteIP, map[string]any{
 			"resource_id": resourceID,
 			"seat_idx":    seat.SeatIdx,
@@ -495,13 +495,7 @@ func shouldReleaseReservation(err error, opHash oplog.Hash) bool {
 	if opHash != (oplog.Hash{}) {
 		return false
 	}
-	if errors.Is(err, controlplane.ErrAmbiguousSubmit) {
-		return false
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	return true
+	return !errors.Is(err, controlplane.ErrAmbiguousSubmit)
 }
 
 func mapSubmitError(err error) error {
