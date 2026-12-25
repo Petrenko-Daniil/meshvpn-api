@@ -105,6 +105,13 @@ and tracks data freshness in `servers` using an injectable UTC clock:
   `stale` and authority digest status changes) publish `fleet.server.stale`,
   `fleet.server.status_changed`, and `fleet.authority.digest_changed` on the
   private `networks.<networkId>` channel via `realtime.Publisher` / Reverb.
+- **Multi-replica limitation:** `fleet-poll-health` and `fleet-sweep-stale`
+  run as in-process periodic ticks without distributed leader election or
+  cross-replica deduplication. Running multiple API server replicas concurrently
+  causes redundant authority polls, transaction contention on `networks` /
+  `servers`, and duplicate realtime events (`fleet.server.stale`,
+  `fleet.server.status_changed`, `fleet.authority.digest_changed`). Run ticks on
+  a single designated instance when deploying multiple replicas.
 
 ## Layout
 

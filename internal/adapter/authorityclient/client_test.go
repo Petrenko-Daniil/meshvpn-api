@@ -15,6 +15,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	gosync "sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +24,7 @@ import (
 	"meshvpn.local/admin-api/internal/domain/controlplane"
 	"meshvpn.local/admin-api/internal/domain/signing"
 	"meshvpn.local/core/authurl"
+	"meshvpn.local/core/cbor"
 	"meshvpn.local/core/chain"
 	"meshvpn.local/core/creds"
 	meshcrypto "meshvpn.local/core/crypto"
@@ -303,6 +306,11 @@ func TestNewValidationFailsClosed(t *testing.T) {
 		{
 			name: "fragment in url rejected",
 			cfg:  authorityclient.Config{ClientKey: key, Peers: []authorityclient.Peer{{URL: "https://192.0.2.1:8443#topsecret", SignKey: goodPin}}},
+			want: authorityclient.ErrInsecureScheme,
+		},
+		{
+			name: "empty host in url rejected",
+			cfg:  authorityclient.Config{ClientKey: key, Peers: []authorityclient.Peer{{URL: "https://:8443", SignKey: goodPin}}},
 			want: authorityclient.ErrInsecureScheme,
 		},
 	}
@@ -785,5 +793,179 @@ func TestHealthAndHealthAllFailClosedAndDetectDivergence(t *testing.T) {
 	defer anonClient.Close()
 	if _, err := anonClient.Health(context.Background(), netID[:]); !errors.Is(err, authorityclient.ErrUnauthenticatedHealth) {
 		t.Fatalf("expected ErrUnauthenticatedHealth, got %v", err)
+	}
+}
+
+func TestHealthAllUsesPinnedIdentityAndPerPeerObservedAt(t *testing.T) {
+	netID, aums, svcKey, _, _ := newChainAndSignedOp(t)
+	authKey1 := testKey(t, 50)
+	authKey2 := testKey(t, 51)
+
+	// Peer 1 returns a spoofed AuthorityID in its HealthResponse body; only SignKey
+	// is pinned in the client config. HealthAll must still report derived NodeID.
+	spoofID := bytes.Repeat([]byte{0xee}, 32)
+	fastSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		resp := &sync.HealthResponse{
+			Version:     sync.ProtocolVersion,
+			OK:          true,
+			NetworkID:   netID[:],
+			AuthorityID: spoofID,
+			TimeHLC:     1000,
+			ChainHead:   bytes.Repeat([]byte{0x11}, 32),
+			OpsDigest:   bytes.Repeat([]byte{0x22}, 32),
+			ProtoMin:    1,
+			ProtoMax:    1,
+		}
+		b, err := resp.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Header().Set("Content-Type", "application/cbor")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(b)
+	}))
+	fastSrv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+		ClientAuth:   tls.RequireAnyClientCert,
+		Certificates: []tls.Certificate{selfSignedServerCert(t, authKey1)},
+	}
+	fastSrv.StartTLS()
+	t.Cleanup(fastSrv.Close)
+
+	// Peer 2 stalls before sending response headers so ResponseHeaderTimeout / RequestTimeout triggers.
+	slowUnblock := make(chan struct{})
+	t.Cleanup(func() { close(slowUnblock) })
+	slowSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-slowUnblock:
+		}
+	}))
+	slowSrv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+		ClientAuth:   tls.RequireAnyClientCert,
+		Certificates: []tls.Certificate{selfSignedServerCert(t, authKey2)},
+	}
+	slowSrv.StartTLS()
+	t.Cleanup(slowSrv.Close)
+
+	_ = aums
+	auth1Pub := authKey1.Public()
+	auth1NID, err := creds.NodeID(auth1Pub[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAuth1ID := hex.EncodeToString(auth1NID)
+
+	var clockCalls atomic.Int64
+	baseTime := time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)
+	var mu gosync.Mutex
+	curTime := baseTime
+	nowFn := func(context.Context) time.Time {
+		n := clockCalls.Add(1)
+		mu.Lock()
+		defer mu.Unlock()
+		if n == 1 {
+			return curTime
+		}
+		// Advance between fast peer response and slow peer timeout.
+		return curTime.Add(time.Duration(n) * time.Second)
+	}
+
+	client, err := authorityclient.New(authorityclient.Config{
+		ClientKey:      svcKey,
+		RequestTimeout: 80 * time.Millisecond,
+		SyncOpsTimeout: 200 * time.Millisecond,
+		Now:            func() time.Time { return baseTime },
+		NowContext:     nowFn,
+		Peers: []authorityclient.Peer{
+			{URL: fastSrv.URL, SignKey: authKey1.Public().String(), Priority: 1},
+			{URL: slowSrv.URL, SignKey: authKey2.Public().String(), Priority: 2},
+		},
+	})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	defer client.Close()
+
+	// Verify CertNotAfter and transport timeouts are configured.
+	if wantExp := baseTime.Add(365 * 24 * time.Hour); !client.CertNotAfter().Equal(wantExp) {
+		t.Fatalf("CertNotAfter = %v, want %v", client.CertNotAfter(), wantExp)
+	}
+	idle, tlsHS, respHdr := authorityclient.PeerTransportTimeouts(client)
+	if idle <= 0 || tlsHS <= 0 || respHdr <= 0 {
+		t.Fatalf("expected non-zero transport timeouts, got idle=%v tls=%v resp=%v", idle, tlsHS, respHdr)
+	}
+
+	all := client.HealthAll(context.Background(), netID[:])
+	if len(all) != 2 {
+		t.Fatalf("got %d peers, want 2", len(all))
+	}
+	if all[0].Err != nil || all[0].Response == nil {
+		t.Fatalf("expected peer 0 to succeed, got %+v", all[0])
+	}
+	if all[0].AuthorityID != wantAuth1ID {
+		t.Fatalf("AuthorityID = %q, want pinned derived NodeID %q (must ignore unsigned response field)", all[0].AuthorityID, wantAuth1ID)
+	}
+	if all[1].Err == nil {
+		t.Fatalf("expected slow peer 1 to time out")
+	}
+	if all[0].ObservedAt.IsZero() || all[1].ObservedAt.IsZero() || !all[0].ObservedAt.Before(all[1].ObservedAt) {
+		t.Fatalf("expected per-peer ObservedAt (fast < slow), got fast=%v slow=%v", all[0].ObservedAt, all[1].ObservedAt)
+	}
+}
+
+func TestHealthRejectsNon32ByteChainHeadOrOpsDigest(t *testing.T) {
+	netID, _, svcKey, _, _ := newChainAndSignedOp(t)
+	authKey := testKey(t, 52)
+	authPub := authKey.Public()
+	authNID, err := creds.NodeID(authPub[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	badHead := sync.HealthResponse{
+		Version:     sync.ProtocolVersion,
+		OK:          true,
+		NetworkID:   netID[:],
+		AuthorityID: authNID,
+		TimeHLC:     1000,
+		ChainHead:   []byte{1, 2, 3},
+		OpsDigest:   bytes.Repeat([]byte{0x22}, 32),
+		ProtoMin:    1,
+		ProtoMax:    1,
+	}
+	rawBad, err := cbor.MarshalRecord(badHead)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/cbor")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(rawBad)
+	}))
+	srv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+		ClientAuth:   tls.RequireAnyClientCert,
+		Certificates: []tls.Certificate{selfSignedServerCert(t, authKey)},
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	client, err := authorityclient.New(authorityclient.Config{
+		ClientKey: svcKey,
+		Peers:     []authorityclient.Peer{{URL: srv.URL, SignKey: authKey.Public().String()}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if _, err := client.Health(context.Background(), netID[:]); !errors.Is(err, sync.ErrBadLength) {
+		t.Fatalf("expected ErrBadLength for 3-byte ChainHead, got %v", err)
 	}
 }

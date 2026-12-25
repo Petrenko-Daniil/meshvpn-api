@@ -2,7 +2,10 @@ package fleet
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
+	gosync "sync"
 	"sync/atomic"
 	"time"
 
@@ -16,7 +19,7 @@ type Store interface {
 	ListNetworksForOperator(ctx context.Context, operatorID int64) ([]Network, error)
 	ListServers(ctx context.Context, networkID string) ([]ServerNode, error)
 	GetServer(ctx context.Context, networkID, serverID string) (ServerNode, error)
-	ApplyNetworkPoll(ctx context.Context, networkID string, reports []NodeReport, now time.Time, policy FreshnessPolicy) (PollTransitionResult, error)
+	ApplyNetworkPoll(ctx context.Context, poll NetworkPollResult, now time.Time, policy FreshnessPolicy) (PollTransitionResult, error)
 	SweepStaleServers(ctx context.Context, now time.Time, policy FreshnessPolicy) ([]ServerTransition, error)
 }
 
@@ -31,33 +34,42 @@ type NetworkLister func(ctx context.Context) ([]string, error)
 
 // Options configures optional monitoring dependencies on Service.
 type Options struct {
-	Clock         domain.Clock
-	ReportSource  ReportSource
-	Realtime      realtime.Publisher
-	NetworkLister NetworkLister
-	Policy        FreshnessPolicy
+	Clock           domain.Clock
+	ReportSource    ReportSource
+	Realtime        realtime.Publisher
+	NetworkLister   NetworkLister
+	Policy          FreshnessPolicy
+	PollTimeout     time.Duration
+	PollAllBudget   time.Duration
+	PollConcurrency int
 }
 
 // Service implements authorized reads of networks, servers, and fleet summaries,
 // as well as periodic health polling, staleness sweeping, and realtime event emission.
 type Service struct {
-	store         Store
-	policy        *authz.Policy
-	clock         domain.Clock
-	source        ReportSource
-	realtime      realtime.Publisher
-	networkLister NetworkLister
-	freshness     FreshnessPolicy
-	seq           atomic.Int64
+	store           Store
+	policy          *authz.Policy
+	clock           domain.Clock
+	source          ReportSource
+	realtime        realtime.Publisher
+	networkLister   NetworkLister
+	freshness       FreshnessPolicy
+	pollTimeout     time.Duration
+	pollAllBudget   time.Duration
+	pollConcurrency int
+	seq             atomic.Int64
 }
 
 // NewService constructs a fleet Service.
 func NewService(store Store, policy *authz.Policy) *Service {
 	return &Service{
-		store:     store,
-		policy:    policy,
-		clock:     domain.SystemClock{},
-		freshness: FreshnessPolicy{}.Normalized(),
+		store:           store,
+		policy:          policy,
+		clock:           domain.SystemClock{},
+		freshness:       FreshnessPolicy{}.Normalized(),
+		pollTimeout:     DefaultNetworkPollTimeout,
+		pollAllBudget:   DefaultPollAllBudget,
+		pollConcurrency: DefaultPollConcurrency,
 	}
 }
 
@@ -78,6 +90,15 @@ func (s *Service) Configure(opts Options) {
 	}
 	if opts.Policy != (FreshnessPolicy{}) {
 		s.freshness = opts.Policy.Normalized()
+	}
+	if opts.PollTimeout > 0 {
+		s.pollTimeout = opts.PollTimeout
+	}
+	if opts.PollAllBudget > 0 {
+		s.pollAllBudget = opts.PollAllBudget
+	}
+	if opts.PollConcurrency > 0 {
+		s.pollConcurrency = opts.PollConcurrency
 	}
 }
 
@@ -188,12 +209,23 @@ func (s *Service) PollNetwork(ctx context.Context, networkID string) (PollTransi
 	if s.source == nil {
 		return PollTransitionResult{}, domain.ErrUnavailable
 	}
-	pollRes, err := s.source.PollNetwork(ctx, networkID)
+	pollCtx := ctx
+	var cancel context.CancelFunc
+	if s.pollTimeout > 0 {
+		pollCtx, cancel = context.WithTimeout(ctx, s.pollTimeout)
+		defer cancel()
+	}
+	pollRes, err := s.source.PollNetwork(pollCtx, networkID)
 	if err != nil {
 		return PollTransitionResult{}, err
 	}
+	if pollRes.NetworkID == "" {
+		pollRes.NetworkID = networkID
+	} else if pollRes.NetworkID != networkID {
+		return PollTransitionResult{}, fmt.Errorf("poll network mismatch: got %q, want %q", pollRes.NetworkID, networkID)
+	}
 	now := s.currentTime(ctx)
-	res, err := s.store.ApplyNetworkPoll(ctx, networkID, pollRes.Reports, now, s.freshness)
+	res, err := s.store.ApplyNetworkPoll(ctx, pollRes, now, s.freshness)
 	if err != nil {
 		return PollTransitionResult{}, err
 	}
@@ -203,25 +235,39 @@ func (s *Service) PollNetwork(ctx context.Context, networkID string) (PollTransi
 	return res, nil
 }
 
-// PollAllNetworks polls every network discovered by NetworkLister and sweeps
-// elapsed staleness thresholds across all networks.
+type networkPollOutcome struct {
+	events int
+	err    error
+}
+
+// PollAllNetworks polls every network discovered by NetworkLister with bounded
+// parallelism and an overall polling budget, then sweeps elapsed staleness
+// thresholds across all networks.
 func (s *Service) PollAllNetworks(ctx context.Context) PollReport {
 	var report PollReport
 	if s.networkLister != nil && s.source != nil {
 		networks, err := s.networkLister(ctx)
 		if err != nil {
 			report.Errors = append(report.Errors, err)
-		} else {
+		} else if len(networks) > 0 {
 			report.Networks = len(networks)
-			for _, netID := range networks {
-				res, err := s.PollNetwork(ctx, netID)
-				if err != nil {
+			pollCtx := ctx
+			var cancel context.CancelFunc
+			if s.pollAllBudget > 0 {
+				pollCtx, cancel = context.WithTimeout(ctx, s.pollAllBudget)
+			}
+			outcomes := s.pollNetworksBounded(pollCtx, networks)
+			if cancel != nil {
+				cancel()
+			}
+			for _, o := range outcomes {
+				if o.err != nil {
 					report.Failed++
-					report.Errors = append(report.Errors, fmt.Errorf("poll fleet network %s: %w", netID, err))
+					report.Errors = append(report.Errors, o.err)
 					continue
 				}
 				report.Polled++
-				report.Events += len(res.Transitions)
+				report.Events += o.events
 			}
 		}
 	}
@@ -234,6 +280,42 @@ func (s *Service) PollAllNetworks(ctx context.Context) PollReport {
 	return report
 }
 
+func (s *Service) pollNetworksBounded(ctx context.Context, networks []string) []networkPollOutcome {
+	concurrency := s.pollConcurrency
+	if concurrency <= 0 {
+		concurrency = DefaultPollConcurrency
+	}
+	if concurrency > len(networks) {
+		concurrency = len(networks)
+	}
+	outcomes := make([]networkPollOutcome, len(networks))
+	sem := make(chan struct{}, concurrency)
+	var wg gosync.WaitGroup
+	for i, netID := range networks {
+		wg.Go(func() {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				outcomes[i] = networkPollOutcome{err: fmt.Errorf("poll fleet network %s: %w", netID, ctx.Err())}
+				return
+			}
+			if err := ctx.Err(); err != nil {
+				outcomes[i] = networkPollOutcome{err: fmt.Errorf("poll fleet network %s: %w", netID, err)}
+				return
+			}
+			res, err := s.PollNetwork(ctx, netID)
+			if err != nil {
+				outcomes[i] = networkPollOutcome{err: fmt.Errorf("poll fleet network %s: %w", netID, err)}
+				return
+			}
+			outcomes[i] = networkPollOutcome{events: len(res.Transitions)}
+		})
+	}
+	wg.Wait()
+	return outcomes
+}
+
 // SweepStale checks persisted fresh servers against the injectable clock and
 // marks any expired entries as stale while preserving last known telemetry and
 // publishing realtime stale events.
@@ -243,28 +325,63 @@ func (s *Service) SweepStale(ctx context.Context) ([]ServerTransition, error) {
 	if err != nil {
 		return nil, err
 	}
-	var pubErr error
+	var errs []error
 	for _, tr := range transitions {
-		if err := s.publishServerTransition(ctx, tr, now); err != nil && pubErr == nil {
-			pubErr = err
+		if err := s.publishServerTransition(ctx, tr, now); err != nil {
+			errs = append(errs, err)
 		}
 	}
-	return transitions, pubErr
+	return transitions, errors.Join(errs...)
 }
 
 func (s *Service) publishPollTransitions(ctx context.Context, networkID string, res PollTransitionResult, now time.Time) error {
+	var errs []error
 	for _, tr := range res.Transitions {
 		tr.NetworkID = networkID
 		if err := s.publishServerTransition(ctx, tr, now); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	if res.PrevDigest.Status != res.NextDigest.Status || res.PrevDigest.Divergent != res.NextDigest.Divergent {
+	if authorityDigestsChanged(res.PrevDigest, res.NextDigest) {
 		if err := s.publishDigestChange(ctx, networkID, res.PrevDigest, res.NextDigest, now); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+func authorityDigestsChanged(prev, next AuthorityDigestSummary) bool {
+	if prev.Status != next.Status ||
+		prev.Divergent != next.Divergent ||
+		prev.ChainHeadMatch != next.ChainHeadMatch ||
+		prev.OpsDigestMatch != next.OpsDigestMatch ||
+		prev.AuthorityCount != next.AuthorityCount ||
+		prev.ReportingCount != next.ReportingCount {
+		return true
+	}
+	if !slices.Equal(prev.DistinctHeads, next.DistinctHeads) ||
+		!slices.Equal(prev.DistinctDigests, next.DistinctDigests) {
+		return true
+	}
+	if len(prev.Authorities) != len(next.Authorities) {
+		return true
+	}
+	for i := range prev.Authorities {
+		a, b := prev.Authorities[i], next.Authorities[i]
+		if a.ServerID != b.ServerID ||
+			!equalStrPtr(a.ChainHead, b.ChainHead) ||
+			!equalStrPtr(a.OpsDigest, b.OpsDigest) {
+			return true
+		}
+	}
+	return false
+}
+
+func equalStrPtr(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 func (s *Service) publishServerTransition(ctx context.Context, tr ServerTransition, now time.Time) error {

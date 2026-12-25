@@ -82,7 +82,7 @@ func TestFleetStorePollPreserveStaleSweepAndTraffic(t *testing.T) {
 	}
 
 	// Polling unknown network fails with ErrNotFound.
-	if _, err := store.ApplyNetworkPoll(ctx, strings.Repeat("ff", 32), nil, now, policy); !errors.Is(err, domain.ErrNotFound) {
+	if _, err := store.ApplyNetworkPoll(ctx, fleet.NetworkPollResult{NetworkID: strings.Repeat("ff", 32)}, now, policy); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for missing network, got %v", err)
 	}
 
@@ -113,43 +113,48 @@ func TestFleetStorePollPreserveStaleSweepAndTraffic(t *testing.T) {
 	head1 := strings.Repeat("aa", 32)
 	dig1 := strings.Repeat("bb", 32)
 
-	res, err := store.ApplyNetworkPoll(ctx, netID, []fleet.NodeReport{
-		{
-			ServerID:   auth1,
-			Name:       "authority-1a",
-			Address:    "192.0.2.10",
-			Role:       "authority",
-			Reachable:  true,
-			Healthy:    true,
-			ObservedAt: now,
-			Authority: &fleet.AuthorityHealth{
-				OK:          true,
-				NetworkID:   netID,
-				AuthorityID: auth1,
-				TimeHLC:     1000,
-				ChainHead:   head1,
-				OpsDigest:   dig1,
-				ProtoMin:    1,
-				ProtoMax:    1,
+	res, err := store.ApplyNetworkPoll(ctx, fleet.NetworkPollResult{
+		NetworkID:              netID,
+		HasConfiguredPeers:     true,
+		ConfiguredAuthorityIDs: []string{auth1, auth2},
+		Reports: []fleet.NodeReport{
+			{
+				ServerID:   auth1,
+				Name:       "authority-1a",
+				Address:    "192.0.2.10",
+				Role:       "authority",
+				Reachable:  true,
+				Healthy:    true,
+				ObservedAt: now,
+				Authority: &fleet.AuthorityHealth{
+					OK:          true,
+					NetworkID:   netID,
+					AuthorityID: auth1,
+					TimeHLC:     1000,
+					ChainHead:   head1,
+					OpsDigest:   dig1,
+					ProtoMin:    1,
+					ProtoMax:    1,
+				},
 			},
-		},
-		{
-			ServerID:   auth2,
-			Name:       "authority-2b",
-			Address:    "192.0.2.11",
-			Role:       "authority",
-			Reachable:  true,
-			Healthy:    true,
-			ObservedAt: now,
-			Authority: &fleet.AuthorityHealth{
-				OK:          true,
-				NetworkID:   netID,
-				AuthorityID: auth2,
-				TimeHLC:     1001,
-				ChainHead:   head1,
-				OpsDigest:   dig1,
-				ProtoMin:    1,
-				ProtoMax:    1,
+			{
+				ServerID:   auth2,
+				Name:       "authority-2b",
+				Address:    "192.0.2.11",
+				Role:       "authority",
+				Reachable:  true,
+				Healthy:    true,
+				ObservedAt: now,
+				Authority: &fleet.AuthorityHealth{
+					OK:          true,
+					NetworkID:   netID,
+					AuthorityID: auth2,
+					TimeHLC:     1001,
+					ChainHead:   head1,
+					OpsDigest:   dig1,
+					ProtoMin:    1,
+					ProtoMax:    1,
+				},
 			},
 		},
 	}, now, policy)
@@ -162,13 +167,18 @@ func TestFleetStorePollPreserveStaleSweepAndTraffic(t *testing.T) {
 
 	// Lose connection to auth2 before StaleAfter: preserves last known values and marks stale.
 	tLoss := now.Add(20 * time.Second)
-	res2, err := store.ApplyNetworkPoll(ctx, netID, []fleet.NodeReport{
-		{
-			ServerID:   auth2,
-			Role:       "authority",
-			Reachable:  false,
-			ObservedAt: tLoss,
-			Err:        errors.New("connection refused"),
+	res2, err := store.ApplyNetworkPoll(ctx, fleet.NetworkPollResult{
+		NetworkID:              netID,
+		HasConfiguredPeers:     true,
+		ConfiguredAuthorityIDs: []string{auth1, auth2},
+		Reports: []fleet.NodeReport{
+			{
+				ServerID:   auth2,
+				Role:       "authority",
+				Reachable:  false,
+				ObservedAt: tLoss,
+				Err:        errors.New("connection refused"),
+			},
 		},
 	}, tLoss, policy)
 	if err != nil {
@@ -205,13 +215,18 @@ func TestFleetStorePollPreserveStaleSweepAndTraffic(t *testing.T) {
 
 	// Second failure on auth2 after DownAfter -> confirmed_down.
 	tDown := tLoss.Add(125 * time.Second)
-	res3, err := store.ApplyNetworkPoll(ctx, netID, []fleet.NodeReport{
-		{
-			ServerID:   auth2,
-			Role:       "authority",
-			Reachable:  false,
-			ObservedAt: tDown,
-			Err:        errors.New("connection refused"),
+	res3, err := store.ApplyNetworkPoll(ctx, fleet.NetworkPollResult{
+		NetworkID:              netID,
+		HasConfiguredPeers:     true,
+		ConfiguredAuthorityIDs: []string{auth1, auth2},
+		Reports: []fleet.NodeReport{
+			{
+				ServerID:   auth2,
+				Role:       "authority",
+				Reachable:  false,
+				ObservedAt: tDown,
+				Err:        errors.New("connection refused"),
+			},
 		},
 	}, tDown, policy)
 	if err != nil {
@@ -226,5 +241,160 @@ func TestFleetStorePollPreserveStaleSweepAndTraffic(t *testing.T) {
 	}
 	if gotAuth2Down.Authority == nil || gotAuth2Down.Authority.OpsDigest != dig1 {
 		t.Fatalf("last known authority health lost on confirmed_down: %+v", gotAuth2Down.Authority)
+	}
+}
+
+func TestFleetStoreMonotonicityLongHostAndRemovedAuthorityPruning(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "fleet-store-prune.sqlite")
+	ctx, _ := openSharedSQLiteInstance(t, dbPath, true)
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+
+	netID := strings.Repeat("b2", 32)
+	if _, err := db.Table("networks").InsertGetID(ctx, db.Values{
+		"id":             netID,
+		"name":           "fleet-prune-net",
+		"authority_node": "192.0.2.10:8443",
+		"peers_count":    2,
+		"region":         "eu-central",
+		"created_at":     now,
+		"updated_at":     now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Operator-seeded authority row (poll_managed defaults to false) and exit row.
+	opAuthID := strings.Repeat("0c", 32)
+	opExitID := strings.Repeat("0d", 32)
+	for _, row := range []struct{ id, role, ip string }{
+		{opAuthID, "authority", "192.0.2.50"},
+		{opExitID, "exit", "198.51.100.50"},
+	} {
+		if _, err := db.Table("servers").InsertGetID(ctx, db.Values{
+			"network_id":           netID,
+			"server_id":            row.id,
+			"name":                 "op-" + row.role,
+			"ip":                   row.ip,
+			"role":                 row.role,
+			"owner":                "operator",
+			"region":               "eu-central",
+			"country_code":         "DE",
+			"status":               "unknown",
+			"protocols_json":       "[]",
+			"telemetry_updated_at": now,
+			"created_at":           now,
+			"updated_at":           now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	store := dbstore.FleetStore{}
+	policy := fleet.FreshnessPolicy{StaleAfter: 60 * time.Second, DownAfter: 120 * time.Second, DownFailures: 2}
+
+	pollAuth1 := strings.Repeat("1c", 32)
+	pollAuth2 := strings.Repeat("2d", 32)
+	longHost := strings.Repeat("a", 80) + ".example.invalid"
+
+	t1 := now.Add(30 * time.Second)
+	if _, err := store.ApplyNetworkPoll(ctx, fleet.NetworkPollResult{
+		NetworkID:              netID,
+		HasConfiguredPeers:     true,
+		ConfiguredAuthorityIDs: []string{pollAuth1, pollAuth2},
+		Reports: []fleet.NodeReport{
+			{
+				ServerID:   pollAuth1,
+				Name:       "authority-1c",
+				Address:    longHost,
+				Role:       "authority",
+				Reachable:  true,
+				Healthy:    true,
+				ObservedAt: t1,
+				Authority:  &fleet.AuthorityHealth{OK: true, NetworkID: netID, AuthorityID: pollAuth1, ChainHead: strings.Repeat("aa", 32), OpsDigest: strings.Repeat("bb", 32)},
+			},
+			{
+				ServerID:   pollAuth2,
+				Name:       "authority-2d",
+				Address:    "192.0.2.20",
+				Role:       "authority",
+				Reachable:  true,
+				Healthy:    true,
+				ObservedAt: t1,
+				Authority:  &fleet.AuthorityHealth{OK: true, NetworkID: netID, AuthorityID: pollAuth2, ChainHead: strings.Repeat("aa", 32), OpsDigest: strings.Repeat("cc", 32)},
+			},
+		},
+	}, t1, policy); err != nil {
+		t.Fatalf("ApplyNetworkPoll initial: %v", err)
+	}
+
+	got1, err := store.GetServer(ctx, netID, pollAuth1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got1.IP) != 64 || !got1.PollManaged {
+		t.Fatalf("expected IP clamped to 64 bytes and PollManaged=true, got len=%d PollManaged=%v", len(got1.IP), got1.PollManaged)
+	}
+
+	// Older observation (now < t1) must not overwrite t1 state.
+	resOld, err := store.ApplyNetworkPoll(ctx, fleet.NetworkPollResult{
+		NetworkID:              netID,
+		HasConfiguredPeers:     true,
+		ConfiguredAuthorityIDs: []string{pollAuth1, pollAuth2},
+		Reports: []fleet.NodeReport{
+			{
+				ServerID:   pollAuth1,
+				Role:       "authority",
+				Reachable:  false,
+				ObservedAt: now,
+				Err:        errors.New("late failure"),
+			},
+		},
+	}, t1.Add(time.Second), policy)
+	if err != nil {
+		t.Fatalf("ApplyNetworkPoll stale observation: %v", err)
+	}
+	if len(resOld.Transitions) != 0 {
+		t.Fatalf("expected 0 transitions for older observation, got %+v", resOld.Transitions)
+	}
+	got1After, err := store.GetServer(ctx, netID, pollAuth1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got1After.Freshness != fleet.FreshnessFresh || got1After.LastContactAt == nil || *got1After.LastContactAt != t1.UnixMilli() {
+		t.Fatalf("older observation mutated server state: %+v", got1After)
+	}
+
+	// Remove pollAuth2 from ConfiguredAuthorityIDs: pollAuth2 (poll_managed=true) is deleted,
+	// while operator-seeded opAuthID and opExitID (poll_managed=false) are preserved!
+	t2 := t1.Add(10 * time.Second)
+	resPrune, err := store.ApplyNetworkPoll(ctx, fleet.NetworkPollResult{
+		NetworkID:              netID,
+		HasConfiguredPeers:     true,
+		ConfiguredAuthorityIDs: []string{pollAuth1},
+		Reports: []fleet.NodeReport{
+			{
+				ServerID:   pollAuth1,
+				Address:    longHost,
+				Role:       "authority",
+				Reachable:  true,
+				Healthy:    true,
+				ObservedAt: t2,
+				Authority:  &fleet.AuthorityHealth{OK: true, NetworkID: netID, AuthorityID: pollAuth1, ChainHead: strings.Repeat("aa", 32), OpsDigest: strings.Repeat("bb", 32)},
+			},
+		},
+	}, t2, policy)
+	if err != nil {
+		t.Fatalf("ApplyNetworkPoll prune: %v", err)
+	}
+	if resPrune.NextDigest.Status != fleet.DigestInSync || resPrune.NextDigest.Divergent {
+		t.Fatalf("expected digest in_sync after pruning divergent pollAuth2, got %+v", resPrune.NextDigest)
+	}
+	if _, err := store.GetServer(ctx, netID, pollAuth2); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected poll-managed pollAuth2 to be deleted, got err=%v", err)
+	}
+	if opAuth, err := store.GetServer(ctx, netID, opAuthID); err != nil || opAuth.PollManaged {
+		t.Fatalf("expected operator-seeded authority preserved with PollManaged=false, got %+v err=%v", opAuth, err)
+	}
+	if opExit, err := store.GetServer(ctx, netID, opExitID); err != nil || opExit.PollManaged {
+		t.Fatalf("expected operator-seeded exit preserved with PollManaged=false, got %+v err=%v", opExit, err)
 	}
 }

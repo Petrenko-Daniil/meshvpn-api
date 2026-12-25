@@ -22,6 +22,7 @@ import (
 	"io"
 	"math/big"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -38,11 +39,13 @@ import (
 )
 
 const (
-	cborMediaType           = "application/cbor"
-	defaultRequestTimeout   = 15 * time.Second
-	defaultSyncOpsTimeout   = 30 * time.Second
-	maxSubmitOpResponseSize = 64 << 10
-	maxHealthResponseSize   = 64 << 10
+	cborMediaType            = "application/cbor"
+	defaultRequestTimeout    = 15 * time.Second
+	defaultSyncOpsTimeout    = 30 * time.Second
+	defaultHandshakeTimeout  = 10 * time.Second
+	defaultIdleConnTimeout   = 90 * time.Second
+	maxSubmitOpResponseSize  = 64 << 10
+	maxHealthResponseSize    = 64 << 10
 )
 
 var (
@@ -83,6 +86,7 @@ type Config struct {
 	RequestTimeout time.Duration
 	SyncOpsTimeout time.Duration
 	Now            func() time.Time
+	NowContext     func(context.Context) time.Time
 	Rand           io.Reader
 }
 
@@ -105,6 +109,7 @@ type PeerHealth struct {
 	Host        string
 	AuthorityID string
 	Priority    int
+	ObservedAt  time.Time
 	Response    *sync.HealthResponse
 	Err         error
 }
@@ -115,6 +120,9 @@ type Client struct {
 	peers          []pinnedPeer
 	requestTimeout time.Duration
 	syncOpsTimeout time.Duration
+	now            func() time.Time
+	nowContext     func(context.Context) time.Time
+	certNotAfter   time.Time
 }
 
 var _ controlplane.AuthorityClient = (*Client)(nil)
@@ -135,10 +143,13 @@ func New(cfg Config) (*Client, error) {
 		rng = rand.Reader
 	}
 	nowFn := cfg.Now
+	if nowFn == nil && cfg.NowContext != nil {
+		nowFn = func() time.Time { return cfg.NowContext(context.Background()) }
+	}
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	cert, err := buildEd25519LeafCert(seed, rng, nowFn().UTC())
+	cert, certNotAfter, err := buildEd25519LeafCert(seed, rng, nowFn().UTC())
 	if err != nil {
 		return nil, err
 	}
@@ -154,7 +165,7 @@ func New(cfg Config) (*Client, error) {
 
 	peers := make([]pinnedPeer, 0, len(cfg.Peers))
 	for i, raw := range cfg.Peers {
-		pp, err := compilePeer(raw, cert)
+		pp, err := compilePeer(raw, cert, reqTimeout, opsTimeout)
 		if err != nil {
 			return nil, fmt.Errorf("peer[%d]: %w", i, err)
 		}
@@ -174,7 +185,30 @@ func New(cfg Config) (*Client, error) {
 		peers:          peers,
 		requestTimeout: reqTimeout,
 		syncOpsTimeout: opsTimeout,
+		now:            nowFn,
+		nowContext:     cfg.NowContext,
+		certNotAfter:   certNotAfter,
 	}, nil
+}
+
+// CertNotAfter returns the UTC expiration timestamp of the client's self-signed mTLS leaf certificate.
+func (c *Client) CertNotAfter() time.Time {
+	if c == nil {
+		return time.Time{}
+	}
+	return c.certNotAfter
+}
+
+func (c *Client) nowUTC(ctx context.Context) time.Time {
+	if c != nil {
+		if c.nowContext != nil {
+			return c.nowContext(ctx).UTC()
+		}
+		if c.now != nil {
+			return c.now().UTC()
+		}
+	}
+	return time.Now().UTC()
 }
 
 // Close closes idle connections across all peer transports.
@@ -335,8 +369,11 @@ func (c *Client) Health(ctx context.Context, expectedNetworkID []byte) (*sync.He
 
 // HealthAll queries GET /v1/health on every configured pinned peer over TLS 1.3 mTLS
 // and returns one PeerHealth per peer in configured priority order.
+// AuthorityID always comes from the configured pin (never from the unsigned response),
+// and ObservedAt is recorded when that peer's response/error completes.
 func (c *Client) HealthAll(ctx context.Context, expectedNetworkID []byte) []PeerHealth {
 	if len(expectedNetworkID) != 0 && len(expectedNetworkID) != 32 {
+		observedAt := c.nowUTC(ctx)
 		out := make([]PeerHealth, len(c.peers))
 		for i, peer := range c.peers {
 			out[i] = PeerHealth{
@@ -344,6 +381,7 @@ func (c *Client) HealthAll(ctx context.Context, expectedNetworkID []byte) []Peer
 				Host:        peer.host,
 				AuthorityID: peer.derivedNodeID,
 				Priority:    peer.priority,
+				ObservedAt:  observedAt,
 				Err:         sync.ErrBadLength,
 			}
 		}
@@ -361,6 +399,7 @@ func (c *Client) HealthAll(ctx context.Context, expectedNetworkID []byte) []Peer
 				Priority:    peer.priority,
 			}
 			status, body, retryAfter, err := doCBOR(ctx, peer, http.MethodGet, sync.PathHealth, nil, maxHealthResponseSize, c.requestTimeout)
+			res.ObservedAt = c.nowUTC(ctx)
 			if err != nil {
 				res.Err = err
 				out[i] = res
@@ -377,7 +416,6 @@ func (c *Client) HealthAll(ctx context.Context, expectedNetworkID []byte) []Peer
 				out[i] = res
 				return
 			}
-			res.AuthorityID = hex.EncodeToString(resp.AuthorityID)
 			res.Response = resp
 			out[i] = res
 		})
@@ -396,6 +434,9 @@ func decodeAndVerifyHealth(peer pinnedPeer, status int, body, expectedNetworkID 
 	}
 	if len(resp.NetworkID) != 32 || len(resp.AuthorityID) != 32 {
 		return nil, ErrUnauthenticatedHealth
+	}
+	if len(resp.ChainHead) != 32 || len(resp.OpsDigest) != 32 {
+		return nil, fmt.Errorf("%w: health chain_head and ops_digest must be 32 bytes", sync.ErrBadLength)
 	}
 	if len(expectedNetworkID) == 32 && !bytes.Equal(resp.NetworkID, expectedNetworkID) {
 		return nil, ErrWrongNetwork
@@ -560,7 +601,7 @@ func decodeErrorResponse(status int, body []byte, retryAfter int) error {
 	}
 }
 
-func compilePeer(raw Peer, clientCert tls.Certificate) (pinnedPeer, error) {
+func compilePeer(raw Peer, clientCert tls.Certificate, reqTimeout, opsTimeout time.Duration) (pinnedPeer, error) {
 	u, err := url.Parse(strings.TrimSpace(raw.URL))
 	if err != nil || u.Host == "" {
 		return pinnedPeer{}, fmt.Errorf("%w: invalid authority peer URL", ErrInsecureScheme)
@@ -574,6 +615,10 @@ func compilePeer(raw Peer, clientCert tls.Certificate) (pinnedPeer, error) {
 	if u.RawQuery != "" || u.Fragment != "" {
 		return pinnedPeer{}, fmt.Errorf("%w: authority peer URL must not include query or fragment", ErrInsecureScheme)
 	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return pinnedPeer{}, fmt.Errorf("%w: authority peer URL must include host", ErrInsecureScheme)
+	}
 	if raw.NodeID == "" && raw.SignKey == "" {
 		return pinnedPeer{}, ErrMissingPin
 	}
@@ -581,7 +626,7 @@ func compilePeer(raw Peer, clientCert tls.Certificate) (pinnedPeer, error) {
 	pp := pinnedPeer{
 		baseURL:     strings.TrimRight(u.String(), "/"),
 		redactedURL: authurl.Redact(u.String()),
-		host:        u.Hostname(),
+		host:        host,
 		priority:    raw.Priority,
 	}
 	if raw.SignKey != "" {
@@ -608,8 +653,20 @@ func compilePeer(raw Peer, clientCert tls.Certificate) (pinnedPeer, error) {
 		pp.derivedNodeID = hex.EncodeToString(nid)
 	}
 
+	tlsTimeout := min(reqTimeout, defaultHandshakeTimeout)
+	respHeaderTimeout := max(reqTimeout, opsTimeout)
 	pinCopy := pp
 	tr := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   tlsTimeout,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   tlsTimeout,
+		ResponseHeaderTimeout: respHeaderTimeout,
+		IdleConnTimeout:       defaultIdleConnTimeout,
+		ExpectContinueTimeout: 1 * time.Second,
+		MaxIdleConns:          10,
+		MaxIdleConnsPerHost:   4,
 		TLSClientConfig: &tls.Config{
 			MinVersion:         tls.VersionTLS13,
 			MaxVersion:         tls.VersionTLS13,
@@ -672,32 +729,33 @@ func decodePin32(s string) ([32]byte, error) {
 	return out, nil
 }
 
-func buildEd25519LeafCert(seed []byte, rng io.Reader, now time.Time) (tls.Certificate, error) {
+func buildEd25519LeafCert(seed []byte, rng io.Reader, now time.Time) (tls.Certificate, time.Time, error) {
 	stdPriv := ed25519.NewKeyFromSeed(seed)
 	var serialBuf [16]byte
 	if _, err := io.ReadFull(rng, serialBuf[:]); err != nil {
 		clear(stdPriv)
-		return tls.Certificate{}, fmt.Errorf("authorityclient: cert serial: %w", err)
+		return tls.Certificate{}, time.Time{}, fmt.Errorf("authorityclient: cert serial: %w", err)
 	}
 	serialBuf[0] &= 0x7f
 	if serialBuf[0] == 0 {
 		serialBuf[0] = 1
 	}
+	notAfter := now.Add(365 * 24 * time.Hour)
 	tmpl := &x509.Certificate{
 		SerialNumber: new(big.Int).SetBytes(serialBuf[:]),
 		Subject:      pkix.Name{CommonName: "meshvpn-admin"},
 		NotBefore:    now.Add(-1 * time.Hour),
-		NotAfter:     now.Add(365 * 24 * time.Hour),
+		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}
 	der, err := x509.CreateCertificate(rng, tmpl, tmpl, stdPriv.Public(), stdPriv)
 	if err != nil {
 		clear(stdPriv)
-		return tls.Certificate{}, fmt.Errorf("authorityclient: self-signed cert: %w", err)
+		return tls.Certificate{}, time.Time{}, fmt.Errorf("authorityclient: self-signed cert: %w", err)
 	}
 	return tls.Certificate{
 		Certificate: [][]byte{der},
 		PrivateKey:  stdPriv,
-	}, nil
+	}, notAfter, nil
 }

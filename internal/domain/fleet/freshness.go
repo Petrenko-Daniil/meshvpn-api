@@ -76,13 +76,37 @@ func EvaluateNodeFreshness(n ServerNode, now time.Time, policy FreshnessPolicy) 
 	}
 }
 
+func reportObservedTime(rep NodeReport, now time.Time) time.Time {
+	obs := rep.ObservedAt.UTC()
+	if obs.IsZero() {
+		return now.UTC()
+	}
+	return obs
+}
+
+// IsStaleObservation reports whether rep is strictly older than already
+// persisted observations on existing and must be ignored to preserve monotonicity.
+func IsStaleObservation(existing ServerNode, rep NodeReport, now time.Time) bool {
+	obsMs := reportObservedTime(rep, now).UnixMilli()
+	if existing.LastContactAt != nil && obsMs < *existing.LastContactAt {
+		return true
+	}
+	if (existing.LastContactAt != nil || existing.FirstFailureAt != nil) && obsMs < existing.UpdatedAt {
+		return true
+	}
+	return false
+}
+
 // ApplyReportToNode merges a single ReportSource observation onto existing (or a
 // new ServerNode when existing is nil). On connection loss, last known values
 // are preserved and marked stale until confirmed_down thresholds are met.
+// Older observations (with ObservedAt earlier than persisted contact/update
+// timestamps) are ignored so state transitions remain monotonic.
 func ApplyReportToNode(existing *ServerNode, rep NodeReport, now time.Time, policy FreshnessPolicy) (ServerNode, *ServerTransition) {
 	policy = policy.Normalized()
 	nowUTC := now.UTC()
-	nowMs := nowUTC.UnixMilli()
+	obsTime := reportObservedTime(rep, nowUTC)
+	obsMs := obsTime.UnixMilli()
 
 	var node ServerNode
 	if existing == nil {
@@ -103,11 +127,15 @@ func ApplyReportToNode(existing *ServerNode, rep NodeReport, now time.Time, poli
 			Status:        StatusUnknown,
 			Freshness:     FreshnessNeverReported,
 			TrafficStatus: TrafficUnavailable,
-			UpdatedAt:     nowMs,
+			UpdatedAt:     obsMs,
 			Protocols:     []string{},
+			PollManaged:   true,
 		}
 	} else {
 		node = NormalizeServerDefaults(*existing)
+		if IsStaleObservation(node, rep, nowUTC) {
+			return node, nil
+		}
 		if node.IP == "" && rep.Address != "" {
 			node.IP = rep.Address
 		}
@@ -129,13 +157,8 @@ func ApplyReportToNode(existing *ServerNode, rep NodeReport, now time.Time, poli
 	}
 
 	if rep.Reachable {
-		contact := rep.ObservedAt.UTC()
-		if contact.IsZero() {
-			contact = nowUTC
-		}
-		contactMs := contact.UnixMilli()
-		node.LastContactAt = &contactMs
-		node.UpdatedAt = contactMs
+		node.LastContactAt = &obsMs
+		node.UpdatedAt = obsMs
 		node.Stale = false
 		node.StaleSince = nil
 		if rep.Authority != nil {
@@ -155,25 +178,26 @@ func ApplyReportToNode(existing *ServerNode, rep NodeReport, now time.Time, poli
 		node.Status = StatusDown
 		node.ConsecutiveFailures++
 		if node.FirstFailureAt == nil {
-			node.FirstFailureAt = &nowMs
+			node.FirstFailureAt = &obsMs
 		}
 		return buildTransition(node, prevFreshness, prevStatus, prevStale, prevAuthOK, "health_not_ok")
 	}
 
 	// Connection lost: preserve all last known telemetry and authority values.
+	node.UpdatedAt = obsMs
 	node.ConsecutiveFailures++
 	if node.FirstFailureAt == nil {
-		node.FirstFailureAt = &nowMs
+		node.FirstFailureAt = &obsMs
 	}
 
 	failuresMet := node.ConsecutiveFailures >= policy.DownFailures
-	durationMet := nowUTC.Sub(time.UnixMilli(*node.FirstFailureAt).UTC()) >= policy.DownAfter
+	durationMet := obsTime.Sub(time.UnixMilli(*node.FirstFailureAt).UTC()) >= policy.DownAfter
 
 	if node.LastContactAt != nil {
 		if !node.Stale {
 			staleAt := time.UnixMilli(*node.LastContactAt).UTC().Add(policy.StaleAfter)
-			staleMs := nowMs
-			if !nowUTC.Before(staleAt) {
+			staleMs := obsMs
+			if !obsTime.Before(staleAt) {
 				staleMs = staleAt.UnixMilli()
 			}
 			node.Stale = true

@@ -357,6 +357,7 @@ func TestMigrationsRunAndAuditLogsAreAppendOnly(t *testing.T) {
 		"first_failure_at",
 		"traffic_status",
 		"authority_health_json",
+		"poll_managed",
 	} {
 		has, err := schema.HasColumn(ctx, "servers", col)
 		if err != nil || !has {

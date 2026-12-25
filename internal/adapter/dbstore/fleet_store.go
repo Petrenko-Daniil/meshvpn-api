@@ -5,12 +5,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.laravel.com/db"
 
 	"meshvpn.local/admin-api/internal/domain/authz"
 	"meshvpn.local/admin-api/internal/domain/fleet"
+)
+
+const (
+	maxServerIDLen   = 128
+	maxServerIPLen   = 64
+	maxServerNameLen = 255
 )
 
 // FleetStore implements domain/fleet.Store using go.laravel.com/db.
@@ -91,6 +99,7 @@ type serverRow struct {
 	ReportsJSON         *string   `db:"reports_json"`
 	AuthorityHealthJSON *string   `db:"authority_health_json"`
 	StreamFrozen        bool      `db:"stream_frozen"`
+	PollManaged         bool      `db:"poll_managed"`
 	TelemetryUpdatedAt  time.Time `db:"telemetry_updated_at"`
 }
 
@@ -172,6 +181,7 @@ func toDomainServer(r serverRow) (fleet.ServerNode, error) {
 		Authority:           authority,
 		ConsecutiveFailures: max(r.ConsecutiveFailures, 0),
 		FirstFailureAt:      r.FirstFailureAt,
+		PollManaged:         r.PollManaged,
 	}
 	return fleet.NormalizeServerDefaults(node), nil
 }
@@ -182,7 +192,7 @@ const serverSelectColumns = `
 	consecutive_failures, first_failure_at, traffic_status, cpu, ram, ram_total_gb, disk,
 	rx_mbps, tx_mbps, connections, p95_latency_ms, uptime_sec, version,
 	routing_weight, bandwidth_cap_mbps, protocols_json, pub_key_fingerprint,
-	reports_json, authority_health_json, stream_frozen, telemetry_updated_at
+	reports_json, authority_health_json, stream_frozen, poll_managed, telemetry_updated_at
 `
 
 // ListServers returns all server nodes belonging to networkID.
@@ -229,17 +239,19 @@ func encodeAuthorityHealthJSON(ah *fleet.AuthorityHealth) (*string, error) {
 	return &s, nil
 }
 
-// ApplyNetworkPoll atomically merges reports into networkID's servers rows,
-// preserving last known values on connection loss and reporting state transitions.
+// ApplyNetworkPoll atomically merges poll reports into networkID's servers rows,
+// preserving last known values on connection loss, enforcing monotonicity on
+// ObservedAt, pruning poll-managed authorities removed from peers configuration,
+// and reporting state transitions.
 func (FleetStore) ApplyNetworkPoll(
 	ctx context.Context,
-	networkID string,
-	reports []fleet.NodeReport,
+	poll fleet.NetworkPollResult,
 	now time.Time,
 	policy fleet.FreshnessPolicy,
 ) (fleet.PollTransitionResult, error) {
 	var out fleet.PollTransitionResult
 	nowUTC := now.UTC()
+	networkID := poll.NetworkID
 
 	err := db.Transaction(ctx, func(txCtx context.Context) error {
 		if err := lockNetworkRow(txCtx, networkID); err != nil {
@@ -256,7 +268,7 @@ func (FleetStore) ApplyNetworkPoll(
 		}
 
 		existingList := make([]fleet.ServerNode, 0, len(rows))
-		byID := make(map[string]fleet.ServerNode, len(rows)+len(reports))
+		byID := make(map[string]fleet.ServerNode, len(rows)+len(poll.Reports))
 		for _, r := range rows {
 			node, err := toDomainServer(r)
 			if err != nil {
@@ -267,16 +279,21 @@ func (FleetStore) ApplyNetworkPoll(
 		}
 		out.PrevDigest = fleet.BuildAuthorityDigestSummary(existingList)
 
-		for _, rep := range reports {
-			if rep.ServerID == "" || len(rep.ServerID) > 128 {
+		for _, rep := range poll.Reports {
+			if rep.ServerID == "" || len(rep.ServerID) > maxServerIDLen {
 				continue
 			}
 			var exPtr *fleet.ServerNode
 			if ex, ok := byID[rep.ServerID]; ok {
+				if fleet.IsStaleObservation(ex, rep, nowUTC) {
+					continue
+				}
 				cp := ex
 				exPtr = &cp
 			}
 			updated, tr := fleet.ApplyReportToNode(exPtr, rep, nowUTC, policy)
+			updated.IP = clampColumnUTF8(updated.IP, maxServerIPLen)
+			updated.Name = clampColumnUTF8(updated.Name, maxServerNameLen)
 			authJSON, err := encodeAuthorityHealthJSON(updated.Authority)
 			if err != nil {
 				return err
@@ -288,6 +305,7 @@ func (FleetStore) ApplyNetworkPoll(
 			}
 
 			if exPtr == nil {
+				updated.PollManaged = true
 				protocolsJSON := "[]"
 				if len(updated.Protocols) > 0 {
 					rawP, err := json.Marshal(updated.Protocols)
@@ -320,6 +338,7 @@ func (FleetStore) ApplyNetworkPoll(
 					"pub_key_fingerprint":   updated.PubKeyFingerprint,
 					"authority_health_json": authJSON,
 					"stream_frozen":         updated.StreamFrozen,
+					"poll_managed":          true,
 					"telemetry_updated_at":  telemetryUpdatedAt,
 					"created_at":            nowUTC,
 					"updated_at":            nowUTC,
@@ -327,6 +346,7 @@ func (FleetStore) ApplyNetworkPoll(
 					return mapDBError(err)
 				}
 			} else {
+				updated.PollManaged = exPtr.PollManaged
 				if _, err := db.Exec(txCtx, `
 					update servers
 					set ip = ?,
@@ -367,6 +387,30 @@ func (FleetStore) ApplyNetworkPoll(
 			}
 		}
 
+		if poll.HasConfiguredPeers {
+			configured := make(map[string]struct{}, len(poll.ConfiguredAuthorityIDs))
+			for _, id := range poll.ConfiguredAuthorityIDs {
+				if id != "" {
+					configured[id] = struct{}{}
+				}
+			}
+			for id, node := range byID {
+				if !node.PollManaged {
+					continue
+				}
+				if _, ok := configured[id]; ok {
+					continue
+				}
+				if _, err := db.Exec(txCtx,
+					"delete from servers where network_id = ? and server_id = ? and poll_managed = ?",
+					networkID, id, true,
+				); err != nil {
+					return mapDBError(err)
+				}
+				delete(byID, id)
+			}
+		}
+
 		nextList := make([]fleet.ServerNode, 0, len(byID))
 		for _, n := range byID {
 			nextList = append(nextList, n)
@@ -378,6 +422,22 @@ func (FleetStore) ApplyNetworkPoll(
 		return fleet.PollTransitionResult{}, err
 	}
 	return out, nil
+}
+
+func clampColumnUTF8(s string, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := 0
+	for i, r := range s {
+		rLen := utf8.RuneLen(r)
+		if i+rLen > maxBytes {
+			break
+		}
+		end = i + rLen
+	}
+	return s[:end]
 }
 
 // SweepStaleServers marks persisted servers whose last_contact_at has exceeded

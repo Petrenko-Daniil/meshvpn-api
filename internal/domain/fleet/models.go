@@ -8,11 +8,14 @@ import (
 	"meshvpn.local/admin-api/internal/domain/authz"
 )
 
-// Default freshness and liveness thresholds.
+// Default freshness, liveness, and polling thresholds.
 const (
-	DefaultStaleAfter   = 90 * time.Second
-	DefaultDownAfter    = 5 * time.Minute
-	DefaultDownFailures = 3
+	DefaultStaleAfter         = 90 * time.Second
+	DefaultDownAfter          = 5 * time.Minute
+	DefaultDownFailures       = 3
+	DefaultNetworkPollTimeout = 10 * time.Second
+	DefaultPollAllBudget      = 20 * time.Second
+	DefaultPollConcurrency    = 4
 )
 
 // Freshness describes a node's reporting and liveness state.
@@ -154,9 +157,10 @@ type ServerNode struct {
 	Reports           *ServerReports   `json:"reports"`
 	Authority         *AuthorityHealth `json:"authority"`
 
-	// Internal failure tracking persisted in store and omitted from JSON.
+	// Internal failure and ownership tracking persisted in store and omitted from JSON.
 	ConsecutiveFailures int    `json:"-"`
 	FirstFailureAt      *int64 `json:"-"`
+	PollManaged         bool   `json:"-"`
 }
 
 // ServerListResponse matches GET /networks/{networkId}/servers.
@@ -250,9 +254,14 @@ type NodeReport struct {
 }
 
 // NetworkPollResult holds node observations gathered during one network poll.
+// When HasConfiguredPeers is true, ConfiguredAuthorityIDs lists the pinned
+// authority IDs currently configured for the network so removed poll-managed
+// rows can be pruned without affecting operator- or projection-owned rows.
 type NetworkPollResult struct {
-	NetworkID string
-	Reports   []NodeReport
+	NetworkID              string
+	Reports                []NodeReport
+	ConfiguredAuthorityIDs []string
+	HasConfiguredPeers     bool
 }
 
 // FreshnessPolicy configures staleness and confirmed-down transition thresholds.
