@@ -163,50 +163,70 @@ func (s *Submitter) signReserveAndSubmit(
 
 	netID := s.signer.NetworkID()
 	netHex := hex.EncodeToString(netID[:])
-	st, err := s.store.GetSigner(ctx, netHex)
-	if err != nil {
-		return nil, oplog.Hash{}, err
-	}
-	if st.PendingOp != nil {
-		// A previous submit left its slot reserved (transport error, timeout,
-		// or restart). Resend those exact persisted bytes first; only once that
-		// op has a definitive outcome may a new op take the slot. If the
-		// resend is still ambiguous, nothing new is signed or sent.
-		if err := s.resolvePendingLocked(ctx, netID, netHex, *st.PendingOp); err != nil {
-			return nil, oplog.Hash{}, fmt.Errorf("%w: %w", ErrPendingOpExists, err)
-		}
-		st, err = s.store.GetSigner(ctx, netHex)
+
+	const maxReserveAttempts = 16
+	for attempt := range maxReserveAttempts {
+		st, err := s.store.GetSigner(ctx, netHex)
 		if err != nil {
 			return nil, oplog.Hash{}, err
 		}
 		if st.PendingOp != nil {
-			return nil, oplog.Hash{}, ErrPendingOpExists
+			// A previous submit left its slot reserved (transport error, timeout,
+			// or restart). Resend those exact persisted bytes first; only once that
+			// op has a definitive outcome may a new op take the slot. If the
+			// resend is still ambiguous, nothing new is signed or sent.
+			if err := s.resolvePendingLocked(ctx, netID, netHex, *st.PendingOp); err != nil {
+				return nil, oplog.Hash{}, fmt.Errorf("%w: %w", ErrPendingOpExists, err)
+			}
+			st, err = s.store.GetSigner(ctx, netHex)
+			if err != nil {
+				return nil, oplog.Hash{}, err
+			}
+			if st.PendingOp != nil {
+				return nil, oplog.Hash{}, ErrPendingOpExists
+			}
+		}
+		if st.Incarnation != s.signer.Incarnation() {
+			return nil, oplog.Hash{}, ErrChainConflict
+		}
+		prev, err := parseChainHead(st.LastSeq, st.PrevOpHash)
+		if err != nil {
+			return nil, oplog.Hash{}, err
+		}
+
+		op, h, raw, err := signFn(st.LastSeq, prev)
+		if err != nil {
+			return nil, oplog.Hash{}, err
+		}
+
+		pending := PendingOp{
+			Incarnation: st.Incarnation,
+			Seq:         op.Seq,
+			OpHash:      hex.EncodeToString(h[:]),
+			Op:          bytes.Clone(raw),
+			CreatedAt:   s.clock.NowUTC(ctx),
+		}
+		err = s.store.ReservePendingOp(ctx, netHex, st.Incarnation, st.LastSeq, pending)
+		if err == nil {
+			return s.submitAndReconcile(ctx, netID, netHex, pending)
+		}
+		if (!errors.Is(err, ErrPendingOpExists) && !errors.Is(err, ErrChainConflict)) || attempt+1 >= maxReserveAttempts {
+			return nil, oplog.Hash{}, err
+		}
+		// Another instance sharing SignerStore may have reserved or committed an op
+		// between GetSigner and ReservePendingOp; re-read to verify progress.
+		cur, gErr := s.store.GetSigner(ctx, netHex)
+		if gErr != nil {
+			return nil, oplog.Hash{}, err
+		}
+		if cur.Incarnation != s.signer.Incarnation() {
+			return nil, oplog.Hash{}, ErrChainConflict
+		}
+		if cur.LastSeq == st.LastSeq && cur.PendingOp == nil {
+			return nil, oplog.Hash{}, err
 		}
 	}
-	if st.Incarnation != s.signer.Incarnation() {
-		return nil, oplog.Hash{}, ErrChainConflict
-	}
-	prev, err := parseChainHead(st.LastSeq, st.PrevOpHash)
-	if err != nil {
-		return nil, oplog.Hash{}, err
-	}
-
-	op, h, raw, err := signFn(st.LastSeq, prev)
-	if err != nil {
-		return nil, oplog.Hash{}, err
-	}
-
-	pending := PendingOp{
-		Incarnation: st.Incarnation,
-		Seq:         op.Seq,
-		OpHash:      hex.EncodeToString(h[:]),
-		Op:          bytes.Clone(raw),
-		CreatedAt:   s.clock.NowUTC(ctx),
-	}
-	if err := s.store.ReservePendingOp(ctx, netHex, st.Incarnation, st.LastSeq, pending); err != nil {
-		return nil, oplog.Hash{}, err
-	}
-	return s.submitAndReconcile(ctx, netID, netHex, pending)
+	return nil, oplog.Hash{}, ErrChainConflict
 }
 
 // resolvePendingLocked resends pending bytes and reconciles the reservation.
@@ -250,6 +270,11 @@ func (s *Submitter) submitAndReconcile(ctx context.Context, netID [32]byte, netH
 			return nil, h, fmt.Errorf("%w: response op_hash mismatch", ErrAmbiguousSubmit)
 		}
 		if err := s.store.CommitPendingOp(ctx, netHex, pending.Incarnation, pending.Seq, pending.OpHash, now); err != nil {
+			if errors.Is(err, ErrChainConflict) {
+				if cur, gErr := s.store.GetSigner(ctx, netHex); gErr == nil && isPendingOpCommitted(cur, pending) {
+					return resp, h, nil
+				}
+			}
 			// The authority already accepted/stored the op; keep PendingOp so a
 			// subsequent RetryPending receives SubmitDuplicate and commits cleanly.
 			return resp, h, err
@@ -257,12 +282,39 @@ func (s *Submitter) submitAndReconcile(ctx context.Context, netID [32]byte, netH
 		return resp, h, nil
 	case sync.SubmitRejected:
 		if err := s.store.ClearPendingOp(ctx, netHex, pending.Incarnation, pending.Seq, pending.OpHash, now); err != nil {
+			if errors.Is(err, ErrChainConflict) {
+				if cur, gErr := s.store.GetSigner(ctx, netHex); gErr == nil && isPendingOpCleared(cur, pending) {
+					return resp, h, nil
+				}
+			}
 			return resp, h, err
 		}
 		return resp, h, nil
 	default:
 		return nil, h, fmt.Errorf("%w: unexpected submit status %d", ErrAmbiguousSubmit, resp.Status)
 	}
+}
+
+func isPendingOpCommitted(st SignerState, pending PendingOp) bool {
+	if st.Incarnation != pending.Incarnation {
+		return false
+	}
+	if st.PendingOp != nil && st.PendingOp.Incarnation == pending.Incarnation && st.PendingOp.Seq <= pending.Seq {
+		return false
+	}
+	if st.LastSeq == pending.Seq {
+		return st.PrevOpHash == pending.OpHash
+	}
+	return st.LastSeq > pending.Seq
+}
+
+func isPendingOpCleared(st SignerState, pending PendingOp) bool {
+	if st.Incarnation != pending.Incarnation || st.PendingOp == nil {
+		return true
+	}
+	return st.PendingOp.Incarnation != pending.Incarnation ||
+		st.PendingOp.Seq != pending.Seq ||
+		st.PendingOp.OpHash != pending.OpHash
 }
 
 func parseChainHead(lastSeq uint64, prevHex string) (oplog.Hash, error) {
