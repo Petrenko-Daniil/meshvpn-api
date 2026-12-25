@@ -1522,3 +1522,44 @@ func TestSubmitterAmbiguousReserveAndCommittedBeforeClear(t *testing.T) {
 		}
 	})
 }
+
+// committingSignerStore lets another instance commit the op before the failed
+// reservation write is reported.
+type committingSignerStore struct{ *memSignerStore }
+
+func (c committingSignerStore) ReservePendingOp(ctx context.Context, networkID string, incarnation, lastSeq uint64, pending controlplane.PendingOp) error {
+	if err := c.memSignerStore.ReservePendingOp(ctx, networkID, incarnation, lastSeq, pending); err != nil {
+		return err
+	}
+	if err := c.CommitPendingOp(ctx, networkID, incarnation, pending.Seq, pending.OpHash, pending.CreatedAt); err != nil {
+		return err
+	}
+	return errors.New("connection lost")
+}
+
+func TestSubmitterReserveErrorAfterForeignCommitStaysAmbiguous(t *testing.T) {
+	_, _, netID, head, chainState, _, adminKey, now := newUsersChainFixture(t)
+	del, err := signing.NewDelegatedSigner(chainState, netID, head, adminKey, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kid := del.KeyID()
+	store := committingSignerStore{newMemSignerStore(controlplane.SignerState{
+		NetworkID: hex.EncodeToString(netID[:]), KeyID: hex.EncodeToString(kid[:]), KeyRole: "admin", Incarnation: 1,
+	})}
+	signer, err := controlplane.NewSigner(del, 0, oplog.Hash{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := controlplane.NewSubmitter(signer, store, &fakeAuthorityClient{}, fixedDomainClock{t: time.Unix(1_700_000_000, 0).UTC()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "alice"
+	_, h, err := sub.SubmitUserPut(context.Background(), controlplane.UserPut{
+		UserID: bytes.Repeat([]byte{0x01}, 16), DisplayName: &name, Status: controlplane.UserStatusActive, Time: now.Uint64() + 1,
+	})
+	if !errors.Is(err, controlplane.ErrAmbiguousSubmit) || h == (oplog.Hash{}) {
+		t.Fatalf("got hash=%x err=%v, want non-zero hash and ErrAmbiguousSubmit", h, err)
+	}
+}

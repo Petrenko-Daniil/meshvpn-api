@@ -306,7 +306,7 @@ func (s *Submitter) signReserveAndSubmit(
 			// The write may have persisted even though it reported an error. A
 			// non-zero hash tells the caller that this op can still be delivered.
 			cur, gErr := s.store.GetSigner(context.WithoutCancel(ctx), netHex)
-			if gErr != nil || (cur.PendingOp != nil && cur.PendingOp.OpHash == pending.OpHash) {
+			if gErr != nil || s.pendingOpFate(context.WithoutCancel(ctx), netID, cur, pending, h) != opNotCommitted {
 				return nil, h, fmt.Errorf("%w: %w", ErrAmbiguousSubmit, err)
 			}
 			return nil, oplog.Hash{}, err
@@ -439,27 +439,22 @@ func (s *Submitter) pendingOpFate(ctx context.Context, netID [32]byte, st Signer
 		}
 		return opNotCommitted // another op took this sequence number
 	}
-	found, known := s.authorityHasOp(ctx, netID, h)
-	switch {
-	case !known:
-		return opFateUnknown
-	case found:
+	// Absence on one peer proves nothing: it may lag behind.
+	if s.authorityHasOp(ctx, netID, h) {
 		return opCommitted
-	default:
-		return opNotCommitted
 	}
+	return opFateUnknown
 }
 
-// authorityHasOp asks the authority for h. known is false when the question
-// could not be answered.
-func (s *Submitter) authorityHasOp(ctx context.Context, netID [32]byte, h oplog.Hash) (found, known bool) {
+// authorityHasOp reports whether the answering authority holds h.
+func (s *Submitter) authorityHasOp(ctx context.Context, netID [32]byte, h oplog.Hash) bool {
 	resp, err := s.client.SyncOps(ctx, &sync.SyncOpsRequest{
 		Version:   sync.ProtocolVersion,
 		NetworkID: bytes.Clone(netID[:]),
 		OpIDs:     [][]byte{bytes.Clone(h[:])},
 	})
 	if err != nil || resp == nil {
-		return false, false
+		return false
 	}
 	for _, raw := range resp.Ops {
 		op, decErr := oplog.Decode(raw)
@@ -467,10 +462,10 @@ func (s *Submitter) authorityHasOp(ctx context.Context, netID [32]byte, h oplog.
 			continue
 		}
 		if got, hashErr := op.Hash(); hashErr == nil && got == h {
-			return true, true
+			return true
 		}
 	}
-	return false, len(resp.MissingIDs) > 0
+	return false
 }
 
 func parseChainHead(lastSeq uint64, prevHex string) (oplog.Hash, error) {
