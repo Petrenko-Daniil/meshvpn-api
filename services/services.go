@@ -66,7 +66,6 @@ func New(env *config.Env, app *laravel.App) Services {
 	)
 
 	signerResolver := signerresolver.New(env.String(signerresolver.EnvMasterKey, ""), dbstore.SignerStore{}, clk)
-	fleetSvc := fleet.NewService(dbstore.FleetStore{}, policy)
 	seatsSvc := seats.NewService(dbstore.SeatsStore{}, authStore, signerResolver.Resolve, policy, clk)
 	usersSvc := users.NewService(dbstore.UsersStore{}, authStore, signerResolver.ResolveUsers, policy, clk, nil)
 	usersSvc.SetNetworkLister(dbstore.SignerStore{}.ListNetworkIDs)
@@ -78,6 +77,40 @@ func New(env *config.Env, app *laravel.App) Services {
 		publisher.Direct = broadcaster.NewPrefixedReverb(
 			cfg.Broadcasting.Connections["reverb"], env.String(httpx.PathPrefixEnv, ""), cfg.Reverb.Path)
 	}
+
+	staleAfter := fleet.DefaultStaleAfter
+	if raw := env.String("FLEET_STALE_AFTER", ""); raw != "" {
+		if parsed, err := time.ParseDuration(raw); err == nil && parsed > 0 {
+			staleAfter = parsed
+		}
+	}
+	downAfter := fleet.DefaultDownAfter
+	if raw := env.String("FLEET_DOWN_AFTER", ""); raw != "" {
+		if parsed, err := time.ParseDuration(raw); err == nil {
+			if parsed == 0 {
+				downAfter = -1
+			} else if parsed > 0 {
+				downAfter = parsed
+			}
+		}
+	}
+	downFailures := env.Int("FLEET_DOWN_FAILURES", fleet.DefaultDownFailures)
+	if downFailures <= 0 {
+		downFailures = fleet.DefaultDownFailures
+	}
+
+	fleetSvc := fleet.NewService(dbstore.FleetStore{}, policy)
+	fleetSvc.Configure(fleet.Options{
+		Clock:         clk,
+		ReportSource:  signerresolver.NewHealthSource(signerResolver, clk),
+		Realtime:      publisher,
+		NetworkLister: dbstore.SignerStore{}.ListNetworkIDs,
+		Policy: fleet.FreshnessPolicy{
+			StaleAfter:   staleAfter,
+			DownAfter:    downAfter,
+			DownFailures: downFailures,
+		},
+	})
 
 	return Services{
 		Policy:   policy,

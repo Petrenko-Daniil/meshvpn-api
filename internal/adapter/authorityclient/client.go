@@ -22,24 +22,30 @@ import (
 	"io"
 	"math/big"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	gosync "sync"
 	"time"
 
 	"meshvpn.local/admin-api/internal/domain/controlplane"
+	"meshvpn.local/core/authurl"
 	"meshvpn.local/core/creds"
 	meshcrypto "meshvpn.local/core/crypto"
 	"meshvpn.local/core/sync"
 )
 
 const (
-	cborMediaType           = "application/cbor"
-	defaultRequestTimeout   = 15 * time.Second
-	defaultSyncOpsTimeout   = 30 * time.Second
-	maxSubmitOpResponseSize = 64 << 10
+	cborMediaType            = "application/cbor"
+	defaultRequestTimeout    = 15 * time.Second
+	defaultSyncOpsTimeout    = 30 * time.Second
+	defaultHandshakeTimeout  = 10 * time.Second
+	defaultIdleConnTimeout   = 90 * time.Second
+	maxSubmitOpResponseSize  = 64 << 10
+	maxHealthResponseSize    = 64 << 10
 )
 
 var (
@@ -61,6 +67,8 @@ var (
 	ErrUnexpectedContentType = errors.New("authorityclient: expected application/cbor response")
 	// ErrWrongNetwork indicates the authority returned a response for a different network.
 	ErrWrongNetwork = errors.New("authorityclient: response network_id mismatch")
+	// ErrUnauthenticatedHealth indicates GET /v1/health omitted mTLS metadata fields.
+	ErrUnauthenticatedHealth = errors.New("authorityclient: health response omitted authenticated metadata")
 )
 
 // Peer configures one pinned authority endpoint.
@@ -78,17 +86,32 @@ type Config struct {
 	RequestTimeout time.Duration
 	SyncOpsTimeout time.Duration
 	Now            func() time.Time
+	NowContext     func(context.Context) time.Time
 	Rand           io.Reader
 }
 
 type pinnedPeer struct {
-	baseURL    string
-	hasNodeID  bool
-	nodeID     [32]byte
-	hasSignKey bool
-	signKey    [32]byte
-	priority   int
-	httpClient *http.Client
+	baseURL       string
+	redactedURL   string
+	host          string
+	derivedNodeID string
+	hasNodeID     bool
+	nodeID        [32]byte
+	hasSignKey    bool
+	signKey       [32]byte
+	priority      int
+	httpClient    *http.Client
+}
+
+// PeerHealth holds the result of GET /v1/health against a single pinned peer.
+type PeerHealth struct {
+	URL         string
+	Host        string
+	AuthorityID string
+	Priority    int
+	ObservedAt  time.Time
+	Response    *sync.HealthResponse
+	Err         error
 }
 
 // Client calls authority control-plane endpoints over TLS 1.3 mTLS with
@@ -97,6 +120,9 @@ type Client struct {
 	peers          []pinnedPeer
 	requestTimeout time.Duration
 	syncOpsTimeout time.Duration
+	now            func() time.Time
+	nowContext     func(context.Context) time.Time
+	certNotAfter   time.Time
 }
 
 var _ controlplane.AuthorityClient = (*Client)(nil)
@@ -117,10 +143,13 @@ func New(cfg Config) (*Client, error) {
 		rng = rand.Reader
 	}
 	nowFn := cfg.Now
+	if nowFn == nil && cfg.NowContext != nil {
+		nowFn = func() time.Time { return cfg.NowContext(context.Background()) }
+	}
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	cert, err := buildEd25519LeafCert(seed, rng, nowFn().UTC())
+	cert, certNotAfter, err := buildEd25519LeafCert(seed, rng, nowFn().UTC())
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +165,7 @@ func New(cfg Config) (*Client, error) {
 
 	peers := make([]pinnedPeer, 0, len(cfg.Peers))
 	for i, raw := range cfg.Peers {
-		pp, err := compilePeer(raw, cert)
+		pp, err := compilePeer(raw, cert, reqTimeout, opsTimeout)
 		if err != nil {
 			return nil, fmt.Errorf("peer[%d]: %w", i, err)
 		}
@@ -156,7 +185,30 @@ func New(cfg Config) (*Client, error) {
 		peers:          peers,
 		requestTimeout: reqTimeout,
 		syncOpsTimeout: opsTimeout,
+		now:            nowFn,
+		nowContext:     cfg.NowContext,
+		certNotAfter:   certNotAfter,
 	}, nil
+}
+
+// CertNotAfter returns the UTC expiration timestamp of the client's self-signed mTLS leaf certificate.
+func (c *Client) CertNotAfter() time.Time {
+	if c == nil {
+		return time.Time{}
+	}
+	return c.certNotAfter
+}
+
+func (c *Client) nowUTC(ctx context.Context) time.Time {
+	if c != nil {
+		if c.nowContext != nil {
+			return c.nowContext(ctx).UTC()
+		}
+		if c.now != nil {
+			return c.now().UTC()
+		}
+	}
+	return time.Now().UTC()
 }
 
 // Close closes idle connections across all peer transports.
@@ -294,6 +346,107 @@ func (c *Client) SyncOps(ctx context.Context, req *sync.SyncOpsRequest) (*sync.S
 	return out, nil
 }
 
+// Health calls GET /v1/health with failover across pinned peers.
+// When expectedNetworkID is 32 bytes, it rejects responses from another network.
+func (c *Client) Health(ctx context.Context, expectedNetworkID []byte) (*sync.HealthResponse, error) {
+	if len(expectedNetworkID) != 0 && len(expectedNetworkID) != 32 {
+		return nil, sync.ErrBadLength
+	}
+	var out *sync.HealthResponse
+	err := c.callMethodWithFailover(ctx, http.MethodGet, sync.PathHealth, nil, maxHealthResponseSize, c.requestTimeout, func(peer pinnedPeer, status int, body []byte, _ bool) error {
+		resp, err := decodeAndVerifyHealth(peer, status, body, expectedNetworkID)
+		if err != nil {
+			return err
+		}
+		out = resp
+		return nil
+	}, nil)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// HealthAll queries GET /v1/health on every configured pinned peer over TLS 1.3 mTLS
+// and returns one PeerHealth per peer in configured priority order.
+// AuthorityID always comes from the configured pin (never from the unsigned response),
+// and ObservedAt is recorded when that peer's response/error completes.
+func (c *Client) HealthAll(ctx context.Context, expectedNetworkID []byte) []PeerHealth {
+	if len(expectedNetworkID) != 0 && len(expectedNetworkID) != 32 {
+		observedAt := c.nowUTC(ctx)
+		out := make([]PeerHealth, len(c.peers))
+		for i, peer := range c.peers {
+			out[i] = PeerHealth{
+				URL:         peer.redactedURL,
+				Host:        peer.host,
+				AuthorityID: peer.derivedNodeID,
+				Priority:    peer.priority,
+				ObservedAt:  observedAt,
+				Err:         sync.ErrBadLength,
+			}
+		}
+		return out
+	}
+
+	out := make([]PeerHealth, len(c.peers))
+	var wg gosync.WaitGroup
+	for i, peer := range c.peers {
+		wg.Go(func() {
+			res := PeerHealth{
+				URL:         peer.redactedURL,
+				Host:        peer.host,
+				AuthorityID: peer.derivedNodeID,
+				Priority:    peer.priority,
+			}
+			status, body, retryAfter, err := doCBOR(ctx, peer, http.MethodGet, sync.PathHealth, nil, maxHealthResponseSize, c.requestTimeout)
+			res.ObservedAt = c.nowUTC(ctx)
+			if err != nil {
+				res.Err = err
+				out[i] = res
+				return
+			}
+			if status != sync.HTTPStatusOK {
+				res.Err = decodeErrorResponse(status, body, retryAfter)
+				out[i] = res
+				return
+			}
+			resp, err := decodeAndVerifyHealth(peer, status, body, expectedNetworkID)
+			if err != nil {
+				res.Err = err
+				out[i] = res
+				return
+			}
+			res.Response = resp
+			out[i] = res
+		})
+	}
+	wg.Wait()
+	return out
+}
+
+func decodeAndVerifyHealth(peer pinnedPeer, status int, body, expectedNetworkID []byte) (*sync.HealthResponse, error) {
+	if status != sync.HTTPStatusOK {
+		return nil, decodeErrorResponse(status, body, 0)
+	}
+	resp, err := sync.DecodeHealthResponse(body)
+	if err != nil {
+		return nil, err
+	}
+	if len(resp.NetworkID) != 32 || len(resp.AuthorityID) != 32 {
+		return nil, ErrUnauthenticatedHealth
+	}
+	if len(resp.ChainHead) != 32 || len(resp.OpsDigest) != 32 {
+		return nil, fmt.Errorf("%w: health chain_head and ops_digest must be 32 bytes", sync.ErrBadLength)
+	}
+	if len(expectedNetworkID) == 32 && !bytes.Equal(resp.NetworkID, expectedNetworkID) {
+		return nil, ErrWrongNetwork
+	}
+	if peer.hasNodeID && subtle.ConstantTimeCompare(resp.AuthorityID, peer.nodeID[:]) != 1 {
+		return nil, fmt.Errorf("%w: health authority_id mismatch", ErrPinMismatch)
+	}
+	return resp, nil
+}
+
 func (c *Client) callWithFailover(
 	ctx context.Context,
 	path string,
@@ -301,6 +454,21 @@ func (c *Client) callWithFailover(
 	maxRespBytes int,
 	timeout time.Duration,
 	handle func(status int, body []byte, priorAmbiguous bool) error,
+	maybeSent *bool,
+) error {
+	return c.callMethodWithFailover(ctx, http.MethodPost, path, payload, maxRespBytes, timeout, func(_ pinnedPeer, status int, body []byte, priorAmbiguous bool) error {
+		return handle(status, body, priorAmbiguous)
+	}, maybeSent)
+}
+
+func (c *Client) callMethodWithFailover(
+	ctx context.Context,
+	method string,
+	path string,
+	payload []byte,
+	maxRespBytes int,
+	timeout time.Duration,
+	handle func(peer pinnedPeer, status int, body []byte, priorAmbiguous bool) error,
 	maybeSent *bool,
 ) error {
 	var errs []error
@@ -312,7 +480,7 @@ func (c *Client) callWithFailover(
 			}
 			return err
 		}
-		status, body, retryAfter, err := postCBOR(ctx, peer, path, payload, maxRespBytes, timeout)
+		status, body, retryAfter, err := doCBOR(ctx, peer, method, path, payload, maxRespBytes, timeout)
 		if err != nil {
 			if !errors.Is(err, ErrPinMismatch) {
 				priorAmbiguous = true
@@ -323,7 +491,7 @@ func (c *Client) callWithFailover(
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			errs = append(errs, fmt.Errorf("%s: %w", peer.baseURL, err))
+			errs = append(errs, fmt.Errorf("%s: %w", peer.redactedURL, err))
 			continue
 		}
 		if isRetryableStatus(status) {
@@ -331,10 +499,10 @@ func (c *Client) callWithFailover(
 			if maybeSent != nil {
 				*maybeSent = true
 			}
-			errs = append(errs, fmt.Errorf("%s: %w", peer.baseURL, decodeErrorResponse(status, body, retryAfter)))
+			errs = append(errs, fmt.Errorf("%s: %w", peer.redactedURL, decodeErrorResponse(status, body, retryAfter)))
 			continue
 		}
-		if err := handle(status, body, priorAmbiguous); err != nil {
+		if err := handle(peer, status, body, priorAmbiguous); err != nil {
 			return err
 		}
 		return nil
@@ -346,9 +514,10 @@ func isRetryableStatus(status int) bool {
 	return status == http.StatusTooManyRequests || status >= 500
 }
 
-func postCBOR(
+func doCBOR(
 	ctx context.Context,
 	peer pinnedPeer,
+	method string,
 	path string,
 	payload []byte,
 	maxRespBytes int,
@@ -357,16 +526,22 @@ func postCBOR(
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, peer.baseURL+path, bytes.NewReader(payload))
-	if err != nil {
-		return 0, nil, 0, err
+	var bodyReader io.Reader
+	if payload != nil {
+		bodyReader = bytes.NewReader(payload)
 	}
-	req.Header.Set("Content-Type", cborMediaType)
+	req, err := http.NewRequestWithContext(reqCtx, method, peer.baseURL+path, bodyReader)
+	if err != nil {
+		return 0, nil, 0, redactURLError(err)
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", cborMediaType)
+	}
 	req.Header.Set("Accept", cborMediaType)
 
 	resp, err := peer.httpClient.Do(req)
 	if err != nil {
-		return 0, nil, 0, err
+		return 0, nil, 0, redactURLError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -393,6 +568,18 @@ func postCBOR(
 	return resp.StatusCode, body, retryAfter, nil
 }
 
+func redactURLError(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return &url.Error{
+			Op:  ue.Op,
+			URL: authurl.Redact(ue.URL),
+			Err: ue.Err,
+		}
+	}
+	return err
+}
+
 func decodeErrorResponse(status int, body []byte, retryAfter int) error {
 	if er, err := sync.DecodeErrorResponse(body); err == nil {
 		detail := er.Detail
@@ -414,7 +601,7 @@ func decodeErrorResponse(status int, body []byte, retryAfter int) error {
 	}
 }
 
-func compilePeer(raw Peer, clientCert tls.Certificate) (pinnedPeer, error) {
+func compilePeer(raw Peer, clientCert tls.Certificate, reqTimeout, opsTimeout time.Duration) (pinnedPeer, error) {
 	u, err := url.Parse(strings.TrimSpace(raw.URL))
 	if err != nil || u.Host == "" {
 		return pinnedPeer{}, fmt.Errorf("%w: invalid authority peer URL", ErrInsecureScheme)
@@ -428,13 +615,19 @@ func compilePeer(raw Peer, clientCert tls.Certificate) (pinnedPeer, error) {
 	if u.RawQuery != "" || u.Fragment != "" {
 		return pinnedPeer{}, fmt.Errorf("%w: authority peer URL must not include query or fragment", ErrInsecureScheme)
 	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return pinnedPeer{}, fmt.Errorf("%w: authority peer URL must include host", ErrInsecureScheme)
+	}
 	if raw.NodeID == "" && raw.SignKey == "" {
 		return pinnedPeer{}, ErrMissingPin
 	}
 
 	pp := pinnedPeer{
-		baseURL:  strings.TrimRight(u.String(), "/"),
-		priority: raw.Priority,
+		baseURL:     strings.TrimRight(u.String(), "/"),
+		redactedURL: authurl.Redact(u.String()),
+		host:        host,
+		priority:    raw.Priority,
 	}
 	if raw.SignKey != "" {
 		b, err := decodePin32(raw.SignKey)
@@ -451,10 +644,29 @@ func compilePeer(raw Peer, clientCert tls.Certificate) (pinnedPeer, error) {
 		}
 		pp.hasNodeID = true
 		pp.nodeID = b
+		pp.derivedNodeID = hex.EncodeToString(b[:])
+	} else if pp.hasSignKey {
+		nid, err := creds.NodeID(pp.signKey[:])
+		if err != nil {
+			return pinnedPeer{}, fmt.Errorf("%w: sign_key node_id: %w", ErrInvalidPin, err)
+		}
+		pp.derivedNodeID = hex.EncodeToString(nid)
 	}
 
+	tlsTimeout := min(reqTimeout, defaultHandshakeTimeout)
+	respHeaderTimeout := max(reqTimeout, opsTimeout)
 	pinCopy := pp
 	tr := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   tlsTimeout,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   tlsTimeout,
+		ResponseHeaderTimeout: respHeaderTimeout,
+		IdleConnTimeout:       defaultIdleConnTimeout,
+		ExpectContinueTimeout: 1 * time.Second,
+		MaxIdleConns:          10,
+		MaxIdleConnsPerHost:   4,
 		TLSClientConfig: &tls.Config{
 			MinVersion:         tls.VersionTLS13,
 			MaxVersion:         tls.VersionTLS13,
@@ -517,32 +729,33 @@ func decodePin32(s string) ([32]byte, error) {
 	return out, nil
 }
 
-func buildEd25519LeafCert(seed []byte, rng io.Reader, now time.Time) (tls.Certificate, error) {
+func buildEd25519LeafCert(seed []byte, rng io.Reader, now time.Time) (tls.Certificate, time.Time, error) {
 	stdPriv := ed25519.NewKeyFromSeed(seed)
 	var serialBuf [16]byte
 	if _, err := io.ReadFull(rng, serialBuf[:]); err != nil {
 		clear(stdPriv)
-		return tls.Certificate{}, fmt.Errorf("authorityclient: cert serial: %w", err)
+		return tls.Certificate{}, time.Time{}, fmt.Errorf("authorityclient: cert serial: %w", err)
 	}
 	serialBuf[0] &= 0x7f
 	if serialBuf[0] == 0 {
 		serialBuf[0] = 1
 	}
+	notAfter := now.Add(365 * 24 * time.Hour)
 	tmpl := &x509.Certificate{
 		SerialNumber: new(big.Int).SetBytes(serialBuf[:]),
 		Subject:      pkix.Name{CommonName: "meshvpn-admin"},
 		NotBefore:    now.Add(-1 * time.Hour),
-		NotAfter:     now.Add(365 * 24 * time.Hour),
+		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}
 	der, err := x509.CreateCertificate(rng, tmpl, tmpl, stdPriv.Public(), stdPriv)
 	if err != nil {
 		clear(stdPriv)
-		return tls.Certificate{}, fmt.Errorf("authorityclient: self-signed cert: %w", err)
+		return tls.Certificate{}, time.Time{}, fmt.Errorf("authorityclient: self-signed cert: %w", err)
 	}
 	return tls.Certificate{
 		Certificate: [][]byte{der},
 		PrivateKey:  stdPriv,
-	}, nil
+	}, notAfter, nil
 }

@@ -41,6 +41,8 @@ const (
 	resLeaseScope    = "res:lease"
 	usersCreateScope = "users:create"
 	usersWriteScope  = "users:write"
+
+	certRenewMargin = 24 * time.Hour
 )
 
 var (
@@ -205,27 +207,33 @@ func ValidateDelegatedSigner(
 	return del, nil
 }
 
+type cachedClientEntry struct {
+	keyID        string
+	keyRole      string
+	incarnation  uint64
+	peersDigest  [32]byte
+	trustHead    chain.Hash
+	notAfter     uint64
+	certNotAfter time.Time
+	client       *authorityclient.Client
+}
+
 type cachedSubmitter struct {
-	keyID       string
-	keyRole     string
-	incarnation uint64
-	peersDigest [32]byte
-	trustHead   chain.Hash
-	notAfter    uint64
-	client      *authorityclient.Client
-	submitter   *controlplane.Submitter
+	cachedClientEntry
+	submitter *controlplane.Submitter
 }
 
 // Resolver lazily loads, verifies, and caches per-network delegated res:lease
-// Submitters from persisted network_signers rows.
+// Submitters and pinned authority health clients from persisted network_signers rows.
 type Resolver struct {
 	masterKey    []byte
 	masterKeyErr error
 	store        controlplane.SignerStore
 	clock        domain.Clock
 
-	mu    gosync.Mutex
-	cache map[string]*cachedSubmitter
+	mu          gosync.Mutex
+	cache       map[string]*cachedSubmitter
+	healthCache map[string]*cachedClientEntry
 }
 
 // New creates a Resolver from the raw SIGNER_MASTER_KEY value. If raw is empty
@@ -242,6 +250,7 @@ func New(rawMasterKey string, store controlplane.SignerStore, clock domain.Clock
 		store:        store,
 		clock:        clock,
 		cache:        make(map[string]*cachedSubmitter),
+		healthCache:  make(map[string]*cachedClientEntry),
 	}
 }
 
@@ -253,6 +262,10 @@ func (r *Resolver) Close() {
 	for k, entry := range r.cache {
 		entry.client.Close()
 		delete(r.cache, k)
+	}
+	for k, entry := range r.healthCache {
+		entry.client.Close()
+		delete(r.healthCache, k)
 	}
 	clear(r.masterKey)
 	r.masterKey = nil
@@ -299,6 +312,20 @@ func (r *Resolver) evict(networkID string, target *cachedSubmitter) {
 	r.mu.Unlock()
 }
 
+func (r *Resolver) evictHealth(networkID string, target *cachedClientEntry) {
+	if target == nil {
+		return
+	}
+	r.mu.Lock()
+	if cur, ok := r.healthCache[networkID]; ok && cur == target {
+		delete(r.healthCache, networkID)
+		r.mu.Unlock()
+		target.client.Close()
+		return
+	}
+	r.mu.Unlock()
+}
+
 func isKeyExpired(notAfter uint64, now time.Time) bool {
 	if notAfter == 0 {
 		return false
@@ -308,6 +335,21 @@ func isKeyExpired(notAfter uint64, now time.Time) bool {
 		return true
 	}
 	return hlc.New(ms, 0).Uint64() > notAfter
+}
+
+func needsCertRefresh(certNotAfter, now time.Time) bool {
+	if certNotAfter.IsZero() {
+		return false
+	}
+	return !now.UTC().Before(certNotAfter.UTC().Add(-certRenewMargin))
+}
+
+func (e *cachedClientEntry) matchesMetadata(st controlplane.SignerState, peersDigest [32]byte, now time.Time) bool {
+	return e.keyID == st.KeyID &&
+		e.keyRole == st.KeyRole &&
+		e.incarnation == st.Incarnation &&
+		e.peersDigest == peersDigest &&
+		!needsCertRefresh(e.certNotAfter, now)
 }
 
 // Resolve implements seats.SubmitterResolver. It resolves the cached network
@@ -339,14 +381,17 @@ func (r *Resolver) ResolveUsers(ctx context.Context, networkID string) (users.Su
 	return sub, nil
 }
 
-// ResolveSubmitter returns the validated, cached *controlplane.Submitter for
-// networkID. All configuration, decryption, pinning, and chain-policy failures
-// fail closed with domain.ErrUnavailable. Cached entries are revalidated
-// against the pinned authority's current chain head and key expiration on every
-// call so revoked, re-scoped, or expired keys cannot remain usable.
-func (r *Resolver) ResolveSubmitter(ctx context.Context, networkID string) (*controlplane.Submitter, error) {
+type signerLoadContext struct {
+	netID       chain.Hash
+	keyID       chain.KeyID
+	state       controlplane.SignerState
+	peersDigest [32]byte
+	kek         []byte
+}
+
+func (r *Resolver) loadSignerContext(ctx context.Context, networkID string) (signerLoadContext, error) {
 	if r.store == nil {
-		return nil, domain.ErrUnavailable
+		return signerLoadContext{}, domain.ErrUnavailable
 	}
 	r.mu.Lock()
 	keyErr := r.masterKeyErr
@@ -358,42 +403,105 @@ func (r *Resolver) ResolveSubmitter(ctx context.Context, networkID string) (*con
 	}
 	r.mu.Unlock()
 	if keyErr != nil {
-		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, keyErr)
+		return signerLoadContext{}, fmt.Errorf("%w: %w", domain.ErrUnavailable, keyErr)
 	}
-	defer clear(kekCopy)
 
 	netID, err := ParseHash32Hex(networkID)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
+		clear(kekCopy)
+		return signerLoadContext{}, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
 	}
-
 	st, err := r.store.GetSigner(ctx, networkID)
 	if err != nil {
+		clear(kekCopy)
 		if errors.Is(err, domain.ErrNotFound) {
-			return nil, domain.ErrUnavailable
+			return signerLoadContext{}, domain.ErrUnavailable
 		}
-		return nil, err
+		return signerLoadContext{}, err
 	}
-
 	if _, err := ParseRole(st.KeyRole); err != nil {
-		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
+		clear(kekCopy)
+		return signerLoadContext{}, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
 	}
 	keyID, err := ParseHash32Hex(st.KeyID)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
+		clear(kekCopy)
+		return signerLoadContext{}, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
 	}
 	peersDigest, err := digestPeers(st.AuthorityPeers)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
+		clear(kekCopy)
+		return signerLoadContext{}, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
 	}
+	return signerLoadContext{
+		netID:       netID,
+		keyID:       keyID,
+		state:       st,
+		peersDigest: peersDigest,
+		kek:         kekCopy,
+	}, nil
+}
+
+func (r *Resolver) buildValidatedClient(ctx context.Context, lc signerLoadContext, now time.Time) (*authorityclient.Client, *signing.DelegatedSigner, chain.Hash, uint64, time.Time, error) {
+	priv, err := controlplane.OpenPrivateKey(lc.kek, lc.netID, lc.keyID, lc.state.EncryptedPrivateKey)
+	if err != nil {
+		return nil, nil, chain.Hash{}, 0, time.Time{}, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
+	}
+	peers, err := ToClientPeers(lc.state.AuthorityPeers)
+	if err != nil {
+		return nil, nil, chain.Hash{}, 0, time.Time{}, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
+	}
+	authClient, err := authorityclient.New(authorityclient.Config{
+		ClientKey:  priv,
+		Peers:      peers,
+		Now:        func() time.Time { return now },
+		NowContext: r.clock.NowUTC,
+	})
+	if err != nil {
+		return nil, nil, chain.Hash{}, 0, time.Time{}, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
+	}
+
+	chainState, head, err := LoadChainState(ctx, authClient, lc.netID)
+	if err != nil {
+		authClient.Close()
+		return nil, nil, chain.Hash{}, 0, time.Time{}, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
+	}
+	del, err := ValidateDelegatedSigner(chainState, lc.netID, head, priv, lc.state.KeyRole, lc.state.Incarnation)
+	if err != nil {
+		authClient.Close()
+		return nil, nil, chain.Hash{}, 0, time.Time{}, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
+	}
+	gotKID := del.KeyID()
+	if hex.EncodeToString(gotKID[:]) != lc.state.KeyID {
+		authClient.Close()
+		return nil, nil, chain.Hash{}, 0, time.Time{}, fmt.Errorf("%w: %w", domain.ErrUnavailable, controlplane.ErrKeyIDMismatch)
+	}
+	notAfter := del.KeyDef().NotAfter
+	if isKeyExpired(notAfter, now) {
+		authClient.Close()
+		return nil, nil, chain.Hash{}, 0, time.Time{}, fmt.Errorf("%w: %w", domain.ErrUnavailable, signing.ErrKeyExpired)
+	}
+	return authClient, del, head, notAfter, authClient.CertNotAfter(), nil
+}
+
+// ResolveSubmitter returns the validated, cached *controlplane.Submitter for
+// networkID. All configuration, decryption, pinning, and chain-policy failures
+// fail closed with domain.ErrUnavailable. Cached entries are revalidated
+// against the pinned authority's current chain head, key expiration, and mTLS
+// certificate lifetime on every call.
+func (r *Resolver) ResolveSubmitter(ctx context.Context, networkID string) (*controlplane.Submitter, error) {
+	lc, err := r.loadSignerContext(ctx, networkID)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(lc.kek)
+	netID, st, peersDigest := lc.netID, lc.state, lc.peersDigest
+	now := r.clock.NowUTC(ctx)
 
 	var cached, stale *cachedSubmitter
 	r.mu.Lock()
 	if entry, ok := r.cache[networkID]; ok {
-		if entry.keyID == st.KeyID &&
-			entry.keyRole == st.KeyRole &&
-			entry.incarnation == st.Incarnation &&
-			entry.peersDigest == peersDigest {
+		if entry.matchesMetadata(st, peersDigest, now) {
 			cached = entry
 		} else {
 			stale = entry
@@ -406,7 +514,7 @@ func (r *Resolver) ResolveSubmitter(ctx context.Context, networkID string) (*con
 	}
 
 	if cached != nil {
-		if isKeyExpired(cached.notAfter, r.clock.NowUTC(ctx)) {
+		if isKeyExpired(cached.notAfter, now) {
 			r.evict(networkID, cached)
 			return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, signing.ErrKeyExpired)
 		}
@@ -421,50 +529,10 @@ func (r *Resolver) ResolveSubmitter(ctx context.Context, networkID string) (*con
 		// Chain head changed: fall through to reload and revalidate the key.
 	}
 
-	priv, err := controlplane.OpenPrivateKey(kekCopy, netID, keyID, st.EncryptedPrivateKey)
+	authClient, del, head, notAfter, certNotAfter, err := r.buildValidatedClient(ctx, lc, now)
 	if err != nil {
 		r.evict(networkID, cached)
-		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
-	}
-
-	peers, err := ToClientPeers(st.AuthorityPeers)
-	if err != nil {
-		r.evict(networkID, cached)
-		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
-	}
-	authClient, err := authorityclient.New(authorityclient.Config{
-		ClientKey: priv,
-		Peers:     peers,
-	})
-	if err != nil {
-		r.evict(networkID, cached)
-		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
-	}
-
-	chainState, head, err := LoadChainState(ctx, authClient, netID)
-	if err != nil {
-		authClient.Close()
-		r.evict(networkID, cached)
-		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
-	}
-
-	del, err := ValidateDelegatedSigner(chainState, netID, head, priv, st.KeyRole, st.Incarnation)
-	if err != nil {
-		authClient.Close()
-		r.evict(networkID, cached)
-		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
-	}
-	gotKID := del.KeyID()
-	if hex.EncodeToString(gotKID[:]) != st.KeyID {
-		authClient.Close()
-		r.evict(networkID, cached)
-		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, controlplane.ErrKeyIDMismatch)
-	}
-	notAfter := del.KeyDef().NotAfter
-	if isKeyExpired(notAfter, r.clock.NowUTC(ctx)) {
-		authClient.Close()
-		r.evict(networkID, cached)
-		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, signing.ErrKeyExpired)
+		return nil, err
 	}
 
 	var prevHash oplog.Hash
@@ -496,23 +564,22 @@ func (r *Resolver) ResolveSubmitter(ctx context.Context, networkID string) (*con
 	}
 
 	entry := &cachedSubmitter{
-		keyID:       st.KeyID,
-		keyRole:     st.KeyRole,
-		incarnation: st.Incarnation,
-		peersDigest: peersDigest,
-		trustHead:   head,
-		notAfter:    notAfter,
-		client:      authClient,
-		submitter:   submitter,
+		cachedClientEntry: cachedClientEntry{
+			keyID:        st.KeyID,
+			keyRole:      st.KeyRole,
+			incarnation:  st.Incarnation,
+			peersDigest:  peersDigest,
+			trustHead:    head,
+			notAfter:     notAfter,
+			certNotAfter: certNotAfter,
+			client:       authClient,
+		},
+		submitter: submitter,
 	}
 
 	r.mu.Lock()
 	if existing, ok := r.cache[networkID]; ok {
-		if existing.keyID == entry.keyID &&
-			existing.keyRole == entry.keyRole &&
-			existing.incarnation == entry.incarnation &&
-			existing.peersDigest == entry.peersDigest &&
-			existing.trustHead == entry.trustHead {
+		if existing.matchesMetadata(st, peersDigest, now) && existing.trustHead == entry.trustHead {
 			r.mu.Unlock()
 			authClient.Close()
 			return existing.submitter, nil
@@ -523,6 +590,80 @@ func (r *Resolver) ResolveSubmitter(ctx context.Context, networkID string) (*con
 	r.mu.Unlock()
 
 	return submitter, nil
+}
+
+// ResolveHealthClient returns a validated, cached pinned TLS 1.3 mTLS
+// *authorityclient.Client for querying GET /v1/health across enabled peers of
+// networkID. It applies the same chain state, delegated-key, role, expiration,
+// and mTLS certificate lifetime checks as ResolveSubmitter.
+func (r *Resolver) ResolveHealthClient(ctx context.Context, networkID string) (*authorityclient.Client, error) {
+	lc, err := r.loadSignerContext(ctx, networkID)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(lc.kek)
+	netID, st, peersDigest := lc.netID, lc.state, lc.peersDigest
+	now := r.clock.NowUTC(ctx)
+
+	var cached, stale *cachedClientEntry
+	r.mu.Lock()
+	if entry, ok := r.healthCache[networkID]; ok {
+		if entry.matchesMetadata(st, peersDigest, now) {
+			cached = entry
+		} else {
+			stale = entry
+			delete(r.healthCache, networkID)
+		}
+	}
+	r.mu.Unlock()
+	if stale != nil {
+		stale.client.Close()
+	}
+
+	if cached != nil {
+		if isKeyExpired(cached.notAfter, now) {
+			r.evictHealth(networkID, cached)
+			return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, signing.ErrKeyExpired)
+		}
+		head, err := fetchChainHead(ctx, cached.client, netID)
+		if err != nil {
+			r.evictHealth(networkID, cached)
+			return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
+		}
+		if head == cached.trustHead {
+			return cached.client, nil
+		}
+		// Chain head changed: fall through to reload and revalidate the key.
+	}
+
+	authClient, _, head, notAfter, certNotAfter, err := r.buildValidatedClient(ctx, lc, now)
+	if err != nil {
+		r.evictHealth(networkID, cached)
+		return nil, err
+	}
+
+	entry := &cachedClientEntry{
+		keyID:        st.KeyID,
+		keyRole:      st.KeyRole,
+		incarnation:  st.Incarnation,
+		peersDigest:  peersDigest,
+		trustHead:    head,
+		notAfter:     notAfter,
+		certNotAfter: certNotAfter,
+		client:       authClient,
+	}
+	r.mu.Lock()
+	if existing, ok := r.healthCache[networkID]; ok {
+		if existing.matchesMetadata(st, peersDigest, now) && existing.trustHead == entry.trustHead {
+			r.mu.Unlock()
+			authClient.Close()
+			return existing.client, nil
+		}
+		existing.client.Close()
+	}
+	r.healthCache[networkID] = entry
+	r.mu.Unlock()
+	return authClient, nil
 }
 
 func digestPeers(peers []controlplane.AuthorityPeer) ([32]byte, error) {

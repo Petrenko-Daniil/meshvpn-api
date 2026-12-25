@@ -53,6 +53,7 @@ func RegisterAPI(declared *[]httpx.RouteAccess) func(route *routing.Router, cfg 
 		r.Protected(http.MethodGet, "/networks", authz.PermNetworksList, networks.Index).Name("networks.index")
 		r.NetworkProtected(http.MethodGet, "/networks/{networkId}/servers", "networkId", authz.PermServersRead, servers.Index).Name("servers.index")
 		r.NetworkProtected(http.MethodGet, "/networks/{networkId}/servers/{serverId}", "networkId", authz.PermServersRead, servers.Show).Name("servers.show")
+		r.NetworkProtected(http.MethodGet, "/networks/{networkId}/fleet/summary", "networkId", authz.PermServersRead, servers.Summary).Name("fleet.summary")
 
 		// Users and devices management endpoints.
 		userMutateLimit := httpx.NewRateLimit("users:mutate", 60)
