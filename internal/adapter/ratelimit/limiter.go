@@ -61,6 +61,20 @@ func parseSource(ipKey string) (netip.Addr, error) {
 	return addr.Unmap(), err
 }
 
+// sourcePrefix maps ipKey to a canonical /32 prefix for IPv4 (including
+// IPv4-mapped IPv6) or a masked /64 prefix for IPv6, so rotating interface IDs
+// within one /64 allocation shares both the per-source and per-pair buckets.
+func sourcePrefix(ipKey string) (netip.Prefix, bool) {
+	addr, err := parseSource(ipKey)
+	if err != nil {
+		return netip.Prefix{}, false
+	}
+	if addr.Is4() {
+		return netip.PrefixFrom(addr, 32), true
+	}
+	return netip.PrefixFrom(addr, 64).Masked(), true
+}
+
 // checkBlocked rejects operator-blocked addresses.
 func (l *LoginLimiter) checkBlocked(ipKey string) error {
 	if addr, err := parseSource(ipKey); err == nil {
@@ -81,7 +95,11 @@ func (l *LoginLimiter) checkSource(ctx context.Context, ipKey string) error {
 		return err
 	}
 	if ipKey != "" {
-		if _, err := rate.Attempt(ctx, "login:ip:"+ipKey, l.ipLimit); err != nil {
+		sourceKey := ipKey
+		if prefix, ok := sourcePrefix(ipKey); ok {
+			sourceKey = prefix.String()
+		}
+		if _, err := rate.Attempt(ctx, "login:ip:"+sourceKey, l.ipLimit); err != nil {
 			if tooMany, ok := errors.AsType[*rate.TooManyAttemptsError](err); ok {
 				return &domain.RateLimitedError{RetryAfter: tooMany.RetryAfter}
 			}
@@ -118,16 +136,9 @@ func (l *LoginLimiter) AllowLogin(ctx context.Context, accountKey, ipKey string)
 	if err := l.checkSource(ctx, ipKey); err != nil {
 		return err
 	}
-	addr, parseErr := parseSource(ipKey)
 	if accountKey != "" {
-		if parseErr == nil {
-			prefix := netip.PrefixFrom(addr, 128)
-			if addr.Is4() {
-				prefix = netip.PrefixFrom(addr, 32)
-			} else {
-				prefix = netip.PrefixFrom(addr, 64)
-			}
-			if _, err := rate.Attempt(ctx, "login:pair:"+accountKey+":"+prefix.Masked().String(), l.pairLimit); err != nil {
+		if prefix, ok := sourcePrefix(ipKey); ok {
+			if _, err := rate.Attempt(ctx, "login:pair:"+accountKey+":"+prefix.String(), l.pairLimit); err != nil {
 				if tooMany, ok := errors.AsType[*rate.TooManyAttemptsError](err); ok {
 					return &domain.RateLimitedError{RetryAfter: tooMany.RetryAfter}
 				}
