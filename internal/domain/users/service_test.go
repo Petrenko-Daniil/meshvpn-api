@@ -1219,3 +1219,761 @@ func TestEvaluateProjectionGraceFieldsFromWinningGenOp(t *testing.T) {
 }
 
 func strPtr(s string) *string { return &s }
+
+type raceFakeUsersStore struct {
+	*fakeUsersStore
+	mu          gosync.Mutex
+	onApplyHook func(proj *users.Projection) error
+}
+
+func (r *raceFakeUsersStore) ApplyProjection(ctx context.Context, networkID string, proj *users.Projection) error {
+	r.mu.Lock()
+	fn := r.onApplyHook
+	r.mu.Unlock()
+	if fn != nil {
+		if err := fn(proj); err != nil {
+			return err
+		}
+	}
+	return r.fakeUsersStore.ApplyProjection(ctx, networkID, proj)
+}
+
+func TestPostSubmitProjectionRaceDeterministic(t *testing.T) {
+	ctx := context.Background()
+	op := func(netHex string) *authz.Subject { return ownerSubject(netHex) }
+
+	// Subtest A: ApplyProjection loses to a concurrent projector on EVERY post-submit
+	// attempt (exhausting maxProjectionAttempts), while the concurrent projector has
+	// already applied the accepted op into Store. None of the 5 mutations may return
+	// ErrConflict or any error.
+	t.Run("all_attempts_exhausted_store_already_projected", func(t *testing.T) {
+		h := newLocalAuthorityHarness(t, chain.RoleAdmin, "users:write")
+		base := newFakeUsersStore()
+		store := &raceFakeUsersStore{fakeUsersStore: base}
+		auditor := &fakeAuditStore{}
+		rng := seqReader(70)
+		svc := users.NewService(
+			store,
+			auditor,
+			func(context.Context, string) (users.Submitter, error) { return h.submitter, nil },
+			authz.NewDefaultPolicy(),
+			fixedClock{t: h.now},
+			&rng,
+		)
+		owner := op(h.netHex)
+
+		var staleEnabled bool
+		var staleCount int
+		enablePostSubmitStale := func() {
+			store.mu.Lock()
+			staleEnabled = true
+			staleCount = 0
+			store.mu.Unlock()
+		}
+		disablePostSubmitStale := func() int {
+			store.mu.Lock()
+			staleEnabled = false
+			c := staleCount
+			store.mu.Unlock()
+			return c
+		}
+		store.mu.Lock()
+		store.onApplyHook = func(proj *users.Projection) error {
+			store.mu.Lock()
+			on := staleEnabled
+			if on {
+				staleCount++
+			}
+			store.mu.Unlock()
+			if !on {
+				return nil
+			}
+			// Apply proj into base so Store has the projected state, then fail with
+			// ErrStaleProjection to simulate another instance winning the DB race first.
+			if err := base.ApplyProjection(ctx, h.netHex, proj); err != nil {
+				return err
+			}
+			return users.ErrStaleProjection
+		}
+		store.mu.Unlock()
+
+		// 1. CreateUser
+		h.mu.Lock()
+		h.afterSubmitFn = func(*sync.SubmitOpRequest, *sync.SubmitOpResponse) { enablePostSubmitStale() }
+		h.mu.Unlock()
+		alice, err := svc.CreateUser(ctx, owner, h.netHex, users.CreateUserInput{DisplayName: "alice"}, "192.0.2.1")
+		if c := disablePostSubmitStale(); err != nil || c < 5 {
+			t.Fatalf("CreateUser under exhausted ErrStaleProjection: user=%+v err=%v staleCalls=%d", alice, err, c)
+		}
+
+		// 2. UpdateUser
+		enablePostSubmitStale()
+		h.mu.Lock()
+		h.afterSubmitFn = nil
+		h.mu.Unlock()
+		disablePostSubmitStale()
+		h.mu.Lock()
+		h.afterSubmitFn = func(*sync.SubmitOpRequest, *sync.SubmitOpResponse) { enablePostSubmitStale() }
+		h.mu.Unlock()
+		updated, err := svc.UpdateUser(ctx, owner, h.netHex, alice.ID, users.UpdateUserInput{DisplayName: strPtr("alice-v2")}, "192.0.2.1")
+		if c := disablePostSubmitStale(); err != nil || updated.DisplayName != "alice-v2" || c < 5 {
+			t.Fatalf("UpdateUser under exhausted ErrStaleProjection: user=%+v err=%v staleCalls=%d", updated, err, c)
+		}
+
+		// 3. CreateDevice
+		dev, err := svc.CreateDevice(ctx, owner, h.netHex, alice.ID, users.CreateDeviceInput{
+			Kind: users.DeviceKindLinux, Label: "laptop", Manual: true,
+		}, "192.0.2.1")
+		if c := disablePostSubmitStale(); err != nil || dev.Slot != 0 || c < 5 {
+			t.Fatalf("CreateDevice under exhausted ErrStaleProjection: dev=%+v err=%v staleCalls=%d", dev, err, c)
+		}
+
+		// 4. RevokeDevice
+		err = svc.RevokeDevice(ctx, owner, h.netHex, dev.ID, users.RevokeDeviceInput{Mode: users.RevokeModeRevoke}, "192.0.2.1")
+		if c := disablePostSubmitStale(); err != nil || c < 5 {
+			t.Fatalf("RevokeDevice under exhausted ErrStaleProjection: err=%v staleCalls=%d", err, c)
+		}
+
+		// 5. RevokeUser
+		err = svc.RevokeUser(ctx, owner, h.netHex, alice.ID, "192.0.2.1")
+		if c := disablePostSubmitStale(); err != nil || c < 5 {
+			t.Fatalf("RevokeUser under exhausted ErrStaleProjection: err=%v staleCalls=%d", err, c)
+		}
+
+		h.mu.Lock()
+		h.afterSubmitFn = nil
+		h.mu.Unlock()
+		if len(auditor.entries) != 5 {
+			t.Fatalf("expected 5 audit entries, got %d", len(auditor.entries))
+		}
+		for i, e := range auditor.entries {
+			if e.Outcome != audit.OutcomeSuccess {
+				t.Fatalf("audit entry %d outcome=%s, want success", i, e.Outcome)
+			}
+		}
+	})
+
+	// Subtest B: ApplyProjection rejects post-submit projection with ErrStaleProjection on
+	// EVERY attempt WITHOUT writing the entity into Store (simulating a concurrent
+	// projector winning the DB watermark race before projecting this op). All 5 operations
+	// must still succeed without returning ErrConflict, and CreateDevice must keep its slot
+	// reservation so the next CreateDevice allocates slot 1 (no slot duplication).
+	t.Run("all_attempts_exhausted_store_not_yet_projected", func(t *testing.T) {
+		h := newLocalAuthorityHarness(t, chain.RoleAdmin, "users:write")
+		base := newFakeUsersStore()
+		store := &raceFakeUsersStore{fakeUsersStore: base}
+		auditor := &fakeAuditStore{}
+		rng := seqReader(80)
+		svc := users.NewService(
+			store,
+			auditor,
+			func(context.Context, string) (users.Submitter, error) { return h.submitter, nil },
+			authz.NewDefaultPolicy(),
+			fixedClock{t: h.now},
+			&rng,
+		)
+		owner := op(h.netHex)
+
+		var rejectPost bool
+		var rejectCount int
+		setReject := func(v bool) int {
+			store.mu.Lock()
+			rejectPost = v
+			c := rejectCount
+			if v {
+				rejectCount = 0
+			}
+			store.mu.Unlock()
+			return c
+		}
+		store.mu.Lock()
+		store.onApplyHook = func(*users.Projection) error {
+			store.mu.Lock()
+			rej := rejectPost
+			if rej {
+				rejectCount++
+			}
+			store.mu.Unlock()
+			if rej {
+				return users.ErrStaleProjection
+			}
+			return nil
+		}
+		store.mu.Unlock()
+
+		// 1. CreateUser (postProj rejects without storing in base).
+		h.mu.Lock()
+		h.afterSubmitFn = func(*sync.SubmitOpRequest, *sync.SubmitOpResponse) { setReject(true) }
+		h.mu.Unlock()
+		alice, err := svc.CreateUser(ctx, owner, h.netHex, users.CreateUserInput{DisplayName: "alice"}, "192.0.2.1")
+		if c := setReject(false); err != nil || alice.DisplayName != "alice" || c < 5 {
+			t.Fatalf("CreateUser without Store apply: user=%+v err=%v rejects=%d", alice, err, c)
+		}
+		// Let prep projection sync alice cleanly on next call, then reject postProj again.
+		// 2. UpdateUser
+		updated, err := svc.UpdateUser(ctx, owner, h.netHex, alice.ID, users.UpdateUserInput{DisplayName: strPtr("alice-v2")}, "192.0.2.1")
+		if c := setReject(false); err != nil || updated.DisplayName != "alice-v2" || c < 5 {
+			t.Fatalf("UpdateUser without Store apply: user=%+v err=%v rejects=%d", updated, err, c)
+		}
+
+		// 3. CreateDevice (slot 0 reservation MUST be retained when ApplyProjection fails).
+		dev0, err := svc.CreateDevice(ctx, owner, h.netHex, alice.ID, users.CreateDeviceInput{
+			Kind: users.DeviceKindLinux, Label: "dev0", Manual: true,
+		}, "192.0.2.1")
+		if c := setReject(false); err != nil || dev0.Slot != 0 || c < 5 {
+			t.Fatalf("CreateDevice dev0 without Store apply: dev=%+v err=%v rejects=%d", dev0, err, c)
+		}
+		if _, reserved := base.resvs[dev0.ID]; !reserved {
+			t.Fatalf("slot reservation for dev0 must be retained when ApplyProjection failed")
+		}
+
+		// Subsequent CreateDevice sees dev0 via preProj (or slot reservation) and gets slot 1.
+		dev1, err := svc.CreateDevice(ctx, owner, h.netHex, alice.ID, users.CreateDeviceInput{
+			Kind: users.DeviceKindAndroid, Label: "dev1", Manual: true,
+		}, "192.0.2.1")
+		if c := setReject(false); err != nil || dev1.Slot != 1 || c < 5 {
+			t.Fatalf("CreateDevice dev1: dev=%+v err=%v rejects=%d", dev1, err, c)
+		}
+
+		// 4. RevokeDevice
+		err = svc.RevokeDevice(ctx, owner, h.netHex, dev0.ID, users.RevokeDeviceInput{Mode: users.RevokeModeTombstone}, "192.0.2.1")
+		if c := setReject(false); err != nil || c < 5 {
+			t.Fatalf("RevokeDevice without Store apply: err=%v rejects=%d", err, c)
+		}
+
+		// 5. RevokeUser
+		err = svc.RevokeUser(ctx, owner, h.netHex, alice.ID, "192.0.2.1")
+		if c := setReject(false); err != nil || c < 5 {
+			t.Fatalf("RevokeUser without Store apply: err=%v rejects=%d", err, c)
+		}
+		h.mu.Lock()
+		h.afterSubmitFn = nil
+		h.mu.Unlock()
+	})
+
+	// Subtest C: Negative safety invariants still return ErrConflict / ErrUnavailable
+	// even when ApplyProjection returns ErrStaleProjection.
+	t.Run("negative_invariants_preserved", func(t *testing.T) {
+		h := newLocalAuthorityHarness(t, chain.RoleAdmin, "users:write")
+		base := newFakeUsersStore()
+		store := &raceFakeUsersStore{fakeUsersStore: base}
+		rng := seqReader(90)
+		svc := users.NewService(
+			store,
+			&fakeAuditStore{},
+			func(context.Context, string) (users.Submitter, error) { return h.submitter, nil },
+			authz.NewDefaultPolicy(),
+			fixedClock{t: h.now},
+			&rng,
+		)
+		owner := op(h.netHex)
+
+		alice, err := svc.CreateUser(ctx, owner, h.netHex, users.CreateUserInput{DisplayName: "alice"}, "192.0.2.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 1: Concurrent LWW loss on UpdateUser + ErrStaleProjection (even with
+		// the winner already in Store) still returns ErrConflict, never false success.
+		aliceBytes, _ := hex.DecodeString(alice.ID)
+		higherName := "root-wins"
+		higherOp, err := controlplane.BuildUserPutOp(controlplane.UserPut{
+			UserID: aliceBytes, DisplayName: &higherName, Time: alice.OpTime + 50_000,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rejectPost bool
+		var applyWinnerOnStale bool
+		store.mu.Lock()
+		store.onApplyHook = func(proj *users.Projection) error {
+			store.mu.Lock()
+			rej := rejectPost
+			applyWin := applyWinnerOnStale
+			store.mu.Unlock()
+			if rej {
+				if applyWin {
+					_ = base.ApplyProjection(ctx, h.netHex, proj)
+				}
+				return users.ErrStaleProjection
+			}
+			return nil
+		}
+		store.mu.Unlock()
+
+		h.mu.Lock()
+		h.beforeSubmitFn = func(*sync.SubmitOpRequest) { h.submitRootOp(higherOp) }
+		h.afterSubmitFn = func(*sync.SubmitOpRequest, *sync.SubmitOpResponse) {
+			store.mu.Lock()
+			rejectPost = true
+			applyWinnerOnStale = true
+			store.mu.Unlock()
+		}
+		h.mu.Unlock()
+
+		_, err = svc.UpdateUser(ctx, owner, h.netHex, alice.ID, users.UpdateUserInput{DisplayName: strPtr("api-loses")}, "192.0.2.1")
+		store.mu.Lock()
+		rejectPost = false
+		applyWinnerOnStale = false
+		store.mu.Unlock()
+		h.mu.Lock()
+		h.beforeSubmitFn = nil
+		h.afterSubmitFn = nil
+		h.mu.Unlock()
+		if !errors.Is(err, domain.ErrConflict) {
+			t.Fatalf("LWW loss during ErrStaleProjection: got %v, want ErrConflict", err)
+		}
+
+		// Case 2: Concurrent user revoke + ErrStaleProjection on CreateDevice (without
+		// parent revocation projected in Store yet) still returns ErrConflict via fresh
+		// authority sync and releases the slot reservation.
+		tombOp, err := controlplane.BuildUserTombstoneOp(controlplane.UserTombstone{
+			UserID: aliceBytes, Time: alice.OpTime + 60_000,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.mu.Lock()
+		h.beforeSubmitFn = func(*sync.SubmitOpRequest) {
+			h.submitRootOp(tombOp)
+		}
+		h.afterSubmitFn = func(*sync.SubmitOpRequest, *sync.SubmitOpResponse) {
+			store.mu.Lock()
+			rejectPost = true
+			store.mu.Unlock()
+		}
+		h.mu.Unlock()
+
+		_, err = svc.CreateDevice(ctx, owner, h.netHex, alice.ID, users.CreateDeviceInput{
+			Kind: users.DeviceKindLinux, Label: "blocked-dev", Manual: true,
+		}, "192.0.2.1")
+		store.mu.Lock()
+		rejectPost = false
+		store.mu.Unlock()
+		h.mu.Lock()
+		h.beforeSubmitFn = nil
+		h.afterSubmitFn = nil
+		h.mu.Unlock()
+		if !errors.Is(err, domain.ErrConflict) {
+			t.Fatalf("CreateDevice on concurrently revoked user: got %v, want ErrConflict", err)
+		}
+		if len(base.resvs) != 0 {
+			t.Fatalf("expected slot reservation released on revoked user conflict, got %+v", base.resvs)
+		}
+
+		// Case 3: Accepted CreateDevice whose op is not yet visible in a lagging
+		// snapshot during ErrStaleProjection returns ErrOutcomeUnconfirmed / ErrUnavailable
+		// (never ErrConflict) and retains the slot reservation.
+		bob, err := svc.CreateUser(ctx, owner, h.netHex, users.CreateUserInput{DisplayName: "bob"}, "192.0.2.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		staleSnap, err := h.submitter.SyncOplog(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lagSub := &laggingSyncSubmitter{Submitter: h.submitter, staleSnap: staleSnap}
+		lagSvc := users.NewService(
+			store,
+			&fakeAuditStore{},
+			func(context.Context, string) (users.Submitter, error) { return lagSub, nil },
+			authz.NewDefaultPolicy(),
+			fixedClock{t: h.now},
+			&rng,
+		)
+		lagSub.onSubmitDevice = func() {
+			store.mu.Lock()
+			rejectPost = true
+			store.mu.Unlock()
+		}
+		_, err = lagSvc.CreateDevice(ctx, owner, h.netHex, bob.ID, users.CreateDeviceInput{
+			Kind: users.DeviceKindLinux, Label: "lagging-dev", Manual: true,
+		}, "192.0.2.1")
+		store.mu.Lock()
+		rejectPost = false
+		store.mu.Unlock()
+		if !errors.Is(err, users.ErrOutcomeUnconfirmed) || !errors.Is(err, domain.ErrUnavailable) || errors.Is(err, domain.ErrConflict) {
+			t.Fatalf("unprojected lagging snapshot during ErrStaleProjection: got %v, want ErrOutcomeUnconfirmed/ErrUnavailable (not ErrConflict)", err)
+		}
+		if len(base.resvs) != 1 {
+			t.Fatalf("expected slot reservation retained when accepted device op not yet visible, got %+v", base.resvs)
+		}
+
+		// Case 4: Fresh sync fails after ErrStaleProjection -> returns ErrOutcomeUnconfirmed
+		// (503, not 409) and retains the slot reservation.
+		syncCalls := 0
+		failFreshSub := &failAfterKSyncSubmitter{
+			Submitter: h.submitter,
+			onSync: func() error {
+				syncCalls++
+				// preProj succeeds (call 1), postProj retries fail ApplyProjection (calls 2..6),
+				// then fresh sync (call 7) fails.
+				if syncCalls >= 7 {
+					return errors.New("authority unreachable on fresh sync")
+				}
+				return nil
+			},
+		}
+		failFreshSvc := users.NewService(
+			store,
+			&fakeAuditStore{},
+			func(context.Context, string) (users.Submitter, error) { return failFreshSub, nil },
+			authz.NewDefaultPolicy(),
+			fixedClock{t: h.now},
+			&rng,
+		)
+		h.mu.Lock()
+		h.afterSubmitFn = func(*sync.SubmitOpRequest, *sync.SubmitOpResponse) {
+			store.mu.Lock()
+			rejectPost = true
+			store.mu.Unlock()
+		}
+		h.mu.Unlock()
+		_, err = failFreshSvc.CreateDevice(ctx, owner, h.netHex, bob.ID, users.CreateDeviceInput{
+			Kind: users.DeviceKindAndroid, Label: "sync-fail-dev", Manual: true,
+		}, "192.0.2.1")
+		store.mu.Lock()
+		rejectPost = false
+		store.mu.Unlock()
+		h.mu.Lock()
+		h.afterSubmitFn = nil
+		h.mu.Unlock()
+		if !errors.Is(err, users.ErrOutcomeUnconfirmed) || !errors.Is(err, domain.ErrUnavailable) || errors.Is(err, domain.ErrConflict) {
+			t.Fatalf("fresh sync failure after ErrStaleProjection: got %v, want ErrOutcomeUnconfirmed", err)
+		}
+		if len(base.resvs) != 1 {
+			t.Fatalf("expected slot reservation retained on fresh sync failure, got %+v", base.resvs)
+		}
+
+		// Case 5: RevokeUser tombstone beaten by a newer Put + ErrStaleProjection
+		// (even when DB already holds Revoked=true) returns ErrConflict, never false success.
+		carol, err := svc.CreateUser(ctx, owner, h.netHex, users.CreateUserInput{DisplayName: "carol"}, "192.0.2.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		carolBytes, _ := hex.DecodeString(carol.ID)
+		newerName := "carol-resurrected"
+		newerPut, err := controlplane.BuildUserPutOp(controlplane.UserPut{
+			UserID: carolBytes, DisplayName: &newerName, Status: controlplane.UserStatusActive, Time: carol.OpTime + 500_000,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.mu.Lock()
+		store.onApplyHook = func(*users.Projection) error {
+			store.mu.Lock()
+			rej := rejectPost
+			store.mu.Unlock()
+			if rej {
+				return users.ErrStaleProjection
+			}
+			return nil
+		}
+		store.mu.Unlock()
+		h.mu.Lock()
+		h.afterSubmitFn = func(*sync.SubmitOpRequest, *sync.SubmitOpResponse) {
+			// Simulate concurrent newer Put winning over the tombstone on the authority,
+			// while Store keeps Revoked=true (causing ApplyProjection -> ErrStaleProjection).
+			h.submitRootOp(newerPut)
+			store.mu.Lock()
+			u := base.users[carol.ID]
+			u.Revoked = true
+			base.users[carol.ID] = u
+			rejectPost = true
+			store.mu.Unlock()
+		}
+		h.mu.Unlock()
+		err = svc.RevokeUser(ctx, owner, h.netHex, carol.ID, "192.0.2.1")
+		store.mu.Lock()
+		rejectPost = false
+		store.mu.Unlock()
+		h.mu.Lock()
+		h.afterSubmitFn = nil
+		h.mu.Unlock()
+		if !errors.Is(err, domain.ErrConflict) {
+			t.Fatalf("RevokeUser tombstone beaten by newer Put: got %v, want ErrConflict", err)
+		}
+
+		// Case 6: RevokeDevice tombstone beaten by a newer Put + ErrStaleProjection
+		// returns ErrConflict, never false success.
+		dave, err := svc.CreateUser(ctx, owner, h.netHex, users.CreateUserInput{DisplayName: "dave"}, "192.0.2.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		daveDev, err := svc.CreateDevice(ctx, owner, h.netHex, dave.ID, users.CreateDeviceInput{
+			Kind: users.DeviceKindLinux, Label: "dave-dev", Manual: true,
+		}, "192.0.2.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		daveDevBytes, _ := hex.DecodeString(daveDev.ID)
+		newerLabel := "dave-dev-resurrected"
+		newerDevPut, err := controlplane.BuildDevicePutOp(controlplane.DevicePut{
+			DeviceID: daveDevBytes, Label: &newerLabel, Time: daveDev.OpTime + 500_000,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.mu.Lock()
+		h.afterSubmitFn = func(*sync.SubmitOpRequest, *sync.SubmitOpResponse) {
+			h.submitRootOp(newerDevPut)
+			store.mu.Lock()
+			d := base.devices[daveDev.ID]
+			d.Revoked = true
+			base.devices[daveDev.ID] = d
+			rejectPost = true
+			store.mu.Unlock()
+		}
+		h.mu.Unlock()
+		err = svc.RevokeDevice(ctx, owner, h.netHex, daveDev.ID, users.RevokeDeviceInput{Mode: users.RevokeModeTombstone}, "192.0.2.1")
+		store.mu.Lock()
+		rejectPost = false
+		store.mu.Unlock()
+		h.mu.Lock()
+		h.afterSubmitFn = nil
+		h.mu.Unlock()
+		if !errors.Is(err, domain.ErrConflict) {
+			t.Fatalf("RevokeDevice tombstone beaten by newer Put: got %v, want ErrConflict", err)
+		}
+	})
+}
+
+func TestCreateDeviceSlotReleaseOnCancelAndProjectionBackoff(t *testing.T) {
+	ctx := context.Background()
+	ownerFn := func(netHex string) *authz.Subject { return ownerSubject(netHex) }
+
+	t.Run("cancel_before_reserve_pending_releases_slot", func(t *testing.T) {
+		h := newLocalAuthorityHarness(t, chain.RoleAdmin, "users:write")
+		store := &cancelRejectingUsersStore{fakeUsersStore: newFakeUsersStore()}
+		rng := seqReader(110)
+		reqCtx, cancel := context.WithCancel(ctx)
+		sub := &preReserveCancelSubmitter{
+			Submitter: h.submitter,
+			onSubmit:  func() { cancel() },
+		}
+		svc := users.NewService(
+			store,
+			&fakeAuditStore{},
+			func(context.Context, string) (users.Submitter, error) { return sub, nil },
+			authz.NewDefaultPolicy(),
+			fixedClock{t: h.now},
+			&rng,
+		)
+		alice, err := svc.CreateUser(ctx, ownerFn(h.netHex), h.netHex, users.CreateUserInput{DisplayName: "alice"}, "192.0.2.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub.cancelNext = true
+		_, err = svc.CreateDevice(reqCtx, ownerFn(h.netHex), h.netHex, alice.ID, users.CreateDeviceInput{
+			Kind: users.DeviceKindLinux, Label: "canceled-dev", Manual: true,
+		}, "192.0.2.1")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if len(store.resvs) != 0 {
+			t.Fatalf("expected slot reservation released on pre-reserve cancel, got %+v", store.resvs)
+		}
+	})
+
+	t.Run("submit_rejected_with_canceled_ctx_releases_slot", func(t *testing.T) {
+		h := newLocalAuthorityHarness(t, chain.RoleAdmin, "users:write")
+		store := &cancelRejectingUsersStore{fakeUsersStore: newFakeUsersStore()}
+		rng := seqReader(120)
+		reqCtx, cancel := context.WithCancel(ctx)
+		sub := &rejectWithCancelSubmitter{
+			Submitter: h.submitter,
+			onSubmit:  func() { cancel() },
+		}
+		svc := users.NewService(
+			store,
+			&fakeAuditStore{},
+			func(context.Context, string) (users.Submitter, error) { return sub, nil },
+			authz.NewDefaultPolicy(),
+			fixedClock{t: h.now},
+			&rng,
+		)
+		alice, err := svc.CreateUser(ctx, ownerFn(h.netHex), h.netHex, users.CreateUserInput{DisplayName: "alice"}, "192.0.2.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub.rejectNext = true
+		_, err = svc.CreateDevice(reqCtx, ownerFn(h.netHex), h.netHex, alice.ID, users.CreateDeviceInput{
+			Kind: users.DeviceKindLinux, Label: "rejected-dev", Manual: true,
+		}, "192.0.2.1")
+		if !errors.Is(err, domain.ErrConflict) {
+			t.Fatalf("expected ErrConflict on SubmitRejected, got %v", err)
+		}
+		if len(store.resvs) != 0 {
+			t.Fatalf("expected slot reservation released on SubmitRejected even with canceled ctx, got %+v", store.resvs)
+		}
+	})
+
+	t.Run("projection_retry_backoff_respects_ctx_done", func(t *testing.T) {
+		h := newLocalAuthorityHarness(t, chain.RoleAdmin, "users:write")
+		base := newFakeUsersStore()
+		store := &raceFakeUsersStore{fakeUsersStore: base}
+		rng := seqReader(130)
+		svc := users.NewService(
+			store,
+			&fakeAuditStore{},
+			func(context.Context, string) (users.Submitter, error) { return h.submitter, nil },
+			authz.NewDefaultPolicy(),
+			fixedClock{t: h.now},
+			&rng,
+		)
+		owner := ownerFn(h.netHex)
+		alice, err := svc.CreateUser(ctx, owner, h.netHex, users.CreateUserInput{DisplayName: "alice"}, "192.0.2.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		reqCtx, cancel := context.WithCancel(ctx)
+		var attempts []int
+		var delays []time.Duration
+		users.SetRetryWaitForTest(svc, func(c context.Context, attempt int, d time.Duration) error {
+			attempts = append(attempts, attempt)
+			delays = append(delays, d)
+			if attempt == 1 {
+				cancel()
+			}
+			return c.Err()
+		})
+
+		var rejectPost bool
+		store.mu.Lock()
+		store.onApplyHook = func(*users.Projection) error {
+			store.mu.Lock()
+			rej := rejectPost
+			store.mu.Unlock()
+			if rej {
+				return users.ErrStaleProjection
+			}
+			return nil
+		}
+		store.mu.Unlock()
+		h.mu.Lock()
+		h.afterSubmitFn = func(*sync.SubmitOpRequest, *sync.SubmitOpResponse) {
+			store.mu.Lock()
+			rejectPost = true
+			store.mu.Unlock()
+		}
+		h.mu.Unlock()
+
+		_, err = svc.CreateDevice(reqCtx, owner, h.netHex, alice.ID, users.CreateDeviceInput{
+			Kind: users.DeviceKindLinux, Label: "backoff-dev", Manual: true,
+		}, "192.0.2.1")
+		if !errors.Is(err, users.ErrOutcomeUnconfirmed) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected ErrOutcomeUnconfirmed wrapping context.Canceled, got %v", err)
+		}
+		if len(attempts) != 2 || delays[0] <= 0 || delays[1] <= 0 {
+			t.Fatalf("expected 2 backoff waits, got attempts=%v delays=%v", attempts, delays)
+		}
+		if len(base.resvs) != 1 {
+			t.Fatalf("expected post-submit slot reservation preserved on ctx cancel, got %+v", base.resvs)
+		}
+	})
+}
+
+type failAfterKSyncSubmitter struct {
+	*controlplane.Submitter
+	onSync func() error
+}
+
+func (f *failAfterKSyncSubmitter) SyncOplog(ctx context.Context) (*controlplane.OplogSnapshot, error) {
+	if f.onSync != nil {
+		if err := f.onSync(); err != nil {
+			return nil, err
+		}
+	}
+	return f.Submitter.SyncOplog(ctx)
+}
+
+func (f *failAfterKSyncSubmitter) SyncOplogWithWatermark(ctx context.Context, wm *controlplane.ProjectionWatermark) (*controlplane.OplogSnapshot, error) {
+	if f.onSync != nil {
+		if err := f.onSync(); err != nil {
+			return nil, err
+		}
+	}
+	return f.Submitter.SyncOplogWithWatermark(ctx, wm)
+}
+
+type cancelRejectingUsersStore struct {
+	*fakeUsersStore
+}
+
+func (c *cancelRejectingUsersStore) ReleaseDeviceSlotReservation(ctx context.Context, networkID, deviceID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.fakeUsersStore.ReleaseDeviceSlotReservation(ctx, networkID, deviceID)
+}
+
+type preReserveCancelSubmitter struct {
+	*controlplane.Submitter
+	cancelNext bool
+	onSubmit   func()
+}
+
+func (p *preReserveCancelSubmitter) SubmitDevicePut(ctx context.Context, in controlplane.DevicePut) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	if p.cancelNext {
+		p.cancelNext = false
+		if p.onSubmit != nil {
+			p.onSubmit()
+		}
+		return nil, oplog.Hash{}, context.Canceled
+	}
+	return p.Submitter.SubmitDevicePut(ctx, in)
+}
+
+type rejectWithCancelSubmitter struct {
+	*controlplane.Submitter
+	rejectNext bool
+	onSubmit   func()
+}
+
+func (r *rejectWithCancelSubmitter) SubmitDevicePut(ctx context.Context, in controlplane.DevicePut) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	if r.rejectNext {
+		r.rejectNext = false
+		if r.onSubmit != nil {
+			r.onSubmit()
+		}
+		return &sync.SubmitOpResponse{
+			Version: sync.ProtocolVersion,
+			Status:  sync.SubmitRejected,
+			Reason:  "rejected",
+		}, oplog.Hash{0x01}, nil
+	}
+	return r.Submitter.SubmitDevicePut(ctx, in)
+}
+
+type laggingSyncSubmitter struct {
+	*controlplane.Submitter
+	staleSnap      *controlplane.OplogSnapshot
+	useStale       bool
+	onSubmitDevice func()
+}
+
+func (l *laggingSyncSubmitter) SyncOplog(ctx context.Context) (*controlplane.OplogSnapshot, error) {
+	if l.useStale {
+		return l.staleSnap, nil
+	}
+	return l.Submitter.SyncOplog(ctx)
+}
+
+func (l *laggingSyncSubmitter) SyncOplogWithWatermark(ctx context.Context, wm *controlplane.ProjectionWatermark) (*controlplane.OplogSnapshot, error) {
+	if l.useStale {
+		return l.staleSnap, nil
+	}
+	return l.Submitter.SyncOplogWithWatermark(ctx, wm)
+}
+
+func (l *laggingSyncSubmitter) SubmitDevicePut(ctx context.Context, in controlplane.DevicePut) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	resp, oh, err := l.Submitter.SubmitDevicePut(ctx, in)
+	if err == nil {
+		l.useStale = true
+		if l.onSubmitDevice != nil {
+			l.onSubmitDevice()
+		}
+	}
+	return resp, oh, err
+}

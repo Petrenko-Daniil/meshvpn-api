@@ -338,10 +338,23 @@ func decodeWatermarkRow(row projectionWatermarkRow, opHashHexes []string) (*cont
 	return wm, nil
 }
 
-func selectProjectionWatermark(ctx context.Context, networkID string, forUpdate bool) (*controlplane.ProjectionWatermark, error) {
+type watermarkLockMode uint8
+
+const (
+	watermarkLockNone watermarkLockMode = iota
+	watermarkLockShare
+	watermarkLockUpdate
+)
+
+func selectProjectionWatermark(ctx context.Context, networkID string, lockMode watermarkLockMode) (*controlplane.ProjectionWatermark, error) {
 	query := "select network_id, chain_head, ops_digest, op_count, max_hlc, authors_json, updated_at from oplog_projection_watermarks where network_id = ?"
-	if forUpdate && db.From(ctx).Dialect() == db.Postgres {
-		query += " for update"
+	if db.From(ctx).Dialect() == db.Postgres {
+		switch lockMode {
+		case watermarkLockShare:
+			query += " for share"
+		case watermarkLockUpdate:
+			query += " for update"
+		}
 	}
 	row, err := db.SelectOne[projectionWatermarkRow](ctx, query, networkID)
 	if err != nil {
@@ -383,7 +396,16 @@ func lockNetworkRow(ctx context.Context, networkID string) error {
 // GetProjectionWatermark returns the persisted oplog projection watermark for
 // networkID, or (nil, nil) if no projection has been applied yet.
 func (UsersStore) GetProjectionWatermark(ctx context.Context, networkID string) (*controlplane.ProjectionWatermark, error) {
-	return selectProjectionWatermark(ctx, networkID, false)
+	var wm *controlplane.ProjectionWatermark
+	err := db.Transaction(ctx, func(txCtx context.Context) error {
+		var err error
+		wm, err = selectProjectionWatermark(txCtx, networkID, watermarkLockShare)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return wm, nil
 }
 
 func uint64ToInt64(v uint64, field string) (int64, error) {
@@ -493,7 +515,7 @@ func (UsersStore) ApplyProjection(ctx context.Context, networkID string, proj *u
 		if err := lockNetworkRow(txCtx, networkID); err != nil {
 			return err
 		}
-		storedWM, err := selectProjectionWatermark(txCtx, networkID, true)
+		storedWM, err := selectProjectionWatermark(txCtx, networkID, watermarkLockUpdate)
 		if err != nil {
 			return err
 		}

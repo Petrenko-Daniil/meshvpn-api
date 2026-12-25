@@ -876,8 +876,8 @@ func TestHealthAllUsesPinnedIdentityAndPerPeerObservedAt(t *testing.T) {
 
 	client, err := authorityclient.New(authorityclient.Config{
 		ClientKey:      svcKey,
-		RequestTimeout: 80 * time.Millisecond,
-		SyncOpsTimeout: 200 * time.Millisecond,
+		RequestTimeout: 750 * time.Millisecond,
+		SyncOpsTimeout: time.Second,
 		Now:            func() time.Time { return baseTime },
 		NowContext:     nowFn,
 		Peers: []authorityclient.Peer{

@@ -819,6 +819,521 @@ func TestLoadChainAndSyncNetworkOplog(t *testing.T) {
 	}
 }
 
+type hookedSignerStore struct {
+	controlplane.SignerStore
+	mu            gosync.Mutex
+	beforeReserve func(expectedLastSeq uint64)
+}
+
+func (h *hookedSignerStore) ReservePendingOp(ctx context.Context, networkID string, incarnation, expectedLastSeq uint64, pending controlplane.PendingOp) error {
+	h.mu.Lock()
+	fn := h.beforeReserve
+	h.beforeReserve = nil
+	h.mu.Unlock()
+	if fn != nil {
+		fn(expectedLastSeq)
+	}
+	return h.SignerStore.ReservePendingOp(ctx, networkID, incarnation, expectedLastSeq, pending)
+}
+
+func TestSubmitterConcurrentCommitAndClearAcrossInstancesDeterministic(t *testing.T) {
+	_, aums, netID, head, chainState, _, adminKey, now := newUsersChainFixture(t)
+	del, err := signing.NewDelegatedSigner(chainState, netID, head, adminKey, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netHex := hex.EncodeToString(netID[:])
+	kid := del.KeyID()
+	baseStore := newMemSignerStore(controlplane.SignerState{
+		NetworkID:   netHex,
+		KeyID:       hex.EncodeToString(kid[:]),
+		KeyRole:     "admin",
+		Incarnation: 1,
+	})
+	store := &hookedSignerStore{SignerStore: baseStore}
+
+	authStore := sync.NewMemStore()
+	if _, err := authStore.AddAUMsAtomic(aums); err != nil {
+		t.Fatal(err)
+	}
+	auth := sync.NewAuthority(sync.AuthorityConfig{
+		NetworkID:   netID,
+		AuthorityID: [32]byte{0x0b},
+		Store:       authStore,
+		Clock:       fixedClock(now.Physical()),
+	})
+	caller := sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(kid[:])}
+	clk := fixedDomainClock{t: time.Unix(1_700_000_000, 0).UTC()}
+
+	var muA gosync.Mutex
+	var afterAcceptPauseA func()
+	var rejectNext bool
+	clientA := &fakeAuthorityClient{
+		opsFn: func(req *sync.SyncOpsRequest) (*sync.SyncOpsResponse, error) {
+			return auth.SyncOps(caller, req)
+		},
+		submitFn: func(req *sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
+			muA.Lock()
+			rej := rejectNext
+			rejectNext = false
+			pause := afterAcceptPauseA
+			afterAcceptPauseA = nil
+			muA.Unlock()
+
+			var resp *sync.SubmitOpResponse
+			if rej {
+				op, err := oplog.Decode(req.Op)
+				if err != nil {
+					return nil, err
+				}
+				oh, err := op.Hash()
+				if err != nil {
+					return nil, err
+				}
+				resp = &sync.SubmitOpResponse{
+					Version: sync.ProtocolVersion,
+					Status:  sync.SubmitRejected,
+					OpHash:  oh[:],
+					Reason:  "simulated_reject",
+				}
+			} else {
+				var err error
+				resp, err = auth.SubmitOp(caller, req)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if pause != nil {
+				pause()
+			}
+			return resp, nil
+		},
+	}
+
+	var muB gosync.Mutex
+	var rejectHashB oplog.Hash
+	clientB := &fakeAuthorityClient{
+		opsFn: func(req *sync.SyncOpsRequest) (*sync.SyncOpsResponse, error) {
+			return auth.SyncOps(caller, req)
+		},
+		submitFn: func(req *sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
+			op, err := oplog.Decode(req.Op)
+			if err != nil {
+				return nil, err
+			}
+			oh, err := op.Hash()
+			if err != nil {
+				return nil, err
+			}
+			muB.Lock()
+			rejH := rejectHashB
+			muB.Unlock()
+			if !rejH.IsZero() && oh == rejH {
+				return &sync.SubmitOpResponse{
+					Version: sync.ProtocolVersion,
+					Status:  sync.SubmitRejected,
+					OpHash:  oh[:],
+					Reason:  "simulated_reject",
+				}, nil
+			}
+			return auth.SubmitOp(caller, req)
+		},
+	}
+
+	signerA, err := controlplane.NewSigner(del, 0, oplog.Hash{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subA, err := controlplane.NewSubmitter(signerA, store, clientA, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signerB, err := controlplane.NewSigner(del, 0, oplog.Hash{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subB, err := controlplane.NewSubmitter(signerB, store, clientB, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	u1 := bytes.Repeat([]byte{0x11}, 16)
+	u2 := bytes.Repeat([]byte{0x22}, 16)
+	u3 := bytes.Repeat([]byte{0x33}, 16)
+	u4 := bytes.Repeat([]byte{0x44}, 16)
+	u5 := bytes.Repeat([]byte{0x55}, 16)
+	name := "user"
+
+	// 1. Accepted CommitPendingOp race across two Submitter instances:
+	// subA's op1 (seq=1) is accepted by authority, then subA pauses before CommitPendingOp.
+	// subB resolves & commits op1 (LastSeq=1) and submits+commits op2 (seq=2, LastSeq=2).
+	// subA resumes CommitPendingOp, reconciles via GetSigner, and returns nil error.
+	enteredA1 := make(chan struct{})
+	releaseA1 := make(chan struct{})
+	muA.Lock()
+	afterAcceptPauseA = func() {
+		close(enteredA1)
+		<-releaseA1
+	}
+	muA.Unlock()
+
+	type submitOut struct {
+		resp *sync.SubmitOpResponse
+		hash oplog.Hash
+		err  error
+	}
+	resA1 := make(chan submitOut, 1)
+	go func() {
+		resp, h, err := subA.SubmitUserPut(ctx, controlplane.UserPut{
+			UserID: u1, DisplayName: &name, Status: controlplane.UserStatusActive, Time: now.Uint64() + 1,
+		})
+		resA1 <- submitOut{resp: resp, hash: h, err: err}
+	}()
+	<-enteredA1
+
+	respB2, _, err := subB.SubmitUserPut(ctx, controlplane.UserPut{
+		UserID: u2, DisplayName: &name, Status: controlplane.UserStatusActive, Time: now.Uint64() + 2,
+	})
+	if err != nil || respB2.Status != sync.SubmitAccepted {
+		t.Fatalf("subB SubmitUserPut during subA commit gap: resp=%+v err=%v", respB2, err)
+	}
+
+	close(releaseA1)
+	outA1 := <-resA1
+	if outA1.err != nil || outA1.resp == nil || outA1.resp.Status != sync.SubmitAccepted {
+		t.Fatalf("subA must not fail after authority accepted op1: out=%+v", outA1)
+	}
+	st, err := store.GetSigner(ctx, netHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.LastSeq != 2 || st.PendingOp != nil {
+		t.Fatalf("expected LastSeq=2 and nil PendingOp, got seq=%d pending=%v", st.LastSeq, st.PendingOp)
+	}
+
+	// 2. Rejected ClearPendingOp race across two Submitter instances:
+	// subA receives SubmitRejected for seq=3 and pauses before ClearPendingOp;
+	// subB resolves & clears seq=3 and commits op4 at seq=3.
+	enteredA3 := make(chan struct{})
+	releaseA3 := make(chan struct{})
+	muA.Lock()
+	rejectNext = true
+	afterAcceptPauseA = func() {
+		close(enteredA3)
+		<-releaseA3
+	}
+	muA.Unlock()
+
+	resA3 := make(chan submitOut, 1)
+	go func() {
+		resp, h, err := subA.SubmitUserPut(ctx, controlplane.UserPut{
+			UserID: u3, DisplayName: &name, Status: controlplane.UserStatusActive, Time: now.Uint64() + 3,
+		})
+		resA3 <- submitOut{resp: resp, hash: h, err: err}
+	}()
+	<-enteredA3
+
+	stPending, err := store.GetSigner(ctx, netHex)
+	if err != nil || stPending.PendingOp == nil {
+		t.Fatalf("expected pending op on seq=3: st=%+v err=%v", stPending, err)
+	}
+	var rejH oplog.Hash
+	bRej, _ := hex.DecodeString(stPending.PendingOp.OpHash)
+	copy(rejH[:], bRej)
+	muB.Lock()
+	rejectHashB = rejH
+	muB.Unlock()
+
+	respB4, _, err := subB.SubmitUserPut(ctx, controlplane.UserPut{
+		UserID: u4, DisplayName: &name, Status: controlplane.UserStatusActive, Time: now.Uint64() + 4,
+	})
+	if err != nil || respB4.Status != sync.SubmitAccepted {
+		t.Fatalf("subB after clearing rejected op3: resp=%+v err=%v", respB4, err)
+	}
+	muB.Lock()
+	rejectHashB = oplog.Hash{}
+	muB.Unlock()
+
+	close(releaseA3)
+	outA3 := <-resA3
+	if outA3.err != nil || outA3.resp == nil || outA3.resp.Status != sync.SubmitRejected {
+		t.Fatalf("subA rejected op3 must return (SubmitRejected, nil): out=%+v", outA3)
+	}
+
+	// 3. Concurrent ReservePendingOp race: subA pauses before ReservePendingOp(seq=4)
+	// while subB advances LastSeq to 4; subA retries at seq=5 and succeeds.
+	reserveEntered := make(chan struct{})
+	reserveRelease := make(chan struct{})
+	store.mu.Lock()
+	store.beforeReserve = func(uint64) {
+		close(reserveEntered)
+		<-reserveRelease
+	}
+	store.mu.Unlock()
+
+	resA5 := make(chan submitOut, 1)
+	go func() {
+		resp, h, err := subA.SubmitUserPut(ctx, controlplane.UserPut{
+			UserID: u5, DisplayName: &name, Status: controlplane.UserStatusActive, Time: now.Uint64() + 5,
+		})
+		resA5 <- submitOut{resp: resp, hash: h, err: err}
+	}()
+	<-reserveEntered
+
+	u6 := bytes.Repeat([]byte{0x66}, 16)
+	respB6, _, err := subB.SubmitUserPut(ctx, controlplane.UserPut{
+		UserID: u6, DisplayName: &name, Status: controlplane.UserStatusActive, Time: now.Uint64() + 6,
+	})
+	if err != nil || respB6.Status != sync.SubmitAccepted {
+		t.Fatalf("subB seq=4: resp=%+v err=%v", respB6, err)
+	}
+
+	close(reserveRelease)
+	outA5 := <-resA5
+	if outA5.err != nil || outA5.resp == nil || outA5.resp.Status != sync.SubmitAccepted {
+		t.Fatalf("subA retry after ReservePendingOp conflict: out=%+v", outA5)
+	}
+	st, err = store.GetSigner(ctx, netHex)
+	if err != nil || st.LastSeq != 5 || st.PendingOp != nil {
+		t.Fatalf("expected LastSeq=5 and nil PendingOp, got seq=%d pending=%v err=%v", st.LastSeq, st.PendingOp, err)
+	}
+}
+
+func TestSubmitterIsPendingOpCommittedLastSeqAdvance(t *testing.T) {
+	_, aums, netID, head, chainState, _, adminKey, now := newUsersChainFixture(t)
+	del, err := signing.NewDelegatedSigner(chainState, netID, head, adminKey, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netHex := hex.EncodeToString(netID[:])
+	kid := del.KeyID()
+	caller := sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(kid[:])}
+	clk := fixedDomainClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	ctx := context.Background()
+
+	runCase := func(t *testing.T, opInAuthority bool, syncOpsErr error) error {
+		t.Helper()
+		store := newMemSignerStore(controlplane.SignerState{
+			NetworkID:   netHex,
+			KeyID:       hex.EncodeToString(kid[:]),
+			KeyRole:     "admin",
+			Incarnation: 1,
+		})
+		authStore := sync.NewMemStore()
+		if _, err := authStore.AddAUMsAtomic(aums); err != nil {
+			t.Fatal(err)
+		}
+		auth := sync.NewAuthority(sync.AuthorityConfig{
+			NetworkID:   netID,
+			AuthorityID: [32]byte{0x0c},
+			Store:       authStore,
+			Clock:       fixedClock(now.Physical()),
+		})
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		client := &fakeAuthorityClient{
+			submitFn: func(req *sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
+				var resp *sync.SubmitOpResponse
+				if opInAuthority {
+					var err error
+					resp, err = auth.SubmitOp(caller, req)
+					if err != nil {
+						return nil, err
+					}
+				} else {
+					op, _ := oplog.Decode(req.Op)
+					oh, _ := op.Hash()
+					resp = &sync.SubmitOpResponse{
+						Version: sync.ProtocolVersion,
+						Status:  sync.SubmitAccepted,
+						OpHash:  oh[:],
+					}
+				}
+				close(entered)
+				<-release
+				return resp, nil
+			},
+			opsFn: func(req *sync.SyncOpsRequest) (*sync.SyncOpsResponse, error) {
+				if syncOpsErr != nil {
+					return nil, syncOpsErr
+				}
+				return auth.SyncOps(caller, req)
+			},
+		}
+
+		signer, err := controlplane.NewSigner(del, 0, oplog.Hash{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub, err := controlplane.NewSubmitter(signer, store, client, clk)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		errCh := make(chan error, 1)
+		name := "alice"
+		go func() {
+			_, _, err := sub.SubmitUserPut(ctx, controlplane.UserPut{
+				UserID: bytes.Repeat([]byte{0x41}, 16), DisplayName: &name, Status: controlplane.UserStatusActive, Time: now.Uint64() + 1,
+			})
+			errCh <- err
+		}()
+		<-entered
+
+		// Advance store past pending.Seq=1 to LastSeq=2 with a different op hash.
+		st, err := store.GetSigner(ctx, netHex)
+		if err != nil || st.PendingOp == nil {
+			t.Fatalf("expected pending op: st=%+v err=%v", st, err)
+		}
+		if err := store.ClearPendingOp(ctx, netHex, 1, 1, st.PendingOp.OpHash, clk.t); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpdateChainHead(ctx, netHex, 1, 0, 2, hex.EncodeToString(bytes.Repeat([]byte{0xee}, 32)), clk.t); err != nil {
+			t.Fatal(err)
+		}
+
+		close(release)
+		return <-errCh
+	}
+
+	if err := runCase(t, true, nil); err != nil {
+		t.Fatalf("LastSeq > pending.Seq with op in authority: got %v, want nil", err)
+	}
+	if err := runCase(t, false, nil); !errors.Is(err, controlplane.ErrAmbiguousSubmit) {
+		t.Fatalf("LastSeq > pending.Seq with op missing from authority: got %v, want ErrAmbiguousSubmit", err)
+	}
+	if err := runCase(t, true, errors.New("authority down")); !errors.Is(err, controlplane.ErrAmbiguousSubmit) {
+		t.Fatalf("LastSeq > pending.Seq with SyncOps failure: got %v, want ErrAmbiguousSubmit", err)
+	}
+}
+
+func TestSubmitterReserveRetryBackoffJitterCtxAndClearedPending(t *testing.T) {
+	_, aums, netID, head, chainState, _, adminKey, now := newUsersChainFixture(t)
+	del, err := signing.NewDelegatedSigner(chainState, netID, head, adminKey, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netHex := hex.EncodeToString(netID[:])
+	kid := del.KeyID()
+	caller := sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(kid[:])}
+	clk := fixedDomainClock{t: time.Unix(1_700_000_000, 0).UTC()}
+
+	t.Run("cleared_rejected_pending_does_not_terminate_early", func(t *testing.T) {
+		baseStore := newMemSignerStore(controlplane.SignerState{
+			NetworkID:   netHex,
+			KeyID:       hex.EncodeToString(kid[:]),
+			KeyRole:     "admin",
+			Incarnation: 1,
+		})
+		authStore := sync.NewMemStore()
+		if _, err := authStore.AddAUMsAtomic(aums); err != nil {
+			t.Fatal(err)
+		}
+		auth := sync.NewAuthority(sync.AuthorityConfig{
+			NetworkID: netID, AuthorityID: [32]byte{0x0d}, Store: authStore, Clock: fixedClock(now.Physical()),
+		})
+		client := &fakeAuthorityClient{
+			submitFn: func(req *sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
+				return auth.SubmitOp(caller, req)
+			},
+			opsFn: func(req *sync.SyncOpsRequest) (*sync.SyncOpsResponse, error) {
+				return auth.SyncOps(caller, req)
+			},
+		}
+
+		ctx := context.Background()
+		var delays []time.Duration
+		wrap := &clearOnConflictStore{SignerStore: baseStore}
+		signerW, err := controlplane.NewSigner(del, 0, oplog.Hash{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		subW, err := controlplane.NewSubmitter(signerW, wrap, client, clk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		controlplane.SetRetryWaitForTest(subW, func(_ context.Context, _ int, d time.Duration) error {
+			delays = append(delays, d)
+			return nil
+		})
+
+		name := "alice"
+		resp, _, err := subW.SubmitUserPut(ctx, controlplane.UserPut{
+			UserID: bytes.Repeat([]byte{0x42}, 16), DisplayName: &name, Status: controlplane.UserStatusActive, Time: now.Uint64() + 1,
+		})
+		if err != nil || resp == nil || resp.Status != sync.SubmitAccepted {
+			t.Fatalf("expected retry to succeed after foreign pending cleared as rejected: resp=%+v err=%v", resp, err)
+		}
+		if len(delays) != 1 || delays[0] <= 0 {
+			t.Fatalf("expected 1 backoff wait with positive delay, got %v", delays)
+		}
+	})
+
+	t.Run("backoff_respects_ctx_done_without_sleep", func(t *testing.T) {
+		store := newMemSignerStore(controlplane.SignerState{
+			NetworkID:   netHex,
+			KeyID:       hex.EncodeToString(kid[:]),
+			KeyRole:     "admin",
+			Incarnation: 1,
+		})
+		store.reserveErr = controlplane.ErrPendingOpExists
+		client := &fakeAuthorityClient{
+			submitFn: func(*sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
+				return nil, errors.New("should not be called")
+			},
+		}
+		signer, err := controlplane.NewSigner(del, 0, oplog.Hash{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub, err := controlplane.NewSubmitter(signer, store, client, clk)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var attempts []int
+		var delays []time.Duration
+		controlplane.SetRetryWaitForTest(sub, func(c context.Context, attempt int, d time.Duration) error {
+			attempts = append(attempts, attempt)
+			delays = append(delays, d)
+			if attempt == 1 {
+				cancel()
+			}
+			return c.Err()
+		})
+
+		name := "bob"
+		_, oh, err := sub.SubmitUserPut(ctx, controlplane.UserPut{
+			UserID: bytes.Repeat([]byte{0x43}, 16), DisplayName: &name, Status: controlplane.UserStatusActive, Time: now.Uint64() + 1,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if oh != (oplog.Hash{}) {
+			t.Fatalf("expected zero opHash on pre-reserve cancel, got %x", oh)
+		}
+		if len(attempts) != 2 || delays[0] <= 0 || delays[1] <= 0 {
+			t.Fatalf("unexpected retry attempts=%v delays=%v", attempts, delays)
+		}
+	})
+}
+
+type clearOnConflictStore struct {
+	controlplane.SignerStore
+	once bool
+}
+
+func (s *clearOnConflictStore) ReservePendingOp(ctx context.Context, networkID string, incarnation, expectedLastSeq uint64, pending controlplane.PendingOp) error {
+	if !s.once {
+		s.once = true
+		return controlplane.ErrPendingOpExists
+	}
+	return s.SignerStore.ReservePendingOp(ctx, networkID, incarnation, expectedLastSeq, pending)
+}
+
 func TestSubmitterSyncOplogCachesUnchangedState(t *testing.T) {
 	_, aums, netID, head, chainState, _, adminKey, now := newUsersChainFixture(t)
 	del, err := signing.NewDelegatedSigner(chainState, netID, head, adminKey, 1)
@@ -926,5 +1441,125 @@ func TestSubmitterSyncOplogCachesUnchangedState(t *testing.T) {
 	}
 	if snap3.OpCount != 2 {
 		t.Fatalf("new OpCount=%d, want 2", snap3.OpCount)
+	}
+}
+
+// faultySignerStore persists reservations but reports an error, or lets another
+// instance finish the op just before it is cleared.
+type faultySignerStore struct {
+	*memSignerStore
+	reserveErr  error
+	beforeClear func(networkID string, incarnation, seq uint64, opHash string)
+}
+
+func (f *faultySignerStore) ReservePendingOp(ctx context.Context, networkID string, incarnation, lastSeq uint64, pending controlplane.PendingOp) error {
+	if err := f.memSignerStore.ReservePendingOp(ctx, networkID, incarnation, lastSeq, pending); err != nil {
+		return err
+	}
+	return f.reserveErr
+}
+
+func (f *faultySignerStore) ClearPendingOp(ctx context.Context, networkID string, incarnation, seq uint64, opHash string, at time.Time) error {
+	if f.beforeClear != nil {
+		f.beforeClear(networkID, incarnation, seq, opHash)
+	}
+	return f.memSignerStore.ClearPendingOp(ctx, networkID, incarnation, seq, opHash, at)
+}
+
+func TestSubmitterAmbiguousReserveAndCommittedBeforeClear(t *testing.T) {
+	_, _, netID, head, chainState, _, adminKey, now := newUsersChainFixture(t)
+	del, err := signing.NewDelegatedSigner(chainState, netID, head, adminKey, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netHex := hex.EncodeToString(netID[:])
+	kid := del.KeyID()
+	clk := fixedDomainClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	ctx := context.Background()
+	name := "alice"
+
+	newSub := func(t *testing.T, store *faultySignerStore, client *fakeAuthorityClient) *controlplane.Submitter {
+		t.Helper()
+		signer, err := controlplane.NewSigner(del, 0, oplog.Hash{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub, err := controlplane.NewSubmitter(signer, store, client, clk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sub
+	}
+	newStore := func() *faultySignerStore {
+		return &faultySignerStore{memSignerStore: newMemSignerStore(controlplane.SignerState{
+			NetworkID: netHex, KeyID: hex.EncodeToString(kid[:]), KeyRole: "admin", Incarnation: 1,
+		})}
+	}
+	put := controlplane.UserPut{UserID: bytes.Repeat([]byte{0x01}, 16), DisplayName: &name, Status: controlplane.UserStatusActive, Time: now.Uint64() + 1}
+
+	t.Run("reserve error after persist keeps the op hash", func(t *testing.T) {
+		store := newStore()
+		store.reserveErr = errors.New("connection lost")
+		_, h, err := newSub(t, store, &fakeAuthorityClient{}).SubmitUserPut(ctx, put)
+		if !errors.Is(err, controlplane.ErrAmbiguousSubmit) || h == (oplog.Hash{}) {
+			t.Fatalf("got hash=%x err=%v, want non-zero hash and ErrAmbiguousSubmit", h, err)
+		}
+	})
+
+	t.Run("committed by another instance is not reported rejected", func(t *testing.T) {
+		store := newStore()
+		store.beforeClear = func(id string, incarnation, seq uint64, opHash string) {
+			if err := store.CommitPendingOp(ctx, id, incarnation, seq, opHash, clk.t); err != nil {
+				t.Error(err)
+			}
+		}
+		client := &fakeAuthorityClient{submitFn: func(*sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
+			return &sync.SubmitOpResponse{Version: sync.ProtocolVersion, Status: sync.SubmitRejected}, nil
+		}}
+		resp, _, err := newSub(t, store, client).SubmitUserPut(ctx, put)
+		if err != nil || resp == nil || resp.Status != sync.SubmitDuplicate {
+			t.Fatalf("got resp=%+v err=%v, want duplicate", resp, err)
+		}
+	})
+}
+
+// committingSignerStore lets another instance commit the op before the failed
+// reservation write is reported.
+type committingSignerStore struct{ *memSignerStore }
+
+func (c committingSignerStore) ReservePendingOp(ctx context.Context, networkID string, incarnation, lastSeq uint64, pending controlplane.PendingOp) error {
+	if err := c.memSignerStore.ReservePendingOp(ctx, networkID, incarnation, lastSeq, pending); err != nil {
+		return err
+	}
+	if err := c.CommitPendingOp(ctx, networkID, incarnation, pending.Seq, pending.OpHash, pending.CreatedAt); err != nil {
+		return err
+	}
+	return errors.New("connection lost")
+}
+
+func TestSubmitterReserveErrorAfterForeignCommitStaysAmbiguous(t *testing.T) {
+	_, _, netID, head, chainState, _, adminKey, now := newUsersChainFixture(t)
+	del, err := signing.NewDelegatedSigner(chainState, netID, head, adminKey, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kid := del.KeyID()
+	store := committingSignerStore{newMemSignerStore(controlplane.SignerState{
+		NetworkID: hex.EncodeToString(netID[:]), KeyID: hex.EncodeToString(kid[:]), KeyRole: "admin", Incarnation: 1,
+	})}
+	signer, err := controlplane.NewSigner(del, 0, oplog.Hash{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := controlplane.NewSubmitter(signer, store, &fakeAuthorityClient{}, fixedDomainClock{t: time.Unix(1_700_000_000, 0).UTC()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "alice"
+	_, h, err := sub.SubmitUserPut(context.Background(), controlplane.UserPut{
+		UserID: bytes.Repeat([]byte{0x01}, 16), DisplayName: &name, Status: controlplane.UserStatusActive, Time: now.Uint64() + 1,
+	})
+	if !errors.Is(err, controlplane.ErrAmbiguousSubmit) || h == (oplog.Hash{}) {
+		t.Fatalf("got hash=%x err=%v, want non-zero hash and ErrAmbiguousSubmit", h, err)
 	}
 }

@@ -3,6 +3,7 @@ package dbstore
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 
 	"meshvpn.local/admin-api/internal/domain"
 	"meshvpn.local/admin-api/internal/domain/controlplane"
+	"meshvpn.local/core/oplog"
 )
 
 // SignerStore implements controlplane.SignerStore using go.laravel.com/db.
@@ -100,11 +102,38 @@ func (SignerStore) ListNetworkIDs(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
-// GetSigner returns the stored signer state for networkID.
+type signerWithPendingRow struct {
+	NetworkID           string     `db:"network_id"`
+	KeyID               string     `db:"key_id"`
+	KeyRole             string     `db:"key_role"`
+	Incarnation         int64      `db:"incarnation"`
+	LastSeq             int64      `db:"last_seq"`
+	PrevOpHash          string     `db:"prev_op_hash"`
+	EncryptedPrivateKey []byte     `db:"encrypted_private_key"`
+	AuthorityPeersJSON  string     `db:"authority_peers_json"`
+	CreatedAt           time.Time  `db:"created_at"`
+	UpdatedAt           time.Time  `db:"updated_at"`
+	PendingIncarnation  *int64     `db:"pending_incarnation"`
+	PendingSeq          *int64     `db:"pending_seq"`
+	PendingOpHash       *string    `db:"pending_op_hash"`
+	PendingOpBytes      []byte     `db:"pending_op_bytes"`
+	PendingCreatedAt    *time.Time `db:"pending_created_at"`
+}
+
+// GetSigner returns the stored signer state and any pending op for networkID
+// from a single atomic snapshot.
 func (SignerStore) GetSigner(ctx context.Context, networkID string) (controlplane.SignerState, error) {
-	row, err := selectSigner(ctx, networkID, false)
+	row, err := db.SelectOne[signerWithPendingRow](ctx, `
+		select s.network_id, s.key_id, s.key_role, s.incarnation, s.last_seq, s.prev_op_hash,
+		       s.encrypted_private_key, s.authority_peers_json, s.created_at, s.updated_at,
+		       p.incarnation as pending_incarnation, p.seq as pending_seq, p.op_hash as pending_op_hash,
+		       p.op_bytes as pending_op_bytes, p.created_at as pending_created_at
+		from network_signers s
+		left join network_signer_pending_ops p on p.network_id = s.network_id
+		where s.network_id = ?
+	`, networkID)
 	if err != nil {
-		return controlplane.SignerState{}, err
+		return controlplane.SignerState{}, mapDBError(err)
 	}
 	var peers []controlplane.AuthorityPeer
 	if row.AuthorityPeersJSON != "" {
@@ -112,9 +141,20 @@ func (SignerStore) GetSigner(ctx context.Context, networkID string) (controlplan
 			return controlplane.SignerState{}, fmt.Errorf("decode authority_peers_json for network %s: %w", networkID, err)
 		}
 	}
-	pending, err := selectPendingOp(ctx, networkID)
-	if err != nil {
-		return controlplane.SignerState{}, err
+	var pending *controlplane.PendingOp
+	if row.PendingIncarnation != nil || row.PendingSeq != nil || row.PendingOpHash != nil || len(row.PendingOpBytes) > 0 {
+		if row.PendingIncarnation == nil || row.PendingSeq == nil || row.PendingOpHash == nil ||
+			*row.PendingIncarnation < 1 || *row.PendingSeq < 1 || len(*row.PendingOpHash) != 64 ||
+			len(row.PendingOpBytes) == 0 || row.PendingCreatedAt == nil {
+			return controlplane.SignerState{}, controlplane.ErrChainConflict
+		}
+		pending = &controlplane.PendingOp{
+			Incarnation: uint64(*row.PendingIncarnation),
+			Seq:         uint64(*row.PendingSeq),
+			OpHash:      *row.PendingOpHash,
+			Op:          bytes.Clone(row.PendingOpBytes),
+			CreatedAt:   row.PendingCreatedAt.UTC(),
+		}
 	}
 	return controlplane.SignerState{
 		NetworkID:           row.NetworkID,
@@ -417,7 +457,8 @@ func (SignerStore) CommitPendingOp(ctx context.Context, networkID string, incarn
 	})
 }
 
-// ClearPendingOp removes a rejected pending op without advancing the chain head.
+// ClearPendingOp removes a rejected pending op without advancing the chain head
+// and releases any matching device slot reservation for that rejected op.
 func (SignerStore) ClearPendingOp(ctx context.Context, networkID string, incarnation, seq uint64, opHash string, updatedAt time.Time) error {
 	if incarnation < 1 || seq < 1 || incarnation > math.MaxInt64 || seq > math.MaxInt64 || len(opHash) != 64 {
 		return controlplane.ErrChainConflict
@@ -432,6 +473,20 @@ func (SignerStore) ClearPendingOp(ctx context.Context, networkID string, incarna
 	return db.Transaction(ctx, func(txCtx context.Context) error {
 		if _, err := selectSigner(txCtx, networkID, true); err != nil {
 			return err
+		}
+		type pendingBytesRow struct {
+			OpBytes []byte `db:"op_bytes"`
+		}
+		pRow, err := db.SelectOne[pendingBytesRow](txCtx,
+			"select op_bytes from network_signer_pending_ops where network_id = ? and incarnation = ? and seq = ? and op_hash = ?",
+			networkID, incarnationDB, seqDB, opHash,
+		)
+		if err != nil {
+			var notFound *db.NotFoundError
+			if errors.As(err, &notFound) {
+				return controlplane.ErrChainConflict
+			}
+			return mapDBError(err)
 		}
 		res, err := db.Exec(txCtx,
 			"delete from network_signer_pending_ops where network_id = ? and incarnation = ? and seq = ? and op_hash = ?",
@@ -452,6 +507,18 @@ func (SignerStore) ClearPendingOp(ctx context.Context, networkID string, incarna
 			now, networkID,
 		); err != nil {
 			return mapDBError(err)
+		}
+		if op, decErr := oplog.Decode(pRow.OpBytes); decErr == nil &&
+			op.Body.Entity.Type == oplog.EntityDevice &&
+			op.Body.Action == oplog.ActionPut &&
+			len(op.Body.Entity.ID) > 0 {
+			deviceID := hex.EncodeToString(op.Body.Entity.ID)
+			if _, err := db.Exec(txCtx,
+				"delete from device_slot_reservations where network_id = ? and device_id = ?",
+				networkID, deviceID,
+			); err != nil {
+				return mapDBError(err)
+			}
 		}
 		return nil
 	})

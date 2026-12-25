@@ -906,3 +906,413 @@ func TestUsersStoreConcurrentMutationsAcrossInstances(t *testing.T) {
 		t.Fatalf("compiled users=%d devices=%d, want 1 user (%s) and %d devices", len(cst.Users), len(cst.Devices), alice.ID, wins.Load())
 	}
 }
+
+type barrierDBAuthClient struct {
+	*dbAuthClient
+	mu             gosync.Mutex
+	afterSubmitFn  func(req *sync.SubmitOpRequest, resp *sync.SubmitOpResponse)
+	rejectSubmitFn func(req *sync.SubmitOpRequest) (bool, oplog.Hash)
+}
+
+func (c *barrierDBAuthClient) SubmitOp(ctx context.Context, req *sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
+	c.mu.Lock()
+	rejFn := c.rejectSubmitFn
+	afterFn := c.afterSubmitFn
+	c.afterSubmitFn = nil
+	c.mu.Unlock()
+
+	if rejFn != nil {
+		if reject, oh := rejFn(req); reject {
+			resp := &sync.SubmitOpResponse{
+				Version: sync.ProtocolVersion,
+				Status:  sync.SubmitRejected,
+				OpHash:  oh[:],
+				Reason:  "deterministic_test_reject",
+			}
+			if afterFn != nil {
+				afterFn(req, resp)
+			}
+			return resp, nil
+		}
+	}
+
+	resp, err := c.dbAuthClient.SubmitOp(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if afterFn != nil {
+		afterFn(req, resp)
+	}
+	return resp, nil
+}
+
+func (a *dbTestAuthority) makeSubmitterWithClient(ctx context.Context, t *testing.T, client controlplane.AuthorityClient) *controlplane.Submitter {
+	t.Helper()
+	kid := a.adminDel.KeyID()
+	st, err := (dbstore.SignerStore{}).GetSigner(ctx, a.netHex)
+	if errors.Is(err, domain.ErrNotFound) {
+		st = controlplane.SignerState{
+			NetworkID:           a.netHex,
+			KeyID:               hex.EncodeToString(kid[:]),
+			KeyRole:             "admin",
+			Incarnation:         1,
+			EncryptedPrivateKey: make([]byte, 61),
+		}
+		if err := (dbstore.SignerStore{}).SaveSigner(ctx, st); err != nil {
+			t.Fatal(err)
+		}
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	var prev oplog.Hash
+	if st.LastSeq > 0 {
+		b, err := hex.DecodeString(st.PrevOpHash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		copy(prev[:], b)
+	}
+	signer, err := controlplane.NewSigner(a.adminDel, st.LastSeq, prev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := controlplane.NewSubmitter(signer, dbstore.SignerStore{}, client, fixedDomainClock(a.now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sub
+}
+
+func TestUsersStoreDeterministicCrossInstanceCommitAndProjectionRaces(t *testing.T) {
+	dbURL, _ := testenv.NewIsolatedDB(t, "users_det_race")
+	ctxA, _ := openSharedDBInstance(t, dbURL, true)
+	ctxB, _ := openSharedDBInstance(t, dbURL, false)
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	auth := newDBTestAuthority(t, now)
+	seedUsersNetwork(ctxA, t, auth.netHex, now)
+
+	kid := auth.adminDel.KeyID()
+	caller := sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(kid[:])}
+	clientA := &barrierDBAuthClient{dbAuthClient: &dbAuthClient{auth: auth, caller: caller}}
+	clientB := &barrierDBAuthClient{dbAuthClient: &dbAuthClient{auth: auth, caller: caller}}
+
+	subA := auth.makeSubmitterWithClient(ctxA, t, clientA)
+	subB := auth.makeSubmitterWithClient(ctxB, t, clientB)
+
+	policy := authz.NewDefaultPolicy()
+	owner := &authz.Subject{
+		OperatorID: 1, Handle: "owner", GlobalRole: authz.RoleOwner,
+		NetworkRoles: map[string]authz.Role{auth.netHex: authz.RoleOwner},
+	}
+
+	svcA := users.NewService(dbstore.UsersStore{}, nil, func(context.Context, string) (users.Submitter, error) { return subA, nil }, policy, fixedDomainClock(now), &deterministicSeqReader{b: 1})
+	svcB := users.NewService(dbstore.UsersStore{}, nil, func(context.Context, string) (users.Submitter, error) { return subB, nil }, policy, fixedDomainClock(now), &deterministicSeqReader{b: 100})
+
+	pauseSvcAAndRunB := func(runA func() error, runB func() error) error {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		clientA.mu.Lock()
+		clientA.afterSubmitFn = func(*sync.SubmitOpRequest, *sync.SubmitOpResponse) {
+			close(entered)
+			<-release
+		}
+		clientA.mu.Unlock()
+
+		errACh := make(chan error, 1)
+		go func() {
+			errACh <- runA()
+		}()
+		<-entered
+
+		if err := runB(); err != nil {
+			close(release)
+			if errA := <-errACh; errA != nil {
+				return fmt.Errorf("concurrent B failed: %w (A: %w)", err, errA)
+			}
+			return fmt.Errorf("concurrent B failed: %w", err)
+		}
+		close(release)
+		return <-errACh
+	}
+
+	// 1. CreateUser race: svcA creates alice and pauses post-SubmitOp; svcB resolves & commits
+	// alice's pending op, creates bob, and projects both into the shared DB.
+	var alice, bob users.User
+	if err := pauseSvcAAndRunB(
+		func() error {
+			var err error
+			alice, err = svcA.CreateUser(ctxA, owner, auth.netHex, users.CreateUserInput{DisplayName: "alice"}, "192.0.2.1")
+			return err
+		},
+		func() error {
+			var err error
+			bob, err = svcB.CreateUser(ctxB, owner, auth.netHex, users.CreateUserInput{DisplayName: "bob"}, "192.0.2.2")
+			return err
+		},
+	); err != nil {
+		t.Fatalf("CreateUser deterministic cross-instance race: %v", err)
+	}
+	if alice.ID == "" || bob.ID == "" || alice.ID == bob.ID {
+		t.Fatalf("unexpected users after CreateUser race: alice=%+v bob=%+v", alice, bob)
+	}
+
+	// 2. CreateDevice race: svcA creates devA on alice and pauses post-SubmitOp; svcB
+	// resolves & commits devA's pending op, creates devB on alice, and advances projection.
+	var devA, devB users.Device
+	if err := pauseSvcAAndRunB(
+		func() error {
+			var err error
+			devA, err = svcA.CreateDevice(ctxA, owner, auth.netHex, alice.ID, users.CreateDeviceInput{
+				Kind: users.DeviceKindLinux, Label: "dev-a", Manual: true,
+			}, "192.0.2.1")
+			return err
+		},
+		func() error {
+			var err error
+			devB, err = svcB.CreateDevice(ctxB, owner, auth.netHex, alice.ID, users.CreateDeviceInput{
+				Kind: users.DeviceKindAndroid, Label: "dev-b", Manual: true,
+			}, "192.0.2.2")
+			return err
+		},
+	); err != nil {
+		t.Fatalf("CreateDevice deterministic cross-instance race: %v", err)
+	}
+	if devA.ID == devB.ID || devA.Slot == devB.Slot || devA.Slot > 1 || devB.Slot > 1 {
+		t.Fatalf("unexpected devices/slots after CreateDevice race: devA=%+v devB=%+v", devA, devB)
+	}
+
+	// 3. UpdateUser race: svcA updates alice's displayName and pauses post-SubmitOp;
+	// svcB commits alice's update and updates bob, advancing projection.
+	var aliceUpd users.User
+	if err := pauseSvcAAndRunB(
+		func() error {
+			var err error
+			newName := "alice-renamed"
+			aliceUpd, err = svcA.UpdateUser(ctxA, owner, auth.netHex, alice.ID, users.UpdateUserInput{DisplayName: &newName}, "192.0.2.1")
+			return err
+		},
+		func() error {
+			newName := "bob-renamed"
+			_, err := svcB.UpdateUser(ctxB, owner, auth.netHex, bob.ID, users.UpdateUserInput{DisplayName: &newName}, "192.0.2.2")
+			return err
+		},
+	); err != nil {
+		t.Fatalf("UpdateUser deterministic cross-instance race: %v", err)
+	}
+	if aliceUpd.DisplayName != "alice-renamed" {
+		t.Fatalf("expected alice-renamed, got %+v", aliceUpd)
+	}
+
+	// 4. RevokeDevice race: svcA revokes devA and pauses post-SubmitOp;
+	// svcB commits devA's revocation and revokes devB, advancing projection.
+	if err := pauseSvcAAndRunB(
+		func() error {
+			return svcA.RevokeDevice(ctxA, owner, auth.netHex, devA.ID, users.RevokeDeviceInput{Mode: users.RevokeModeRevoke}, "192.0.2.1")
+		},
+		func() error {
+			return svcB.RevokeDevice(ctxB, owner, auth.netHex, devB.ID, users.RevokeDeviceInput{Mode: users.RevokeModeTombstone}, "192.0.2.2")
+		},
+	); err != nil {
+		t.Fatalf("RevokeDevice deterministic cross-instance race: %v", err)
+	}
+
+	// 5. RevokeUser race: svcA revokes alice and pauses post-SubmitOp;
+	// svcB commits alice's revocation and revokes bob, advancing projection.
+	if err := pauseSvcAAndRunB(
+		func() error {
+			return svcA.RevokeUser(ctxA, owner, auth.netHex, alice.ID, "192.0.2.1")
+		},
+		func() error {
+			return svcB.RevokeUser(ctxB, owner, auth.netHex, bob.ID, "192.0.2.2")
+		},
+	); err != nil {
+		t.Fatalf("RevokeUser deterministic cross-instance race: %v", err)
+	}
+
+	// 6. Rejected CreateDevice ClearPendingOp race: ensure rejected pending op cleared
+	// by svcB releases svcA's slot reservation without ErrChainConflict masking rejection.
+	carol, err := svcA.CreateUser(ctxA, owner, auth.netHex, users.CreateUserInput{DisplayName: "carol"}, "192.0.2.1")
+	if err != nil {
+		t.Fatalf("CreateUser carol: %v", err)
+	}
+	var rejHash oplog.Hash
+	rejEntered := make(chan struct{})
+	rejRelease := make(chan struct{})
+	clientA.mu.Lock()
+	clientA.rejectSubmitFn = func(req *sync.SubmitOpRequest) (bool, oplog.Hash) {
+		op, decErr := oplog.Decode(req.Op)
+		if decErr != nil {
+			return false, oplog.Hash{}
+		}
+		oh, _ := op.Hash()
+		rejHash = oh
+		return true, oh
+	}
+	clientA.afterSubmitFn = func(*sync.SubmitOpRequest, *sync.SubmitOpResponse) {
+		close(rejEntered)
+		<-rejRelease
+	}
+	clientA.mu.Unlock()
+
+	errRejCh := make(chan error, 1)
+	go func() {
+		_, err := svcA.CreateDevice(ctxA, owner, auth.netHex, carol.ID, users.CreateDeviceInput{
+			Kind: users.DeviceKindLinux, Label: "rejected-dev", Manual: true,
+		}, "192.0.2.1")
+		errRejCh <- err
+	}()
+	<-rejEntered
+	clientA.mu.Lock()
+	clientA.rejectSubmitFn = nil
+	clientA.mu.Unlock()
+
+	clientB.mu.Lock()
+	clientB.rejectSubmitFn = func(req *sync.SubmitOpRequest) (bool, oplog.Hash) {
+		op, decErr := oplog.Decode(req.Op)
+		if decErr != nil {
+			return false, oplog.Hash{}
+		}
+		oh, _ := op.Hash()
+		if oh == rejHash {
+			return true, oh
+		}
+		return false, oplog.Hash{}
+	}
+	clientB.mu.Unlock()
+
+	carolDev, err := svcB.CreateDevice(ctxB, owner, auth.netHex, carol.ID, users.CreateDeviceInput{
+		Kind: users.DeviceKindLinux, Label: "carol-dev", Manual: true,
+	}, "192.0.2.2")
+	if err != nil {
+		close(rejRelease)
+		t.Fatalf("svcB CreateDevice after clearing rejected pending op: %v", err)
+	}
+	clientB.mu.Lock()
+	clientB.rejectSubmitFn = nil
+	clientB.mu.Unlock()
+
+	close(rejRelease)
+	if rejErr := <-errRejCh; !errors.Is(rejErr, domain.ErrConflict) {
+		t.Fatalf("rejected CreateDevice err=%v, want ErrConflict", rejErr)
+	}
+
+	// Verify carol's rejected slot reservation was released (next device takes contiguous slot).
+	carolDev2, err := svcA.CreateDevice(ctxA, owner, auth.netHex, carol.ID, users.CreateDeviceInput{
+		Kind: users.DeviceKindAndroid, Label: "carol-dev2", Manual: true,
+	}, "192.0.2.1")
+	if err != nil {
+		t.Fatalf("carol second CreateDevice: %v", err)
+	}
+	if carolDev.Slot == carolDev2.Slot {
+		t.Fatalf("duplicate slot %d on carol", carolDev.Slot)
+	}
+
+	// Final verification: DB matches compiled oplog state.
+	aliceGot, err := (dbstore.UsersStore{}).GetUser(ctxA, auth.netHex, alice.ID)
+	if err != nil || !aliceGot.Revoked {
+		t.Fatalf("alice must be revoked in DB: %+v err=%v", aliceGot, err)
+	}
+	bobGot, err := (dbstore.UsersStore{}).GetUser(ctxA, auth.netHex, bob.ID)
+	if err != nil || !bobGot.Revoked {
+		t.Fatalf("bob must be revoked in DB: %+v err=%v", bobGot, err)
+	}
+	carolDevs, err := (dbstore.UsersStore{}).ListDevices(ctxA, auth.netHex, carol.ID)
+	if err != nil || len(carolDevs) != 2 {
+		t.Fatalf("carol devices count=%d err=%v, want 2", len(carolDevs), err)
+	}
+
+	// 7. Ambiguous CreateDevice op later rejected by another instance must release
+	// the original device_slot_reservations row via ClearPendingOp so the slot is not leaked.
+	errClientA := &ambiguousOnceAuthClient{dbAuthClient: clientA.dbAuthClient}
+	subAAmbig := auth.makeSubmitterWithClient(ctxA, t, errClientA)
+	svcAAmbig := users.NewService(dbstore.UsersStore{}, nil, func(context.Context, string) (users.Submitter, error) { return subAAmbig, nil }, policy, fixedDomainClock(now), &deterministicSeqReader{b: 200})
+
+	dave, err := svcAAmbig.CreateUser(ctxA, owner, auth.netHex, users.CreateUserInput{DisplayName: "dave"}, "192.0.2.1")
+	if err != nil {
+		t.Fatalf("CreateUser dave: %v", err)
+	}
+	errClientA.failNext = true
+	_, err = svcAAmbig.CreateDevice(ctxA, owner, auth.netHex, dave.ID, users.CreateDeviceInput{
+		Kind: users.DeviceKindLinux, Label: "ambig-rejected-dev", Manual: true,
+	}, "192.0.2.1")
+	if !errors.Is(err, domain.ErrUnavailable) {
+		t.Fatalf("ambiguous CreateDevice err=%v, want ErrUnavailable", err)
+	}
+
+	// Verify slot 0 is reserved in device_slot_reservations while pending op exists.
+	var resvCount int64
+	type cntRow struct {
+		C int64 `db:"c"`
+	}
+	rowCnt, err := db.SelectOne[cntRow](ctxA, "select count(*) as c from device_slot_reservations where network_id = ? and user_id = ?", auth.netHex, dave.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resvCount = rowCnt.C
+	if resvCount != 1 {
+		t.Fatalf("expected 1 device_slot_reservations row before cross-instance reject, got %d", resvCount)
+	}
+
+	// Instance B runs another mutation; it resolves svcA's pending op, receives SubmitRejected,
+	// and ClearPendingOp must free dave's slot 0 reservation.
+	stDavePending, err := (dbstore.SignerStore{}).GetSigner(ctxB, auth.netHex)
+	if err != nil || stDavePending.PendingOp == nil {
+		t.Fatalf("expected pending op from svcA: %+v err=%v", stDavePending, err)
+	}
+	var daveRejHash oplog.Hash
+	bDaveRej, _ := hex.DecodeString(stDavePending.PendingOp.OpHash)
+	copy(daveRejHash[:], bDaveRej)
+	clientB.mu.Lock()
+	clientB.rejectSubmitFn = func(req *sync.SubmitOpRequest) (bool, oplog.Hash) {
+		op, decErr := oplog.Decode(req.Op)
+		if decErr != nil {
+			return false, oplog.Hash{}
+		}
+		oh, _ := op.Hash()
+		if oh == daveRejHash {
+			return true, oh
+		}
+		return false, oplog.Hash{}
+	}
+	clientB.mu.Unlock()
+
+	if _, err := svcB.CreateUser(ctxB, owner, auth.netHex, users.CreateUserInput{DisplayName: "erin"}, "192.0.2.2"); err != nil {
+		t.Fatalf("svcB CreateUser resolving rejected device pending op: %v", err)
+	}
+	clientB.mu.Lock()
+	clientB.rejectSubmitFn = nil
+	clientB.mu.Unlock()
+
+	rowCntAfter, err := db.SelectOne[cntRow](ctxA, "select count(*) as c from device_slot_reservations where network_id = ? and user_id = ?", auth.netHex, dave.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rowCntAfter.C != 0 {
+		t.Fatalf("expected device_slot_reservations freed after cross-instance ClearPendingOp, got %d", rowCntAfter.C)
+	}
+	daveDev, err := svcA.CreateDevice(ctxA, owner, auth.netHex, dave.ID, users.CreateDeviceInput{
+		Kind: users.DeviceKindLinux, Label: "dave-slot0", Manual: true,
+	}, "192.0.2.1")
+	if err != nil || daveDev.Slot != 0 {
+		t.Fatalf("expected dave's next device to reuse freed slot 0: dev=%+v err=%v", daveDev, err)
+	}
+
+	_, cst := auth.eval(t, now.Add(5*time.Second))
+	if len(cst.Users) != 3 || len(cst.Devices) != 3 {
+		t.Fatalf("compiled users=%d devices=%d, want 3 users and 3 devices", len(cst.Users), len(cst.Devices))
+	}
+}
+
+type ambiguousOnceAuthClient struct {
+	*dbAuthClient
+	failNext bool
+}
+
+func (c *ambiguousOnceAuthClient) SubmitOp(ctx context.Context, req *sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
+	if c.failNext {
+		c.failNext = false
+		return nil, fmt.Errorf("%w: connection reset after dispatch", controlplane.ErrAmbiguousSubmit)
+	}
+	return c.dbAuthClient.SubmitOp(ctx, req)
+}

@@ -220,7 +220,9 @@ paths:
         creator-derived `EntityUser` Put op using a delegated `users:create`
         (ADR-0041 addendum) or non-root `admin` `users:write` key. Fails closed
         with 503 if the delegated signer is unconfigured, expired, revoked,
-        lacks the required scope, or if authority submission is ambiguous.
+        lacks the required scope, if authority submission is ambiguous, or if
+        an accepted operation cannot be confirmed from a fresh authority
+        snapshot (`code: service_unavailable`).
       parameters:
         - $ref: "#/components/parameters/NetworkId"
       requestBody:
@@ -284,7 +286,9 @@ paths:
         `EntityUser` Put op. Under a `users:create`-only service key (ADR-0041
         addendum), only users created by that same key may be amended; foreign
         users fail closed with 503. Under a delegated `admin` `users:write`
-        key, any unrevoked user may be amended.
+        key, any unrevoked user may be amended. Returns 503
+        (`code: service_unavailable`) if an accepted operation cannot be
+        confirmed from a fresh authority snapshot.
       parameters:
         - $ref: "#/components/parameters/NetworkId"
         - $ref: "#/components/parameters/UserId"
@@ -325,7 +329,9 @@ paths:
         shared `users:mutate` bucket (60 requests/min). Signs and submits an
         `EntityUser` Tombstone op (`users:write` oplog scope, permitted only on
         delegated non-root `admin` keys; `users:create`-only service keys fail
-        closed with 503 per ADR-0041 addendum).
+        closed with 503 per ADR-0041 addendum). Returns 503
+        (`code: service_unavailable`) if an accepted operation cannot be
+        confirmed from a fresh authority snapshot.
       parameters:
         - $ref: "#/components/parameters/NetworkId"
         - $ref: "#/components/parameters/UserId"
@@ -382,7 +388,9 @@ paths:
         created by the same key; otherwise fails closed with 503. Enrollment
         invite tokens (`bundle_token`) are not minted here because
         `sub_secret[g]` (`users:secrets`) is never held by the API backend
-        (ADR-0041 section 4).
+        (ADR-0041 section 4). Returns 503 (`code: service_unavailable`) if an
+        accepted operation cannot be confirmed from a fresh authority snapshot
+        (the allocated device slot reservation is preserved).
       parameters:
         - $ref: "#/components/parameters/NetworkId"
         - $ref: "#/components/parameters/UserId"
@@ -425,7 +433,8 @@ paths:
         `EntityDevice` Revoke (default, permanent) or Tombstone op
         (`users:write` oplog scope, permitted only on delegated non-root
         `admin` keys; `users:create`-only service keys fail closed with 503 per
-        ADR-0041 addendum).
+        ADR-0041 addendum). Returns 503 (`code: service_unavailable`) if an
+        accepted operation cannot be confirmed from a fresh authority snapshot.
       parameters:
         - $ref: "#/components/parameters/NetworkId"
         - $ref: "#/components/parameters/DeviceId"
@@ -837,7 +846,10 @@ components:
           schema:
             $ref: "#/components/schemas/ApiError"
     ServiceUnavailable:
-      description: Required signer or authority dependency is unavailable, or submit outcome is ambiguous.
+      description: >-
+        Required signer or authority dependency is unavailable, submit outcome
+        is ambiguous, or an accepted operation could not be confirmed from a
+        fresh authority snapshot (`code: service_unavailable`).
       content:
         application/json:
           schema:

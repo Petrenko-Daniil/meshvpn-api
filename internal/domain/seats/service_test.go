@@ -501,3 +501,68 @@ func TestIssueSeatReservationRetentionAndRelease(t *testing.T) {
 		t.Fatalf("expected epoch 1 after rejection, got %d", lease.LeaseEpoch)
 	}
 }
+
+type cancelCheckingSeatsStore struct {
+	*memSeatsStore
+}
+
+func (c *cancelCheckingSeatsStore) ReleaseSeatReservation(ctx context.Context, networkID, resourceID, seatID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.memSeatsStore.ReleaseSeatReservation(ctx, networkID, resourceID, seatID)
+}
+
+func TestIssueSeatCancelAndRejectedCtxRelease(t *testing.T) {
+	ctx := context.Background()
+	netID := "net-alpha"
+	resID := strings.Repeat("aa", 16)
+	nodeA := strings.Repeat("bb", 32)
+	now := time.Unix(1_700_000_000, 0).UTC()
+
+	base := newMemSeatsStore()
+	base.resources[base.key(netID, resID)] = seats.Resource{
+		ID: resID, Label: "pool-a", Kind: "ext_sub", Delivery: "gateway",
+		CapacityMode: "unlimited", SourceGen: 1, Status: "active", Tags: []string{}, UpdatedAt: now.UnixMilli(),
+	}
+	store := &cancelCheckingSeatsStore{memSeatsStore: base}
+	owner := &authz.Subject{
+		OperatorID: 1, Handle: "op-owner", GlobalRole: authz.RoleOwner,
+		NetworkRoles: map[string]authz.Role{netID: authz.RoleOwner},
+	}
+
+	sub := &hookSubmitter{}
+	svc := seats.NewService(store, &memAuditor{}, func(context.Context, string) (seats.Submitter, error) {
+		return sub, nil
+	}, authz.NewDefaultPolicy(), fixedClock(now))
+
+	// Pre-reserve cancel (zero opHash) releases seat reservation even with canceled ctx.
+	reqCtx1, cancel1 := context.WithCancel(ctx)
+	sub.fn = func(controlplane.SeatLeasePut) (*sync.SubmitOpResponse, oplog.Hash, error) {
+		cancel1()
+		return nil, oplog.Hash{}, context.Canceled
+	}
+	if _, err := svc.IssueSeat(reqCtx1, owner, netID, resID, seats.CreateSeatLeaseInput{
+		SeatIdx: 0, HolderKind: seats.HolderKindNode, HolderID: nodeA,
+	}, "192.0.2.10"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-reserve cancel: got %v, want context.Canceled", err)
+	}
+	if len(base.reservations) != 0 {
+		t.Fatalf("expected seat reservation released on pre-reserve cancel, got %+v", base.reservations)
+	}
+
+	// SubmitRejected with canceled ctx still releases seat reservation via WithoutCancel.
+	reqCtx2, cancel2 := context.WithCancel(ctx)
+	sub.fn = func(controlplane.SeatLeasePut) (*sync.SubmitOpResponse, oplog.Hash, error) {
+		cancel2()
+		return &sync.SubmitOpResponse{Version: sync.ProtocolVersion, Status: sync.SubmitRejected, Reason: "policy"}, oplog.Hash{0x11}, nil
+	}
+	if _, err := svc.IssueSeat(reqCtx2, owner, netID, resID, seats.CreateSeatLeaseInput{
+		SeatIdx: 0, HolderKind: seats.HolderKindNode, HolderID: nodeA,
+	}, "192.0.2.10"); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("rejected with canceled ctx: got %v, want ErrConflict", err)
+	}
+	if len(base.reservations) != 0 {
+		t.Fatalf("expected seat reservation released on SubmitRejected with canceled ctx, got %+v", base.reservations)
+	}
+}
