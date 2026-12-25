@@ -17,14 +17,18 @@ const (
 	idNonceLen     = 16
 	boxKeyLen      = 32
 
-	// UserStatusActive and UserStatusSuspended match spec/oplog User field 2.
-	UserStatusActive    uint64 = 1
+	// UserStatusActive matches spec/oplog User field 2 for an active user.
+	UserStatusActive uint64 = 1
+	// UserStatusSuspended matches spec/oplog User field 2 for a suspended user.
 	UserStatusSuspended uint64 = 2
 
-	// DeviceKind* constants match spec/oplog Device field 3.
+	// DeviceKindAndroid matches spec/oplog Device field 3 for Android devices.
 	DeviceKindAndroid uint64 = 1
+	// DeviceKindWindows matches spec/oplog Device field 3 for Windows devices.
 	DeviceKindWindows uint64 = 2
-	DeviceKindLinux   uint64 = 3
+	// DeviceKindLinux matches spec/oplog Device field 3 for Linux devices.
+	DeviceKindLinux uint64 = 3
+	// DeviceKindOpenWrt matches spec/oplog Device field 3 for OpenWrt devices.
 	DeviceKindOpenWrt uint64 = 4
 )
 

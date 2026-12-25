@@ -70,9 +70,9 @@ func (s *Submitter) SyncOplog(ctx context.Context) (*OplogSnapshot, error) {
 
 // SyncOplogWithWatermark fetches the network's verified trust chain and full
 // op set, failing closed if the authority summary or collected ops do not
-// cover min.
-func (s *Submitter) SyncOplogWithWatermark(ctx context.Context, min *ProjectionWatermark) (*OplogSnapshot, error) {
-	return SyncNetworkOplogWithWatermark(ctx, s.client, s.signer.NetworkID(), min)
+// cover minWatermark.
+func (s *Submitter) SyncOplogWithWatermark(ctx context.Context, minWatermark *ProjectionWatermark) (*OplogSnapshot, error) {
+	return SyncNetworkOplogWithWatermark(ctx, s.client, s.signer.NetworkID(), minWatermark)
 }
 
 // SubmitSeatLeasePut reserves the next chain slot with the signed

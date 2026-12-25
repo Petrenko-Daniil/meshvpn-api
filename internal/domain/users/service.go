@@ -179,7 +179,7 @@ func (s *Service) ProjectAllNetworks(ctx context.Context) ProjectReport {
 }
 
 type watermarkSyncer interface {
-	SyncOplogWithWatermark(ctx context.Context, min *controlplane.ProjectionWatermark) (*controlplane.OplogSnapshot, error)
+	SyncOplogWithWatermark(ctx context.Context, minWatermark *controlplane.ProjectionWatermark) (*controlplane.OplogSnapshot, error)
 }
 
 func (s *Service) projectFromSubmitter(ctx context.Context, networkID string, submitter Submitter) (*Projection, error) {

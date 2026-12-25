@@ -382,6 +382,13 @@ func (UsersStore) GetProjectionWatermark(ctx context.Context, networkID string) 
 	return selectProjectionWatermark(ctx, networkID, false)
 }
 
+func uint64ToInt64(v uint64, field string) (int64, error) {
+	if v > math.MaxInt64 {
+		return 0, &domain.ValidationError{Field: field, Message: field + " exceeds int64 range"}
+	}
+	return int64(v), nil
+}
+
 // ApplyProjection atomically replaces the projected users and devices rows for
 // networkID with proj inside a transaction locked per network. It rejects any
 // snapshot whose watermark does not cover the stored watermark or that would
@@ -540,6 +547,14 @@ func (UsersStore) ApplyProjection(ctx context.Context, networkID string, proj *u
 		}
 
 		for _, u := range allUsers {
+			credGen, err := uint64ToInt64(u.CredGen, "credGen")
+			if err != nil {
+				return err
+			}
+			opTime, err := uint64ToInt64(u.OpTime, "opTime")
+			if err != nil {
+				return err
+			}
 			groupsJSON, tagsJSON, err := encodeUserArrays(u)
 			if err != nil {
 				return err
@@ -554,7 +569,7 @@ func (UsersStore) ApplyProjection(ctx context.Context, networkID string, proj *u
 				"user_id":        u.ID,
 				"display_name":   u.DisplayName,
 				"status":         u.Status,
-				"cred_gen":       int64(u.CredGen),
+				"cred_gen":       credGen,
 				"cred_grace_sec": u.CredGraceSec,
 				"groups_json":    groupsJSON,
 				"tags_json":      tagsJSON,
@@ -563,7 +578,7 @@ func (UsersStore) ApplyProjection(ctx context.Context, networkID string, proj *u
 				"id_nonce":       u.IDNonce,
 				"create_op_hash": u.CreateOpHash,
 				"op_hash":        u.OpHash,
-				"op_time":        int64(u.OpTime),
+				"op_time":        opTime,
 				"updated_at_ms":  u.UpdatedAt,
 				"created_at":     created,
 				"updated_at":     updated,
@@ -573,6 +588,18 @@ func (UsersStore) ApplyProjection(ctx context.Context, networkID string, proj *u
 		}
 
 		for _, d := range allDevices {
+			slot, err := uint64ToInt64(d.Slot, "slot")
+			if err != nil {
+				return err
+			}
+			slotGen, err := uint64ToInt64(d.SlotGen, "slotGen")
+			if err != nil {
+				return err
+			}
+			opTime, err := uint64ToInt64(d.OpTime, "opTime")
+			if err != nil {
+				return err
+			}
 			updated := time.UnixMilli(d.UpdatedAt).UTC()
 			created := updated
 			if prev, ok := existingDevCreated[d.ID]; ok && !prev.IsZero() {
@@ -585,15 +612,15 @@ func (UsersStore) ApplyProjection(ctx context.Context, networkID string, proj *u
 				"kind":           d.Kind,
 				"label":          d.Label,
 				"box_key":        d.BoxKey,
-				"slot":           int64(d.Slot),
-				"slot_gen":       int64(d.SlotGen),
+				"slot":           slot,
+				"slot_gen":       slotGen,
 				"slot_grace_sec": d.SlotGraceSec,
 				"manual":         d.Manual,
 				"revoked":        d.Revoked,
 				"creator_key":    d.CreatorKey,
 				"id_nonce":       d.IDNonce,
 				"op_hash":        d.OpHash,
-				"op_time":        int64(d.OpTime),
+				"op_time":        opTime,
 				"updated_at_ms":  d.UpdatedAt,
 				"created_at":     created,
 				"updated_at":     updated,
@@ -634,6 +661,14 @@ func (UsersStore) ApplyProjection(ctx context.Context, networkID string, proj *u
 			headHex = hex.EncodeToString(proj.Watermark.ChainHead[:])
 		}
 		digestHex := hex.EncodeToString(proj.Watermark.OpsDigest)
+		opCount, err := uint64ToInt64(proj.Watermark.OpCount, "opCount")
+		if err != nil {
+			return err
+		}
+		maxHLC, err := uint64ToInt64(proj.Watermark.MaxHLC, "maxHLC")
+		if err != nil {
+			return err
+		}
 		now := time.Now().UTC()
 		if storedWM == nil {
 			if _, err := db.Exec(txCtx, `
@@ -641,7 +676,7 @@ func (UsersStore) ApplyProjection(ctx context.Context, networkID string, proj *u
 					network_id, chain_head, ops_digest, op_count, max_hlc, authors_json, updated_at
 				) values (?, ?, ?, ?, ?, ?, ?)
 			`,
-				networkID, headHex, digestHex, int64(proj.Watermark.OpCount), int64(proj.Watermark.MaxHLC), authorsJSON, now,
+				networkID, headHex, digestHex, opCount, maxHLC, authorsJSON, now,
 			); err != nil {
 				return mapDBError(err)
 			}
@@ -654,7 +689,7 @@ func (UsersStore) ApplyProjection(ctx context.Context, networkID string, proj *u
 				set chain_head = ?, ops_digest = ?, op_count = ?, max_hlc = ?, authors_json = ?, updated_at = ?
 				where network_id = ?
 			`,
-				headHex, digestHex, int64(proj.Watermark.OpCount), int64(proj.Watermark.MaxHLC), authorsJSON, now, networkID,
+				headHex, digestHex, opCount, maxHLC, authorsJSON, now, networkID,
 			); err != nil {
 				return mapDBError(err)
 			}

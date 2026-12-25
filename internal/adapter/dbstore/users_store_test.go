@@ -287,7 +287,7 @@ func (a *dbTestAuthority) makeSubmitter(ctx context.Context, t *testing.T) *cont
 	return sub
 }
 
-func seedUsersNetwork(t *testing.T, ctx context.Context, netID string, now time.Time) {
+func seedUsersNetwork(ctx context.Context, t *testing.T, netID string, now time.Time) {
 	t.Helper()
 	if _, err := db.Table("networks").InsertGetID(ctx, db.Values{
 		"id":             netID,
@@ -333,7 +333,7 @@ func TestUsersStoreApplyProjectionIdempotentAndSlotReservations(t *testing.T) {
 	ctx := client.Context()
 	now := time.Unix(1_700_000_000, 0).UTC()
 	auth := newDBTestAuthority(t, now)
-	seedUsersNetwork(t, ctx, auth.netHex, now)
+	seedUsersNetwork(ctx, t, auth.netHex, now)
 
 	store := dbstore.UsersStore{}
 
@@ -467,7 +467,7 @@ func TestUsersEndToEndSharedSQLiteConvergenceAndClockSkew(t *testing.T) {
 
 	now := time.Unix(1_700_000_000, 0).UTC()
 	auth := newDBTestAuthority(t, now)
-	seedUsersNetwork(t, ctxA, auth.netHex, now)
+	seedUsersNetwork(ctxA, t, auth.netHex, now)
 
 	subA := auth.makeSubmitter(ctxA, t)
 	subB := auth.makeSubmitter(ctxB, t)
@@ -520,7 +520,7 @@ func TestUsersStoreApplyProjectionRejectsReverseOrderAndUnrevoke(t *testing.T) {
 
 	now := time.Unix(1_700_000_000, 0).UTC()
 	auth := newDBTestAuthority(t, now)
-	seedUsersNetwork(t, ctxA, auth.netHex, now)
+	seedUsersNetwork(ctxA, t, auth.netHex, now)
 
 	store := dbstore.UsersStore{}
 
