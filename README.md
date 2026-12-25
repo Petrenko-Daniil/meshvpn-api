@@ -10,11 +10,14 @@ description each and will grow with the API.
 
 ## Local development
 
-1. Copy `.env.example` to `.env` and fill in real values. The example uses the
-   documentation host `db.example.invalid`; never commit a `.env` file.
-2. Copy `go.work.example` to `go.work` (git-ignored) and point the `replace`
-   directives to your local MeshVPN `core` and `spec` checkouts.
-3. Run `go build ./...` and the tests of the packages you touched.
+Run `make check` from `api/` in an umbrella checkout with the `api/`, `core/`,
+and `spec/` submodules initialized. It builds, vets, and tests the API with
+Go 1.27.5. The Makefile defaults to `GOWORK=off`, and `go.mod` resolves `core`
+and `spec` from the sibling directories. Direct Go commands from `api/` can
+also use the umbrella's `go.work` when its submodules are initialized.
+
+For running the API, copy `.env.example` to `.env` and fill in real values. The
+example uses the documentation host `db.example.invalid`. Never commit `.env`.
 
 ## Access hardening
 
