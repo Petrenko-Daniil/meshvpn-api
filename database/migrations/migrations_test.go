@@ -250,4 +250,41 @@ func TestMigrationsRunAndAuditLogsAreAppendOnly(t *testing.T) {
 	); err == nil {
 		t.Fatal("expected duplicate device slot for same user to be rejected")
 	}
+
+	// entity_mutation_reservations UNIQUE and CHECK constraints.
+	if _, err := db.Exec(ctx,
+		`insert into entity_mutation_reservations (network_id, entity_type, entity_id, action, expected_op_hash, expected_op_time, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?)`,
+		netID, "user", userID, "update", "", 0, now, now,
+	); err != nil {
+		t.Fatalf("insert valid entity_mutation_reservation failed: %v", err)
+	}
+	if _, err := db.Exec(ctx,
+		`insert into entity_mutation_reservations (network_id, entity_type, entity_id, action, expected_op_hash, expected_op_time, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?)`,
+		netID, "user", userID, "revoke", "", 0, now, now,
+	); err == nil {
+		t.Fatal("expected duplicate entity_mutation_reservation for same user to be rejected")
+	}
+	if _, err := db.Exec(ctx,
+		`insert into entity_mutation_reservations (network_id, entity_type, entity_id, action, expected_op_hash, expected_op_time, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?)`,
+		netID, "invalid", userID, "update", "", 0, now, now,
+	); err == nil {
+		t.Fatal("expected invalid entity_type to be rejected")
+	}
+	if _, err := db.Exec(ctx,
+		`insert into entity_mutation_reservations (network_id, entity_type, entity_id, action, expected_op_hash, expected_op_time, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?)`,
+		netID, "device", dev1, "invalid", "", 0, now, now,
+	); err == nil {
+		t.Fatal("expected invalid mutation action to be rejected")
+	}
+	if _, err := db.Exec(ctx,
+		`insert into entity_mutation_reservations (network_id, entity_type, entity_id, action, expected_op_hash, expected_op_time, created_at, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?, ?)`,
+		netID, "device", dev1, "tombstone", "", -1, now, now,
+	); err == nil {
+		t.Fatal("expected negative expected_op_time to be rejected")
+	}
 }

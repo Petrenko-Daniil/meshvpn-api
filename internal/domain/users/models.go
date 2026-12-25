@@ -25,6 +25,13 @@ const (
 	RevokeModeTombstone = "tombstone"
 )
 
+// Entity mutation reservation actions matching entity_mutation_reservations.action.
+const (
+	MutationActionUpdate    = "update"
+	MutationActionRevoke    = "revoke"
+	MutationActionTombstone = "tombstone"
+)
+
 // User matches components.schemas.User in api/openapi.yaml.
 type User struct {
 	ID           string   `json:"id"`
@@ -42,6 +49,7 @@ type User struct {
 	IDNonce      string `json:"-"`
 	CreateOpHash string `json:"-"`
 	OpHash       string `json:"-"`
+	OpTime       uint64 `json:"-"`
 }
 
 // UserListResponse matches GET /networks/{networkId}/users.
@@ -86,6 +94,7 @@ type Device struct {
 	CreatorKey string `json:"-"`
 	IDNonce    string `json:"-"`
 	OpHash     string `json:"-"`
+	OpTime     uint64 `json:"-"`
 }
 
 // DeviceListResponse matches GET /networks/{networkId}/users/{userId}/devices.

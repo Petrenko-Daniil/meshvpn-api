@@ -22,4 +22,5 @@ var All = []db.Migration{
 	{Name: "0001_01_01_000011_create_network_signer_pending_ops_table", Run: createNetworkSignerPendingOpsTable},
 	{Name: "0001_01_01_000012_create_operator_devices_table", Run: createOperatorDevicesTable},
 	{Name: "0001_01_01_000013_create_users_and_devices_tables", Run: createUsersAndDevicesTables},
+	{Name: "0001_01_01_000014_add_user_device_mutation_reservations", Run: addUserDeviceMutationReservations},
 }

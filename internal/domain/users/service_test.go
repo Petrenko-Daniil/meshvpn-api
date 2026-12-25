@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"strings"
+	gosync "sync"
 	"testing"
 	"time"
 
@@ -34,29 +35,40 @@ func (r *seqReader) Read(p []byte) (int, error) {
 }
 
 type fakeAuditStore struct {
+	mu      gosync.Mutex
 	entries []audit.Entry
 }
 
 func (a *fakeAuditStore) AppendAudit(_ context.Context, entry audit.Entry) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.entries = append(a.entries, entry)
 	return nil
 }
 
 type fakeUsersStore struct {
-	users   map[string]users.User
-	devices map[string]users.Device
-	resvs   map[string]users.DeviceSlotReservation
+	mu         gosync.Mutex
+	nextResvID int64
+	users      map[string]users.User
+	devices    map[string]users.Device
+	resvs      map[string]users.DeviceSlotReservation
+	userMuts   map[string]users.UserMutationReservation
+	deviceMuts map[string]users.DeviceMutationReservation
 }
 
 func newFakeUsersStore() *fakeUsersStore {
 	return &fakeUsersStore{
-		users:   make(map[string]users.User),
-		devices: make(map[string]users.Device),
-		resvs:   make(map[string]users.DeviceSlotReservation),
+		users:      make(map[string]users.User),
+		devices:    make(map[string]users.Device),
+		resvs:      make(map[string]users.DeviceSlotReservation),
+		userMuts:   make(map[string]users.UserMutationReservation),
+		deviceMuts: make(map[string]users.DeviceMutationReservation),
 	}
 }
 
 func (f *fakeUsersStore) ListUsers(_ context.Context, _, statusFilter string) ([]users.User, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	var out []users.User
 	for _, u := range f.users {
 		if statusFilter != "" && u.Status != statusFilter {
@@ -68,6 +80,8 @@ func (f *fakeUsersStore) ListUsers(_ context.Context, _, statusFilter string) ([
 }
 
 func (f *fakeUsersStore) GetUser(_ context.Context, _, userID string) (users.User, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	u, ok := f.users[userID]
 	if !ok {
 		return users.User{}, domain.ErrNotFound
@@ -76,6 +90,8 @@ func (f *fakeUsersStore) GetUser(_ context.Context, _, userID string) (users.Use
 }
 
 func (f *fakeUsersStore) SaveUser(_ context.Context, _ string, u users.User) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if _, exists := f.users[u.ID]; exists {
 		return domain.ErrConflict
 	}
@@ -83,34 +99,143 @@ func (f *fakeUsersStore) SaveUser(_ context.Context, _ string, u users.User) err
 	return nil
 }
 
-func (f *fakeUsersStore) UpdateUser(_ context.Context, _ string, u users.User) error {
+func (f *fakeUsersStore) ReserveUserMutation(_ context.Context, _, userID, action string, reservedAt int64) (users.UserMutationReservation, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cur, ok := f.users[userID]
+	if !ok {
+		return users.UserMutationReservation{}, domain.ErrNotFound
+	}
+	if cur.Revoked {
+		return users.UserMutationReservation{}, domain.ErrConflict
+	}
+	if _, exists := f.userMuts[userID]; exists {
+		return users.UserMutationReservation{}, domain.ErrConflict
+	}
+	if action == users.MutationActionRevoke {
+		for _, r := range f.resvs {
+			if r.UserID == userID {
+				return users.UserMutationReservation{}, domain.ErrConflict
+			}
+		}
+	}
+	f.nextResvID++
+	resv := users.UserMutationReservation{
+		ID:             f.nextResvID,
+		User:           cur,
+		Action:         action,
+		ExpectedOpHash: cur.OpHash,
+		ExpectedOpTime: cur.OpTime,
+		ReservedAt:     reservedAt,
+	}
+	f.userMuts[userID] = resv
+	return resv, nil
+}
+
+func (f *fakeUsersStore) CommitUserUpdate(_ context.Context, _ string, resv users.UserMutationReservation, u users.User) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	held, ok := f.userMuts[u.ID]
+	if !ok || held.ID != resv.ID || held.Action != users.MutationActionUpdate || held.ExpectedOpHash != resv.ExpectedOpHash || held.ExpectedOpTime != resv.ExpectedOpTime {
+		return domain.ErrConflict
+	}
 	cur, ok := f.users[u.ID]
 	if !ok {
 		return domain.ErrNotFound
 	}
-	if cur.Revoked {
+	if cur.Revoked || cur.OpHash != resv.ExpectedOpHash || cur.OpTime != resv.ExpectedOpTime {
+		return domain.ErrConflict
+	}
+	if u.OpTime <= resv.ExpectedOpTime && (u.OpTime > 0 || resv.ExpectedOpTime > 0) {
+		return domain.ErrConflict
+	}
+	delete(f.userMuts, u.ID)
+	f.users[u.ID] = u
+	return nil
+}
+
+func (f *fakeUsersStore) CommitUserRevoke(_ context.Context, _ string, resv users.UserMutationReservation, opHash string, opTime uint64, updatedAt int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	held, ok := f.userMuts[resv.User.ID]
+	if !ok || held.ID != resv.ID || held.Action != users.MutationActionRevoke || held.ExpectedOpHash != resv.ExpectedOpHash || held.ExpectedOpTime != resv.ExpectedOpTime {
+		return domain.ErrConflict
+	}
+	cur, ok := f.users[resv.User.ID]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	if cur.Revoked || cur.OpHash != resv.ExpectedOpHash || cur.OpTime != resv.ExpectedOpTime {
+		return domain.ErrConflict
+	}
+	if opTime <= resv.ExpectedOpTime && (opTime > 0 || resv.ExpectedOpTime > 0) {
+		return domain.ErrConflict
+	}
+	delete(f.userMuts, resv.User.ID)
+	cur.Revoked = true
+	cur.OpHash = opHash
+	cur.OpTime = opTime
+	cur.UpdatedAt = updatedAt
+	f.users[resv.User.ID] = cur
+	return nil
+}
+
+func (f *fakeUsersStore) ReleaseUserMutationReservation(_ context.Context, _, userID string, reservationID int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if held, ok := f.userMuts[userID]; ok && held.ID == reservationID {
+		delete(f.userMuts, userID)
+	}
+	return nil
+}
+
+func (f *fakeUsersStore) UpdateUser(_ context.Context, _, expectedOpHash string, u users.User) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cur, ok := f.users[u.ID]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	if cur.Revoked || cur.OpHash != expectedOpHash {
+		return domain.ErrConflict
+	}
+	if _, reserved := f.userMuts[u.ID]; reserved {
+		return domain.ErrConflict
+	}
+	if u.OpTime <= cur.OpTime && (u.OpTime > 0 || cur.OpTime > 0) {
 		return domain.ErrConflict
 	}
 	f.users[u.ID] = u
 	return nil
 }
 
-func (f *fakeUsersStore) MarkUserRevoked(_ context.Context, _, userID, opHash string, updatedAt int64) error {
+func (f *fakeUsersStore) MarkUserRevoked(_ context.Context, _, userID, expectedOpHash, opHash string, opTime uint64, updatedAt int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	cur, ok := f.users[userID]
 	if !ok {
 		return domain.ErrNotFound
 	}
-	if cur.Revoked {
+	if cur.Revoked || cur.OpHash != expectedOpHash {
+		return domain.ErrConflict
+	}
+	if _, reserved := f.userMuts[userID]; reserved {
+		return domain.ErrConflict
+	}
+	if opTime <= cur.OpTime && (opTime > 0 || cur.OpTime > 0) {
 		return domain.ErrConflict
 	}
 	cur.Revoked = true
 	cur.OpHash = opHash
+	cur.OpTime = opTime
 	cur.UpdatedAt = updatedAt
 	f.users[userID] = cur
 	return nil
 }
 
 func (f *fakeUsersStore) ListDevices(_ context.Context, _, userID string) ([]users.Device, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	var out []users.Device
 	for _, d := range f.devices {
 		if d.UserID == userID {
@@ -121,6 +246,8 @@ func (f *fakeUsersStore) ListDevices(_ context.Context, _, userID string) ([]use
 }
 
 func (f *fakeUsersStore) GetDevice(_ context.Context, _, deviceID string) (users.Device, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	d, ok := f.devices[deviceID]
 	if !ok {
 		return users.Device{}, domain.ErrNotFound
@@ -129,11 +256,16 @@ func (f *fakeUsersStore) GetDevice(_ context.Context, _, deviceID string) (users
 }
 
 func (f *fakeUsersStore) ReserveDeviceSlot(_ context.Context, _, userID, deviceID string, reservedAt int64) (users.DeviceSlotReservation, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	u, ok := f.users[userID]
 	if !ok {
 		return users.DeviceSlotReservation{}, domain.ErrNotFound
 	}
 	if u.Revoked {
+		return users.DeviceSlotReservation{}, domain.ErrConflict
+	}
+	if _, exists := f.userMuts[userID]; exists {
 		return users.DeviceSlotReservation{}, domain.ErrConflict
 	}
 	var next uint64
@@ -156,6 +288,15 @@ func (f *fakeUsersStore) ReserveDeviceSlot(_ context.Context, _, userID, deviceI
 }
 
 func (f *fakeUsersStore) CommitDeviceSlot(_ context.Context, _ string, dev users.Device) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.users[dev.UserID]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	if u.Revoked {
+		return domain.ErrConflict
+	}
 	if _, ok := f.resvs[dev.ID]; !ok {
 		return domain.ErrConflict
 	}
@@ -165,26 +306,99 @@ func (f *fakeUsersStore) CommitDeviceSlot(_ context.Context, _ string, dev users
 }
 
 func (f *fakeUsersStore) ReleaseDeviceSlotReservation(_ context.Context, _, deviceID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	delete(f.resvs, deviceID)
 	return nil
 }
 
-func (f *fakeUsersStore) MarkDeviceRevoked(_ context.Context, _, deviceID, opHash string, updatedAt int64) error {
+func (f *fakeUsersStore) ReserveDeviceMutation(_ context.Context, _, deviceID, action string, reservedAt int64) (users.DeviceMutationReservation, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cur, ok := f.devices[deviceID]
+	if !ok {
+		return users.DeviceMutationReservation{}, domain.ErrNotFound
+	}
+	if cur.Revoked {
+		return users.DeviceMutationReservation{}, domain.ErrConflict
+	}
+	if _, exists := f.deviceMuts[deviceID]; exists {
+		return users.DeviceMutationReservation{}, domain.ErrConflict
+	}
+	f.nextResvID++
+	resv := users.DeviceMutationReservation{
+		ID:             f.nextResvID,
+		Device:         cur,
+		Action:         action,
+		ExpectedOpHash: cur.OpHash,
+		ExpectedOpTime: cur.OpTime,
+		ReservedAt:     reservedAt,
+	}
+	f.deviceMuts[deviceID] = resv
+	return resv, nil
+}
+
+func (f *fakeUsersStore) CommitDeviceRevoke(_ context.Context, _ string, resv users.DeviceMutationReservation, opHash string, opTime uint64, updatedAt int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	held, ok := f.deviceMuts[resv.Device.ID]
+	if !ok || held.ID != resv.ID || held.Action != resv.Action || held.ExpectedOpHash != resv.ExpectedOpHash || held.ExpectedOpTime != resv.ExpectedOpTime {
+		return domain.ErrConflict
+	}
+	cur, ok := f.devices[resv.Device.ID]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	if cur.Revoked || cur.OpHash != resv.ExpectedOpHash || cur.OpTime != resv.ExpectedOpTime {
+		return domain.ErrConflict
+	}
+	if opTime <= resv.ExpectedOpTime && (opTime > 0 || resv.ExpectedOpTime > 0) {
+		return domain.ErrConflict
+	}
+	delete(f.deviceMuts, resv.Device.ID)
+	cur.Revoked = true
+	cur.OpHash = opHash
+	cur.OpTime = opTime
+	cur.UpdatedAt = updatedAt
+	f.devices[resv.Device.ID] = cur
+	return nil
+}
+
+func (f *fakeUsersStore) ReleaseDeviceMutationReservation(_ context.Context, _, deviceID string, reservationID int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if held, ok := f.deviceMuts[deviceID]; ok && held.ID == reservationID {
+		delete(f.deviceMuts, deviceID)
+	}
+	return nil
+}
+
+func (f *fakeUsersStore) MarkDeviceRevoked(_ context.Context, _, deviceID, expectedOpHash, opHash string, opTime uint64, updatedAt int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	cur, ok := f.devices[deviceID]
 	if !ok {
 		return domain.ErrNotFound
 	}
-	if cur.Revoked {
+	if cur.Revoked || cur.OpHash != expectedOpHash {
+		return domain.ErrConflict
+	}
+	if _, reserved := f.deviceMuts[deviceID]; reserved {
+		return domain.ErrConflict
+	}
+	if opTime <= cur.OpTime && (opTime > 0 || cur.OpTime > 0) {
 		return domain.ErrConflict
 	}
 	cur.Revoked = true
 	cur.OpHash = opHash
+	cur.OpTime = opTime
 	cur.UpdatedAt = updatedAt
 	f.devices[deviceID] = cur
 	return nil
 }
 
 type fakeSubmitter struct {
+	mu      gosync.Mutex
 	kid     chain.KeyID
 	kd      chain.KeyDef
 	seq     byte
@@ -192,6 +406,7 @@ type fakeSubmitter struct {
 	tombs   int
 	revokes int
 	err     error
+	errHash oplog.Hash
 	status  uint8
 }
 
@@ -205,7 +420,7 @@ func (s *fakeSubmitter) KeyDef() chain.KeyDef { return s.kd }
 
 func (s *fakeSubmitter) result() (*sync.SubmitOpResponse, oplog.Hash, error) {
 	if s.err != nil {
-		return nil, oplog.Hash{}, s.err
+		return nil, s.errHash, s.err
 	}
 	st := s.status
 	if st == 0 {
@@ -216,22 +431,32 @@ func (s *fakeSubmitter) result() (*sync.SubmitOpResponse, oplog.Hash, error) {
 }
 
 func (s *fakeSubmitter) SubmitUserPut(context.Context, controlplane.UserPut) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.puts++
 	return s.result()
 }
 func (s *fakeSubmitter) SubmitUserTombstone(context.Context, controlplane.UserTombstone) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.tombs++
 	return s.result()
 }
 func (s *fakeSubmitter) SubmitDevicePut(context.Context, controlplane.DevicePut) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.puts++
 	return s.result()
 }
 func (s *fakeSubmitter) SubmitDeviceTombstone(context.Context, controlplane.DeviceTombstone) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.tombs++
 	return s.result()
 }
 func (s *fakeSubmitter) SubmitDeviceRevoke(context.Context, controlplane.DeviceRevoke) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.revokes++
 	return s.result()
 }
@@ -428,5 +653,94 @@ func TestServiceValidationAndAuthzFailures(t *testing.T) {
 	}
 	if err := svc.RevokeUser(ctx, owner, netID, u.ID, ""); !errors.Is(err, domain.ErrConflict) {
 		t.Fatalf("duplicate RevokeUser: got %v, want ErrConflict", err)
+	}
+}
+
+func TestMutationReservationRetentionAndRelease(t *testing.T) {
+	netID := strings.Repeat("aa", 32)
+	store := newFakeUsersStore()
+	kid := chain.KeyID(bytes.Repeat([]byte{0x44}, 32))
+	sub := &fakeSubmitter{
+		kid: kid,
+		kd:  chain.KeyDef{Role: chain.RoleAdmin, Scopes: []string{"users:write"}},
+	}
+	rng := seqReader(20)
+	svc := users.NewService(
+		store,
+		&fakeAuditStore{},
+		func(context.Context, string) (users.Submitter, error) { return sub, nil },
+		authz.NewDefaultPolicy(),
+		fixedClock{t: time.Unix(1_700_000_000, 0).UTC()},
+		&rng,
+	)
+
+	ctx := context.Background()
+	owner := ownerSubject(netID)
+	u, err := svc.CreateUser(ctx, owner, netID, users.CreateUserInput{DisplayName: "alice"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, err := svc.CreateDevice(ctx, owner, netID, u.ID, users.CreateDeviceInput{
+		Kind: users.DeviceKindLinux, Label: "box", Manual: true,
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-sign failure (zero opHash, ErrPendingOpExists) releases reservation so retry works.
+	suspended := users.UserStatusSuspended
+	sub.err = controlplane.ErrPendingOpExists
+	sub.errHash = oplog.Hash{}
+	if _, err := svc.UpdateUser(ctx, owner, netID, u.ID, users.UpdateUserInput{Status: &suspended}, ""); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("pre-sign UpdateUser failure: got %v, want ErrConflict", err)
+	}
+	if err := svc.RevokeDevice(ctx, owner, netID, dev.ID, users.RevokeDeviceInput{Mode: users.RevokeModeTombstone}, ""); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("pre-sign RevokeDevice failure: got %v, want ErrConflict", err)
+	}
+	sub.err = nil
+
+	// Definitive authority rejection releases reservation so subsequent update succeeds.
+	sub.status = sync.SubmitRejected
+	if _, err := svc.UpdateUser(ctx, owner, netID, u.ID, users.UpdateUserInput{Status: &suspended}, ""); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("rejected UpdateUser: got %v, want ErrConflict", err)
+	}
+	if err := svc.RevokeDevice(ctx, owner, netID, dev.ID, users.RevokeDeviceInput{Mode: users.RevokeModeRevoke}, ""); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("rejected RevokeDevice: got %v, want ErrConflict", err)
+	}
+	sub.status = sync.SubmitAccepted
+
+	if _, err := svc.UpdateUser(ctx, owner, netID, u.ID, users.UpdateUserInput{Status: &suspended}, ""); err != nil {
+		t.Fatalf("UpdateUser after release: %v", err)
+	}
+
+	// Ambiguous submit (non-zero opHash / ErrAmbiguousSubmit) keeps the reservation so
+	// no conflicting op can be signed for the same entity.
+	sub.err = controlplane.ErrAmbiguousSubmit
+	sub.errHash = oplog.Hash(bytes.Repeat([]byte{0x91}, 32))
+	active := users.UserStatusActive
+	if _, err := svc.UpdateUser(ctx, owner, netID, u.ID, users.UpdateUserInput{Status: &active}, ""); !errors.Is(err, domain.ErrUnavailable) {
+		t.Fatalf("ambiguous UpdateUser: got %v, want ErrUnavailable", err)
+	}
+	if err := svc.RevokeDevice(ctx, owner, netID, dev.ID, users.RevokeDeviceInput{Mode: users.RevokeModeRevoke}, ""); !errors.Is(err, domain.ErrUnavailable) {
+		t.Fatalf("ambiguous RevokeDevice: got %v, want ErrUnavailable", err)
+	}
+
+	sub.err = nil
+	sub.errHash = oplog.Hash{}
+	putsBefore := sub.puts
+	tombsBefore := sub.tombs
+	revokesBefore := sub.revokes
+	if _, err := svc.UpdateUser(ctx, owner, netID, u.ID, users.UpdateUserInput{Status: &active}, ""); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("UpdateUser while ambiguous reservation held: got %v, want ErrConflict", err)
+	}
+	if err := svc.RevokeUser(ctx, owner, netID, u.ID, ""); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("RevokeUser while ambiguous reservation held: got %v, want ErrConflict", err)
+	}
+	if err := svc.RevokeDevice(ctx, owner, netID, dev.ID, users.RevokeDeviceInput{Mode: users.RevokeModeTombstone}, ""); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("RevokeDevice while ambiguous reservation held: got %v, want ErrConflict", err)
+	}
+	if sub.puts != putsBefore || sub.tombs != tombsBefore || sub.revokes != revokesBefore {
+		t.Fatalf("submitter must not be called while ambiguous reservation is held: puts=%d/%d tombs=%d/%d revokes=%d/%d",
+			sub.puts, putsBefore, sub.tombs, tombsBefore, sub.revokes, revokesBefore)
 	}
 }
