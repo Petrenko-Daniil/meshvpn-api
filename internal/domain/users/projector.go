@@ -9,11 +9,17 @@ import (
 	"slices"
 	"time"
 
+	"meshvpn.local/admin-api/internal/domain"
 	"meshvpn.local/admin-api/internal/domain/controlplane"
 	"meshvpn.local/core/cbor"
 	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
 )
+
+// ErrStaleProjection indicates an incoming projection does not cover the
+// previously persisted projection watermark or would revert a revoked row back
+// to active.
+var ErrStaleProjection = fmt.Errorf("users: stale projection rejected: %w", domain.ErrConflict)
 
 // OutcomeKind describes an entity's evaluated state in the oplog projection.
 type OutcomeKind uint8
@@ -45,6 +51,7 @@ type Projection struct {
 	ChainHead        string
 	OpsDigest        string
 	MaxHLC           uint64
+	Watermark        controlplane.ProjectionWatermark
 	Users            []User
 	RevokedUsers     []User
 	Devices          []Device
@@ -172,6 +179,14 @@ func EvaluateProjection(snap *controlplane.OplogSnapshot, now time.Time) (*Proje
 		return nil, fmt.Errorf("users: empty oplog snapshot")
 	}
 
+	wm, err := controlplane.ComputeWatermark(snap.NetworkID, snap.ChainHead, snap.Set)
+	if err != nil {
+		return nil, fmt.Errorf("users: compute projection watermark: %w", err)
+	}
+	if err := controlplane.VerifyWatermarkMatchesSummary(wm, snap.OpCount, snap.OpsDigest, snap.Authors); err != nil {
+		return nil, fmt.Errorf("users: snapshot digest mismatch: %w", err)
+	}
+
 	nowMs := max(now.UTC().UnixMilli(), int64(1))
 	nowHLC := hlc.New(nowMs, 0)
 	ev := oplog.NewEvaluator(snap.Chain, snap.Set, nowHLC)
@@ -180,7 +195,8 @@ func EvaluateProjection(snap *controlplane.OplogSnapshot, now time.Time) (*Proje
 	proj := &Projection{
 		NetworkID:      hex.EncodeToString(snap.NetworkID[:]),
 		ChainHead:      hex.EncodeToString(snap.ChainHead[:]),
-		OpsDigest:      hex.EncodeToString(snap.OpsDigest),
+		OpsDigest:      hex.EncodeToString(wm.OpsDigest),
+		Watermark:      wm,
 		userOutcomes:   make(map[string]EntityOutcome),
 		deviceOutcomes: make(map[string]EntityOutcome),
 		usersByID:      make(map[string]User),

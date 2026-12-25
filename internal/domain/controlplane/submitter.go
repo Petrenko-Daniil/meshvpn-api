@@ -68,6 +68,13 @@ func (s *Submitter) SyncOplog(ctx context.Context) (*OplogSnapshot, error) {
 	return SyncNetworkOplog(ctx, s.client, s.signer.NetworkID())
 }
 
+// SyncOplogWithWatermark fetches the network's verified trust chain and full
+// op set, failing closed if the authority summary or collected ops do not
+// cover min.
+func (s *Submitter) SyncOplogWithWatermark(ctx context.Context, min *ProjectionWatermark) (*OplogSnapshot, error) {
+	return SyncNetworkOplogWithWatermark(ctx, s.client, s.signer.NetworkID(), min)
+}
+
 // SubmitSeatLeasePut reserves the next chain slot with the signed
 // EntitySeatLease Put bytes before submitting them to the authority.
 // If a prior op is still pending, it returns ErrPendingOpExists without signing.

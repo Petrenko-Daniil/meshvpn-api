@@ -51,10 +51,11 @@ func (a *fakeAuditStore) AppendAudit(_ context.Context, entry audit.Entry) error
 }
 
 type fakeUsersStore struct {
-	mu      gosync.Mutex
-	users   map[string]users.User
-	devices map[string]users.Device
-	resvs   map[string]users.DeviceSlotReservation
+	mu        gosync.Mutex
+	users     map[string]users.User
+	devices   map[string]users.Device
+	resvs     map[string]users.DeviceSlotReservation
+	watermark *controlplane.ProjectionWatermark
 }
 
 func newFakeUsersStore() *fakeUsersStore {
@@ -110,9 +111,27 @@ func (f *fakeUsersStore) GetDevice(_ context.Context, _, deviceID string) (users
 	return d, nil
 }
 
+func (f *fakeUsersStore) GetProjectionWatermark(_ context.Context, _ string) (*controlplane.ProjectionWatermark, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.watermark == nil {
+		return nil, nil
+	}
+	cp := *f.watermark
+	cp.OpsDigest = bytes.Clone(f.watermark.OpsDigest)
+	cp.Authors = append([]sync.AuthorFrontier(nil), f.watermark.Authors...)
+	cp.OpHashes = append([]oplog.Hash(nil), f.watermark.OpHashes...)
+	return &cp, nil
+}
+
 func (f *fakeUsersStore) ApplyProjection(_ context.Context, _ string, proj *users.Projection) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	wm := proj.Watermark
+	wm.OpsDigest = bytes.Clone(proj.Watermark.OpsDigest)
+	wm.Authors = append([]sync.AuthorFrontier(nil), proj.Watermark.Authors...)
+	wm.OpHashes = append([]oplog.Hash(nil), proj.Watermark.OpHashes...)
+	f.watermark = &wm
 	newUsers := make(map[string]users.User, len(proj.Users)+len(proj.RevokedUsers))
 	for _, u := range proj.Users {
 		newUsers[u.ID] = u

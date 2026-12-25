@@ -201,10 +201,21 @@ func (a *dbTestAuthority) snapshot() *controlplane.OplogSnapshot {
 			}
 		}
 	}
+	dig, err := a.store.OpsDigest()
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	frontiers, err := a.store.AuthorFrontiers()
+	if err != nil {
+		a.t.Fatal(err)
+	}
 	return &controlplane.OplogSnapshot{
 		NetworkID: a.netID,
 		Chain:     a.chain,
 		ChainHead: a.head,
+		OpsDigest: bytes.Clone(dig[:]),
+		OpCount:   a.store.OpCount(),
+		Authors:   frontiers,
 		Set:       set,
 	}
 }
@@ -499,5 +510,186 @@ func TestUsersEndToEndSharedSQLiteConvergenceAndClockSkew(t *testing.T) {
 	_, cst := auth.eval(t, now.Add(5*time.Second))
 	if len(cst.Users) != 0 {
 		t.Fatalf("expected 0 compiled users after revoke, got %+v", cst.Users)
+	}
+}
+
+func TestUsersStoreApplyProjectionRejectsReverseOrderAndUnrevoke(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "users-watermark.sqlite")
+	ctxA, _ := openSharedSQLiteInstance(t, dbPath, true)
+	ctxB, _ := openSharedSQLiteInstance(t, dbPath, false)
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	auth := newDBTestAuthority(t, now)
+	seedUsersNetwork(t, ctxA, auth.netHex, now)
+
+	store := dbstore.UsersStore{}
+
+	u1 := bytes.Repeat([]byte{0x41}, 16)
+	u1Hex := hex.EncodeToString(u1)
+	d1 := bytes.Repeat([]byte{0x42}, 16)
+	d1Hex := hex.EncodeToString(d1)
+	aliceName := "alice"
+	devLabel := "laptop"
+	bk := bytes.Repeat([]byte{0xab}, 32)
+	s0, sg := uint64(0), uint64(0)
+	manFalse := false
+
+	putU1, err := controlplane.BuildUserPutOp(controlplane.UserPut{
+		UserID:      u1,
+		DisplayName: &aliceName,
+		Status:      controlplane.UserStatusActive,
+		Time:        hlc.New(now.UnixMilli()+10, 0).Uint64(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth.submitRootOp(putU1)
+
+	putD1, err := controlplane.BuildDevicePutOp(controlplane.DevicePut{
+		DeviceID: d1,
+		UserID:   u1,
+		BoxKey:   bk,
+		Kind:     controlplane.DeviceKindLinux,
+		Label:    &devLabel,
+		Slot:     &s0,
+		SlotGen:  &sg,
+		Manual:   &manFalse,
+		Time:     hlc.New(now.UnixMilli()+11, 0).Uint64(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth.submitRootOp(putD1)
+
+	// Capture stale snapshot A while user and device are active.
+	projActive, err := users.EvaluateProjection(auth.snapshot(), now.Add(time.Second))
+	if err != nil {
+		t.Fatalf("EvaluateProjection active: %v", err)
+	}
+
+	// Revoke device and tombstone user to produce newer snapshot B.
+	revD1, err := controlplane.BuildDeviceRevokeOp(controlplane.DeviceRevoke{
+		DeviceID: d1,
+		Time:     hlc.New(now.UnixMilli()+20, 0).Uint64(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth.submitRootOp(revD1)
+
+	tombU1, err := controlplane.BuildUserTombstoneOp(controlplane.UserTombstone{
+		UserID: u1,
+		Time:   hlc.New(now.UnixMilli()+21, 0).Uint64(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth.submitRootOp(tombU1)
+
+	projRevoked, err := users.EvaluateProjection(auth.snapshot(), now.Add(2*time.Second))
+	if err != nil {
+		t.Fatalf("EvaluateProjection revoked: %v", err)
+	}
+
+	// Apply newer snapshot B on instance B, then apply stale snapshot A on instance A.
+	if err := store.ApplyProjection(ctxB, auth.netHex, projRevoked); err != nil {
+		t.Fatalf("ApplyProjection newer revoked snapshot: %v", err)
+	}
+	wmAfterRevoke, err := store.GetProjectionWatermark(ctxA, auth.netHex)
+	if err != nil || wmAfterRevoke == nil {
+		t.Fatalf("GetProjectionWatermark: wm=%v err=%v", wmAfterRevoke, err)
+	}
+	if wmAfterRevoke.OpCount != 4 {
+		t.Fatalf("expected watermark op_count=4, got %d", wmAfterRevoke.OpCount)
+	}
+
+	err = store.ApplyProjection(ctxA, auth.netHex, projActive)
+	if !errors.Is(err, users.ErrStaleProjection) || !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("reverse-order ApplyProjection: got %v, want ErrStaleProjection/ErrConflict", err)
+	}
+
+	gotU, err := store.GetUser(ctxA, auth.netHex, u1Hex)
+	if err != nil || !gotU.Revoked {
+		t.Fatalf("user must remain revoked after stale apply: %+v err=%v", gotU, err)
+	}
+	gotD, err := store.GetDevice(ctxA, auth.netHex, d1Hex)
+	if err != nil || !gotD.Revoked {
+		t.Fatalf("device must remain revoked after stale apply: %+v err=%v", gotD, err)
+	}
+	wmStill, err := store.GetProjectionWatermark(ctxA, auth.netHex)
+	if err != nil || wmStill.OpCount != 4 || !bytes.Equal(wmStill.OpsDigest, wmAfterRevoke.OpsDigest) {
+		t.Fatalf("watermark must not regress: got %+v want %+v err=%v", wmStill, wmAfterRevoke, err)
+	}
+
+	// Applying the newer projection again remains idempotent.
+	if err := store.ApplyProjection(ctxA, auth.netHex, projRevoked); err != nil {
+		t.Fatalf("idempotent re-apply of revoked projection: %v", err)
+	}
+
+	// Even a strict superset watermark that adds a higher-HLC Put after a
+	// tombstone MUST NOT turn a revoked user row back to active.
+	resurrectName := "alice-resurrected"
+	resurrectPut, err := controlplane.BuildUserPutOp(controlplane.UserPut{
+		UserID:      u1,
+		DisplayName: &resurrectName,
+		Status:      controlplane.UserStatusActive,
+		Time:        hlc.New(now.UnixMilli()+30, 0).Uint64(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth.submitRootOp(resurrectPut)
+	projResurrect, err := users.EvaluateProjection(auth.snapshot(), now.Add(3*time.Second))
+	if err != nil {
+		t.Fatalf("EvaluateProjection resurrect: %v", err)
+	}
+	if _, ok := projResurrect.ActiveUser(u1Hex); !ok {
+		t.Fatal("expected evaluator to produce active user for post-tombstone Put fixture")
+	}
+	err = store.ApplyProjection(ctxB, auth.netHex, projResurrect)
+	if !errors.Is(err, users.ErrStaleProjection) {
+		t.Fatalf("unrevoke ApplyProjection: got %v, want ErrStaleProjection", err)
+	}
+	gotU, err = store.GetUser(ctxA, auth.netHex, u1Hex)
+	if err != nil || !gotU.Revoked {
+		t.Fatalf("revoked user must never turn back to active: %+v err=%v", gotU, err)
+	}
+
+	// A missing/zero watermark must fail closed.
+	zeroProj := *projRevoked
+	zeroProj.Watermark = controlplane.ProjectionWatermark{}
+	if err := store.ApplyProjection(ctxA, auth.netHex, &zeroProj); !errors.Is(err, domain.ErrInvalidInput) {
+		t.Fatalf("empty watermark ApplyProjection: got %v, want ErrInvalidInput", err)
+	}
+
+	// A divergent backup-restore authority that lost ops from the watermark and
+	// added new ops (even with higher OpCount and MaxSeq) must be rejected.
+	altAuth := newDBTestAuthority(t, now)
+	for i := range 6 {
+		uid := bytes.Repeat([]byte{byte(0x80 + i)}, 16)
+		name := "alt"
+		op, err := controlplane.BuildUserPutOp(controlplane.UserPut{
+			UserID:      uid,
+			DisplayName: &name,
+			Status:      controlplane.UserStatusActive,
+			Time:        hlc.New(now.UnixMilli()+100+int64(i), 0).Uint64(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		altAuth.submitRootOp(op)
+	}
+	projAlt, err := users.EvaluateProjection(altAuth.snapshot(), now.Add(4*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	projAlt.NetworkID = auth.netHex
+	err = store.ApplyProjection(ctxA, auth.netHex, projAlt)
+	if !errors.Is(err, users.ErrStaleProjection) {
+		t.Fatalf("divergent backup-restore ApplyProjection: got %v, want ErrStaleProjection", err)
+	}
+	gotU, err = store.GetUser(ctxA, auth.netHex, u1Hex)
+	if err != nil || !gotU.Revoked {
+		t.Fatalf("revoked user must remain after rejected divergent snapshot: %+v err=%v", gotU, err)
 	}
 }

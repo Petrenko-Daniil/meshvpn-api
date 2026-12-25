@@ -52,9 +52,15 @@ type Store interface {
 	ListDevices(ctx context.Context, networkID, userID string) ([]Device, error)
 	GetDevice(ctx context.Context, networkID, deviceID string) (Device, error)
 
+	// GetProjectionWatermark returns the last applied oplog watermark for
+	// networkID, or (nil, nil) if no projection has been applied yet.
+	GetProjectionWatermark(ctx context.Context, networkID string) (*controlplane.ProjectionWatermark, error)
+
 	// ApplyProjection atomically replaces the projected users and devices rows
-	// for networkID with proj. It is idempotent and clears device slot
-	// reservations whose device is now projected or whose user is revoked.
+	// for networkID with proj. It rejects any projection that does not cover
+	// the persisted watermark or would turn a revoked row back to active.
+	// It is idempotent and clears device slot reservations whose device is now
+	// projected or whose user is revoked.
 	ApplyProjection(ctx context.Context, networkID string, proj *Projection) error
 
 	ReserveDeviceSlot(ctx context.Context, networkID, userID, deviceID string, reservedAt int64) (DeviceSlotReservation, error)
@@ -172,8 +178,21 @@ func (s *Service) ProjectAllNetworks(ctx context.Context) ProjectReport {
 	return report
 }
 
+type watermarkSyncer interface {
+	SyncOplogWithWatermark(ctx context.Context, min *controlplane.ProjectionWatermark) (*controlplane.OplogSnapshot, error)
+}
+
 func (s *Service) projectFromSubmitter(ctx context.Context, networkID string, submitter Submitter) (*Projection, error) {
-	snap, err := submitter.SyncOplog(ctx)
+	wm, err := s.store.GetProjectionWatermark(ctx, networkID)
+	if err != nil {
+		return nil, err
+	}
+	var snap *controlplane.OplogSnapshot
+	if ws, ok := submitter.(watermarkSyncer); ok {
+		snap, err = ws.SyncOplogWithWatermark(ctx, wm)
+	} else {
+		snap, err = submitter.SyncOplog(ctx)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
 	}

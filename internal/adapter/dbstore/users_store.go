@@ -1,16 +1,25 @@
 package dbstore
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"go.laravel.com/db"
 
 	"meshvpn.local/admin-api/internal/domain"
+	"meshvpn.local/admin-api/internal/domain/controlplane"
 	"meshvpn.local/admin-api/internal/domain/users"
+	"meshvpn.local/core/chain"
+	"meshvpn.local/core/crypto"
+	"meshvpn.local/core/oplog"
+	"meshvpn.local/core/sync"
 )
 
 // UsersStore implements domain/users.Store using go.laravel.com/db.
@@ -222,21 +231,220 @@ func (UsersStore) GetDevice(ctx context.Context, networkID, deviceID string) (us
 	return toDomainDevice(row), nil
 }
 
+type projectionWatermarkRow struct {
+	NetworkID   string    `db:"network_id"`
+	ChainHead   string    `db:"chain_head"`
+	OpsDigest   string    `db:"ops_digest"`
+	OpCount     int64     `db:"op_count"`
+	MaxHLC      int64     `db:"max_hlc"`
+	AuthorsJSON string    `db:"authors_json"`
+	UpdatedAt   time.Time `db:"updated_at"`
+}
+
+type watermarkAuthorJSON struct {
+	Key           string `json:"key"`
+	Incarnation   uint64 `json:"incarnation"`
+	ContiguousSeq uint64 `json:"contiguous_seq"`
+	MaxSeq        uint64 `json:"max_seq"`
+	MaxHLC        uint64 `json:"max_hlc"`
+	FrontierHash  string `json:"frontier_hash"`
+}
+
+func encodeWatermarkAuthors(authors []sync.AuthorFrontier) (string, error) {
+	items := make([]watermarkAuthorJSON, 0, len(authors))
+	for _, f := range authors {
+		items = append(items, watermarkAuthorJSON{
+			Key:           hex.EncodeToString(f.Key),
+			Incarnation:   f.Incarnation,
+			ContiguousSeq: f.ContiguousSeq,
+			MaxSeq:        f.MaxSeq,
+			MaxHLC:        f.MaxHLC,
+			FrontierHash:  hex.EncodeToString(f.FrontierHash),
+		})
+	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return "", fmt.Errorf("encode watermark authors_json: %w", err)
+	}
+	return string(raw), nil
+}
+
+func decodeWatermarkRow(row projectionWatermarkRow, opHashHexes []string) (*controlplane.ProjectionWatermark, error) {
+	var head chain.Hash
+	if row.ChainHead != "" {
+		b, err := hex.DecodeString(row.ChainHead)
+		if err != nil || len(b) != len(head) {
+			return nil, fmt.Errorf("decode watermark chain_head for network %s: invalid hex", row.NetworkID)
+		}
+		copy(head[:], b)
+	}
+	opsDigest, err := hex.DecodeString(row.OpsDigest)
+	if err != nil || len(opsDigest) != crypto.HashSize {
+		return nil, fmt.Errorf("decode watermark ops_digest for network %s: invalid hex", row.NetworkID)
+	}
+	if row.OpCount < 0 || row.MaxHLC < 0 {
+		return nil, fmt.Errorf("decode watermark counters for network %s: negative value", row.NetworkID)
+	}
+	var authorItems []watermarkAuthorJSON
+	if row.AuthorsJSON != "" {
+		if err := json.Unmarshal([]byte(row.AuthorsJSON), &authorItems); err != nil {
+			return nil, fmt.Errorf("decode watermark authors_json for network %s: %w", row.NetworkID, err)
+		}
+	}
+	authors := make([]sync.AuthorFrontier, 0, len(authorItems))
+	for _, it := range authorItems {
+		k, err := hex.DecodeString(it.Key)
+		if err != nil || len(k) != crypto.HashSize {
+			return nil, fmt.Errorf("decode watermark author key for network %s: invalid hex", row.NetworkID)
+		}
+		fh, err := hex.DecodeString(it.FrontierHash)
+		if err != nil || len(fh) != crypto.HashSize {
+			return nil, fmt.Errorf("decode watermark frontier hash for network %s: invalid hex", row.NetworkID)
+		}
+		authors = append(authors, sync.AuthorFrontier{
+			Key:           k,
+			Incarnation:   it.Incarnation,
+			ContiguousSeq: it.ContiguousSeq,
+			MaxSeq:        it.MaxSeq,
+			MaxHLC:        it.MaxHLC,
+			FrontierHash:  fh,
+		})
+	}
+	opHashes := make([]oplog.Hash, 0, len(opHashHexes))
+	for _, hh := range opHashHexes {
+		b, err := hex.DecodeString(hh)
+		if err != nil || len(b) != crypto.HashSize {
+			return nil, fmt.Errorf("decode watermark op_hash for network %s: invalid hex", row.NetworkID)
+		}
+		var h oplog.Hash
+		copy(h[:], b)
+		opHashes = append(opHashes, h)
+	}
+	wm := &controlplane.ProjectionWatermark{
+		ChainHead: head,
+		OpsDigest: opsDigest,
+		OpCount:   uint64(row.OpCount),
+		MaxHLC:    uint64(row.MaxHLC),
+		Authors:   authors,
+		OpHashes:  opHashes,
+	}
+	if err := wm.Validate(); err != nil {
+		return nil, fmt.Errorf("validate stored watermark for network %s: %w", row.NetworkID, err)
+	}
+	return wm, nil
+}
+
+func selectProjectionWatermark(ctx context.Context, networkID string, forUpdate bool) (*controlplane.ProjectionWatermark, error) {
+	query := "select network_id, chain_head, ops_digest, op_count, max_hlc, authors_json, updated_at from oplog_projection_watermarks where network_id = ?"
+	if forUpdate && db.From(ctx).Dialect() == db.Postgres {
+		query += " for update"
+	}
+	row, err := db.SelectOne[projectionWatermarkRow](ctx, query, networkID)
+	if err != nil {
+		var notFound *db.NotFoundError
+		if errors.As(err, &notFound) {
+			return nil, nil
+		}
+		return nil, mapDBError(err)
+	}
+	type opHashRow struct {
+		OpHash string `db:"op_hash"`
+	}
+	opRows, err := db.Select[opHashRow](ctx,
+		"select op_hash from oplog_projection_watermark_ops where network_id = ? order by op_hash asc",
+		networkID,
+	)
+	if err != nil {
+		return nil, mapDBError(err)
+	}
+	opHexes := make([]string, len(opRows))
+	for i, r := range opRows {
+		opHexes[i] = r.OpHash
+	}
+	return decodeWatermarkRow(row, opHexes)
+}
+
+func lockNetworkRow(ctx context.Context, networkID string) error {
+	query := "select id from networks where id = ?"
+	if db.From(ctx).Dialect() == db.Postgres {
+		query += " for update"
+	}
+	type netIDRow struct {
+		ID string `db:"id"`
+	}
+	_, err := db.SelectOne[netIDRow](ctx, query, networkID)
+	return mapDBError(err)
+}
+
+// GetProjectionWatermark returns the persisted oplog projection watermark for
+// networkID, or (nil, nil) if no projection has been applied yet.
+func (UsersStore) GetProjectionWatermark(ctx context.Context, networkID string) (*controlplane.ProjectionWatermark, error) {
+	return selectProjectionWatermark(ctx, networkID, false)
+}
+
 // ApplyProjection atomically replaces the projected users and devices rows for
-// networkID with proj. Running ApplyProjection repeatedly with the same
-// projection is idempotent. Device slot reservations for devices now present
-// in the projection or belonging to revoked users are cleared atomically.
+// networkID with proj inside a transaction locked per network. It rejects any
+// snapshot whose watermark does not cover the stored watermark or that would
+// turn a revoked/tombstoned row back to active. Running ApplyProjection
+// repeatedly with the same projection is idempotent. Device slot reservations
+// for devices now present in the projection or belonging to revoked users are
+// cleared atomically.
 func (UsersStore) ApplyProjection(ctx context.Context, networkID string, proj *users.Projection) error {
 	if proj == nil {
 		return &domain.ValidationError{Field: "projection", Message: "projection is required"}
 	}
+	if proj.NetworkID != "" && proj.NetworkID != networkID {
+		return &domain.ValidationError{Field: "networkId", Message: "projection networkId does not match target network"}
+	}
+	if err := proj.Watermark.Validate(); err != nil {
+		return &domain.ValidationError{Field: "watermark", Message: err.Error()}
+	}
+	if proj.Watermark.OpCount > math.MaxInt64 {
+		return &domain.ValidationError{Field: "opCount", Message: "opCount exceeds int64 range"}
+	}
+	if proj.Watermark.MaxHLC > math.MaxInt64 {
+		return &domain.ValidationError{Field: "maxHLC", Message: "maxHLC exceeds int64 range"}
+	}
+	authorsJSON, err := encodeWatermarkAuthors(proj.Watermark.Authors)
+	if err != nil {
+		return err
+	}
+
 	allUsers := make([]users.User, 0, len(proj.Users)+len(proj.RevokedUsers))
-	allUsers = append(allUsers, proj.Users...)
-	allUsers = append(allUsers, proj.RevokedUsers...)
+	incomingUsersByID := make(map[string]users.User, len(proj.Users)+len(proj.RevokedUsers))
+	for _, u := range proj.Users {
+		if _, dup := incomingUsersByID[u.ID]; dup {
+			return &domain.ValidationError{Field: "users", Message: "duplicate user id in projection"}
+		}
+		incomingUsersByID[u.ID] = u
+		allUsers = append(allUsers, u)
+	}
+	for _, u := range proj.RevokedUsers {
+		if _, dup := incomingUsersByID[u.ID]; dup {
+			return &domain.ValidationError{Field: "users", Message: "duplicate user id in projection"}
+		}
+		u.Revoked = true
+		incomingUsersByID[u.ID] = u
+		allUsers = append(allUsers, u)
+	}
 
 	allDevices := make([]users.Device, 0, len(proj.Devices)+len(proj.RevokedDevices))
-	allDevices = append(allDevices, proj.Devices...)
-	allDevices = append(allDevices, proj.RevokedDevices...)
+	incomingDevicesByID := make(map[string]users.Device, len(proj.Devices)+len(proj.RevokedDevices))
+	for _, d := range proj.Devices {
+		if _, dup := incomingDevicesByID[d.ID]; dup {
+			return &domain.ValidationError{Field: "devices", Message: "duplicate device id in projection"}
+		}
+		incomingDevicesByID[d.ID] = d
+		allDevices = append(allDevices, d)
+	}
+	for _, d := range proj.RevokedDevices {
+		if _, dup := incomingDevicesByID[d.ID]; dup {
+			return &domain.ValidationError{Field: "devices", Message: "duplicate device id in projection"}
+		}
+		d.Revoked = true
+		incomingDevicesByID[d.ID] = d
+		allDevices = append(allDevices, d)
+	}
 
 	for _, u := range allUsers {
 		if u.CredGen > math.MaxInt64 {
@@ -268,13 +476,28 @@ func (UsersStore) ApplyProjection(ctx context.Context, networkID string, proj *u
 	}
 
 	return db.Transaction(ctx, func(txCtx context.Context) error {
-		type createdAtRow struct {
+		// Serialize concurrent projections for networkID even before the first
+		// watermark row exists (Postgres row lock on networks; SQLite uses
+		// BEGIN IMMEDIATE).
+		if err := lockNetworkRow(txCtx, networkID); err != nil {
+			return err
+		}
+		storedWM, err := selectProjectionWatermark(txCtx, networkID, true)
+		if err != nil {
+			return err
+		}
+		if err := controlplane.CheckWatermarkCovers(&proj.Watermark, storedWM); err != nil {
+			return fmt.Errorf("%w: %w", users.ErrStaleProjection, err)
+		}
+
+		type existingEntityRow struct {
 			ID        string    `db:"id"`
+			Revoked   bool      `db:"revoked"`
 			CreatedAt time.Time `db:"created_at"`
 		}
 		existingUserCreated := make(map[string]time.Time)
-		uRows, err := db.Select[createdAtRow](txCtx,
-			"select user_id as id, created_at from users where network_id = ?",
+		uRows, err := db.Select[existingEntityRow](txCtx,
+			"select user_id as id, revoked, created_at from users where network_id = ?",
 			networkID,
 		)
 		if err != nil {
@@ -282,11 +505,17 @@ func (UsersStore) ApplyProjection(ctx context.Context, networkID string, proj *u
 		}
 		for _, r := range uRows {
 			existingUserCreated[r.ID] = r.CreatedAt.UTC()
+			if r.Revoked {
+				inc, ok := incomingUsersByID[r.ID]
+				if !ok || !inc.Revoked {
+					return fmt.Errorf("%w: refusing to turn revoked user %s back to active or drop it", users.ErrStaleProjection, r.ID)
+				}
+			}
 		}
 
 		existingDevCreated := make(map[string]time.Time)
-		dRows, err := db.Select[createdAtRow](txCtx,
-			"select device_id as id, created_at from devices where network_id = ?",
+		dRows, err := db.Select[existingEntityRow](txCtx,
+			"select device_id as id, revoked, created_at from devices where network_id = ?",
 			networkID,
 		)
 		if err != nil {
@@ -294,10 +523,15 @@ func (UsersStore) ApplyProjection(ctx context.Context, networkID string, proj *u
 		}
 		for _, r := range dRows {
 			existingDevCreated[r.ID] = r.CreatedAt.UTC()
+			if r.Revoked {
+				inc, ok := incomingDevicesByID[r.ID]
+				if !ok || !inc.Revoked {
+					return fmt.Errorf("%w: refusing to turn revoked device %s back to active or drop it", users.ErrStaleProjection, r.ID)
+				}
+			}
 		}
 
-		// Replace atomically so slot swaps and revoked-to-active transitions
-		// never trip transient UNIQUE constraints.
+		// Replace atomically so slot swaps never trip transient UNIQUE constraints.
 		if _, err := db.Exec(txCtx, "delete from devices where network_id = ?", networkID); err != nil {
 			return mapDBError(err)
 		}
@@ -393,8 +627,82 @@ func (UsersStore) ApplyProjection(ctx context.Context, networkID string, proj *u
 				}
 			}
 		}
+
+		// Persist the new watermark atomically with the projected rows.
+		headHex := ""
+		if proj.Watermark.ChainHead != (chain.Hash{}) {
+			headHex = hex.EncodeToString(proj.Watermark.ChainHead[:])
+		}
+		digestHex := hex.EncodeToString(proj.Watermark.OpsDigest)
+		now := time.Now().UTC()
+		if storedWM == nil {
+			if _, err := db.Exec(txCtx, `
+				insert into oplog_projection_watermarks (
+					network_id, chain_head, ops_digest, op_count, max_hlc, authors_json, updated_at
+				) values (?, ?, ?, ?, ?, ?, ?)
+			`,
+				networkID, headHex, digestHex, int64(proj.Watermark.OpCount), int64(proj.Watermark.MaxHLC), authorsJSON, now,
+			); err != nil {
+				return mapDBError(err)
+			}
+		} else if storedWM.ChainHead != proj.Watermark.ChainHead ||
+			!bytes.Equal(storedWM.OpsDigest, proj.Watermark.OpsDigest) ||
+			storedWM.OpCount != proj.Watermark.OpCount ||
+			storedWM.MaxHLC != proj.Watermark.MaxHLC {
+			if _, err := db.Exec(txCtx, `
+				update oplog_projection_watermarks
+				set chain_head = ?, ops_digest = ?, op_count = ?, max_hlc = ?, authors_json = ?, updated_at = ?
+				where network_id = ?
+			`,
+				headHex, digestHex, int64(proj.Watermark.OpCount), int64(proj.Watermark.MaxHLC), authorsJSON, now, networkID,
+			); err != nil {
+				return mapDBError(err)
+			}
+		}
+
+		var storedOps map[oplog.Hash]struct{}
+		if storedWM != nil && len(storedWM.OpHashes) > 0 {
+			storedOps = make(map[oplog.Hash]struct{}, len(storedWM.OpHashes))
+			for _, h := range storedWM.OpHashes {
+				storedOps[h] = struct{}{}
+			}
+		}
+		var newOpHexes []string
+		for _, h := range proj.Watermark.OpHashes {
+			if storedOps != nil {
+				if _, ok := storedOps[h]; ok {
+					continue
+				}
+			}
+			newOpHexes = append(newOpHexes, hex.EncodeToString(h[:]))
+		}
+		if err := insertWatermarkOpHashes(txCtx, networkID, newOpHexes); err != nil {
+			return err
+		}
 		return nil
 	})
+}
+
+func insertWatermarkOpHashes(ctx context.Context, networkID string, opHexes []string) error {
+	const batchSize = 200
+	for start := 0; start < len(opHexes); start += batchSize {
+		end := min(start+batchSize, len(opHexes))
+		batch := opHexes[start:end]
+		var b strings.Builder
+		b.WriteString("insert into oplog_projection_watermark_ops (network_id, op_hash) values ")
+		args := make([]any, 0, len(batch)*2)
+		for i, hh := range batch {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString("(?, ?)")
+			args = append(args, networkID, hh)
+		}
+		if _, err := db.Exec(ctx, b.String(), args...); err != nil {
+			return mapDBError(err)
+		}
+	}
+	return nil
 }
 
 // ReserveDeviceSlot atomically allocates the next free slot index for userID.

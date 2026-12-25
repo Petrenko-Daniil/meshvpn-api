@@ -309,6 +309,43 @@ func TestMigrationsRunAndAuditLogsAreAppendOnly(t *testing.T) {
 	); err == nil {
 		t.Fatal("expected negative pending_updated_at_ms to be rejected")
 	}
+	// oplog_projection_watermarks and oplog_projection_watermark_ops constraints + cascade.
+	if _, err := db.Exec(ctx,
+		`insert into oplog_projection_watermarks (network_id, chain_head, ops_digest, op_count, max_hlc, authors_json, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?)`,
+		netID, opHash, opHash, 1, 10, "[]", now,
+	); err != nil {
+		t.Fatalf("insert valid oplog_projection_watermark failed: %v", err)
+	}
+	if _, err := db.Exec(ctx,
+		`insert into oplog_projection_watermarks (network_id, chain_head, ops_digest, op_count, max_hlc, authors_json, updated_at)
+		 values (?, ?, ?, ?, ?, ?, ?)`,
+		netID, opHash, "short", 1, 10, "[]", now,
+	); err == nil {
+		t.Fatal("expected short ops_digest to be rejected")
+	}
+	if _, err := db.Exec(ctx,
+		`insert into oplog_projection_watermark_ops (network_id, op_hash) values (?, ?)`,
+		netID, opHash,
+	); err != nil {
+		t.Fatalf("insert valid watermark op hash failed: %v", err)
+	}
+	if _, err := db.Exec(ctx,
+		`insert into oplog_projection_watermark_ops (network_id, op_hash) values (?, ?)`,
+		netID, opHash,
+	); err == nil {
+		t.Fatal("expected duplicate watermark op hash to be rejected")
+	}
+	if _, err := db.Exec(ctx, "delete from oplog_projection_watermarks where network_id = ?", netID); err != nil {
+		t.Fatalf("delete watermark failed: %v", err)
+	}
+	wmOpsLeft, err := db.SelectOne[cntRow](ctx, "select count(*) as cnt from oplog_projection_watermark_ops where network_id = ?", netID)
+	if err != nil {
+		t.Fatalf("count watermark ops after cascade delete: %v", err)
+	}
+	if wmOpsLeft.Cnt != 0 {
+		t.Fatalf("expected cascade delete of watermark ops, got %d remaining", wmOpsLeft.Cnt)
+	}
 }
 
 func TestMigration000014RetrySafeAfterMidwayFailure(t *testing.T) {
@@ -425,13 +462,14 @@ func TestMigration000014RetrySafeAfterMidwayFailure(t *testing.T) {
 			}
 			tc.setup(t, conn)
 
-			// Retry full migration set including 000014.
+			// Retry full migration set including 000014 and any subsequent migrations.
 			ran, err := (db.Migrator{DB: conn, Migrations: migrations.All}).Migrate(ctx)
 			if err != nil {
 				t.Fatalf("retry migration 000014: %v", err)
 			}
-			if ran != 1 {
-				t.Fatalf("expected 1 migration applied on retry, got %d", ran)
+			wantRan := len(migrations.All) - len(before14)
+			if ran != wantRan {
+				t.Fatalf("expected %d migrations applied on retry, got %d", wantRan, ran)
 			}
 
 			// Re-running migration 000014 body directly must also remain idempotent.
