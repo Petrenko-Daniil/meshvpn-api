@@ -43,22 +43,27 @@ func (l *LoginLimiter) SetBlocked(entries []string) {
 	l.blocked = nil
 	for _, entry := range entries {
 		entry = strings.TrimSpace(entry)
-		if addr, err := netip.ParseAddr(entry); err == nil {
-			bits := 128
-			if addr.Is4() {
-				bits = 32
-			}
-			l.blocked = append(l.blocked, netip.PrefixFrom(addr, bits))
+		if addr, err := parseSource(entry); err == nil {
+			l.blocked = append(l.blocked, netip.PrefixFrom(addr, addr.BitLen()))
 		} else if prefix, err := netip.ParsePrefix(entry); err == nil {
+			// An IPv4-mapped subnet must match the unmapped client address.
+			if addr := prefix.Addr(); addr.Is4In6() && prefix.Bits() >= 96 {
+				prefix = netip.PrefixFrom(addr.Unmap(), prefix.Bits()-96)
+			}
 			l.blocked = append(l.blocked, prefix.Masked())
 		}
 	}
 }
 
-// parseSource parses a client address, reducing IPv4-mapped IPv6 to IPv4.
+// parseSource parses a client address. It drops a port and an IPv6 zone and
+// reduces IPv4-mapped IPv6 to IPv4.
 func parseSource(ipKey string) (netip.Addr, error) {
-	addr, err := netip.ParseAddr(strings.Trim(ipKey, "[]"))
-	return addr.Unmap(), err
+	host := strings.TrimSpace(ipKey)
+	if addrPort, err := netip.ParseAddrPort(host); err == nil {
+		return addrPort.Addr().Unmap().WithZone(""), nil
+	}
+	addr, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	return addr.Unmap().WithZone(""), err
 }
 
 // sourcePrefix maps ipKey to a canonical /32 prefix for IPv4 (including

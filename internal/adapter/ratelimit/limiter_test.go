@@ -188,3 +188,22 @@ func TestLoginLimiterIPBucketGroupsIPv6PrefixAndNormalizesIPv4Mapped(t *testing.
 		t.Fatalf("IPv4-mapped form bypassed ip limit: got %v, want RateLimitedError", err)
 	}
 }
+
+func TestLoginLimiterBlockListMatchesAlternateAddressForms(t *testing.T) {
+	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(map[string]string{
+		"APP_ENV":     "testing",
+		"CACHE_STORE": "memory",
+	}))
+	ctx := client.Context()
+	limiter := ratelimit.NewLoginLimiter(60, 20)
+	limiter.SetBlocked([]string{"::ffff:203.0.113.9", "::ffff:198.51.100.0/120", "[2001:db8:bad::5]"})
+
+	for _, source := range []string{
+		"203.0.113.9", "203.0.113.9:1234", " 198.51.100.7 ",
+		"2001:db8:bad::5%eth0", "[2001:db8:bad::5]:443",
+	} {
+		if err := limiter.AllowLogin(ctx, "alice", source); err == nil {
+			t.Errorf("blocked source %q was allowed", source)
+		}
+	}
+}
