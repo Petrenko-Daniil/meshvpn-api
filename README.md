@@ -55,7 +55,7 @@ The prefix also covers `reverb:start`: WebSocket clients connect to
 immediately rather than through the queue.
 
 **Trusted reverse proxies (optional).** `TRUSTED_PROXIES` accepts a
-comma-separated list of proxy IPs or CIDR ranges (or `*`) whose
+comma-separated list of proxy IPs or CIDR ranges (`*` is rejected) whose
 `X-Forwarded-For` and `X-Forwarded-Proto` headers are trusted for client IP
 resolution (rate limits, blocklists, audit logs) and scheme detection; leave it
 empty (default) to trust no proxies.

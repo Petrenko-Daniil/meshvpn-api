@@ -77,9 +77,8 @@ func BuildOptions() (laravel.Options, func() []httpx.RouteAccess) {
 			}
 		},
 		Middleware: func(m *laravel.Middleware, _ *config.Config) {
-			if len(trustedProxies) > 0 {
-				m.Proxies = trustedProxies
-			}
+			// Always assigned, so that a platform default cannot trust every peer.
+			m.Proxies = trustedProxies
 			// Allow non-credentialed cross-origin health checks from the admin SPA
 			// on /up alongside /api/* while keeping SecretPrefix first.
 			m.Replace(middleware.HandleCORS{Paths: []string{"api/*", "up"}})
