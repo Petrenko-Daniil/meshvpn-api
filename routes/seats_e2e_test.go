@@ -385,10 +385,6 @@ func TestResourcesAndSeatsEndToEndWithoutRootKey(t *testing.T) {
 	svcPub := svcKey.Public()
 	svcKID := chain.KeyIDOf(chain.KeyTypeEd25519, svcPub[:])
 	authSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != sync.PathSubmitOp {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
 		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
@@ -400,7 +396,18 @@ func TestResourcesAndSeatsEndToEndWithoutRootKey(t *testing.T) {
 		}
 		body, _ := io.ReadAll(r.Body)
 		caller := sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(svcKID[:])}
-		res := authority.HandleSubmitOpRawResult(caller, body)
+		var res sync.RawResult
+		switch r.URL.Path {
+		case sync.PathSubmitOp:
+			res = authority.HandleSubmitOpRawResult(caller, body)
+		case sync.PathSyncDigest:
+			res = authority.HandleSyncDigestRawResult(caller, body)
+		case sync.PathSyncOps:
+			res = authority.HandleSyncOpsRawResult(caller, body)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		w.Header().Set("Content-Type", "application/cbor")
 		w.WriteHeader(res.Status)
 		_, _ = w.Write(res.Body)

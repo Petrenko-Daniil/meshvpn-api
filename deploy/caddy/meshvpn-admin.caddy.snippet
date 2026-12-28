@@ -7,39 +7,64 @@
 #   - Serve the Admin UI and Admin API from the SAME origin (admin.example.invalid)
 #     so the SameSite=Strict, Secure, HttpOnly device cookie (`pref`) works.
 #   - Replace `/replace-with-prefix` with the exact `ACCESS_PATH_PREFIX` from
-#     /etc/meshvpn-admin-api/env. Use `handle` (NOT `handle_path`) so the prefix is
-#     forwarded intact to the Go API and Reverb.
+#     /etc/meshvpn-admin-api/env, and build the Admin UI with
+#     `VITE_BASE_PATH=/replace-with-prefix/`.
+#   - EVERYTHING (API, optional Reverb, AND UI static assets) is confined strictly
+#     under `/replace-with-prefix/`. Do NOT serve the UI at `/` when
+#     `ACCESS_PATH_PREFIX` is set: serving the SPA at `/` exposes the secret prefix
+#     in the JS bundle and makes unprefixed paths (including `/up`) return 200.
+#   - Use `handle` (NOT `handle_path`) on the outer block and API/Reverb matchers so
+#     the prefix is forwarded intact to the Go API and Reverb; only the inner UI
+#     static handler strips the prefix to read files from `current/ui`.
 #   - In /etc/meshvpn-admin-api/env, set `TRUSTED_PROXIES=127.0.0.1` when Caddy runs
 #     on this host (or the proxy's IP/CIDR, e.g. 192.0.2.10, if external).
-#   - If `ACCESS_PATH_PREFIX` is intentionally empty, change the API matcher to:
-#       @meshvpn_api path /api/v1/* /up
-#     and the Reverb matcher to:
-#       @meshvpn_reverb path /app/*
+#   - If merging into an existing site block that already serves another site at `/`,
+#     copy only the `handle /replace-with-prefix` and `handle /replace-with-prefix/*`
+#     blocks and omit the final catch-all 404 `handle`.
+#   - If `ACCESS_PATH_PREFIX` is intentionally empty, remove the outer
+#     `/replace-with-prefix` blocks and `uri strip_prefix`, change `@meshvpn_api` to
+#     `path /api/v1/* /up`, and change `@meshvpn_reverb` to `path /app/*`.
 
 admin.example.invalid {
-	# API JSON endpoints and health check (ACCESS_PATH_PREFIX preserved).
-	@meshvpn_api path /replace-with-prefix/api/v1/* /replace-with-prefix/up
-	handle @meshvpn_api {
-		reverse_proxy 127.0.0.1:18200 {
-			header_up X-Forwarded-For {remote_host}
-			header_up X-Forwarded-Proto {scheme}
+	# Normalize bare /<prefix> to /<prefix>/ (only reachable by callers who know the prefix).
+	handle /replace-with-prefix {
+		redir /replace-with-prefix/ 308
+	}
+
+	# Confine API, optional Reverb, and Admin UI static assets strictly under /replace-with-prefix/.
+	handle /replace-with-prefix/* {
+		# API JSON endpoints and health check (ACCESS_PATH_PREFIX preserved).
+		@meshvpn_api path /replace-with-prefix/api/v1/* /replace-with-prefix/up
+		handle @meshvpn_api {
+			reverse_proxy 127.0.0.1:18200 {
+				header_up X-Forwarded-For {remote_host}
+				header_up X-Forwarded-Proto {scheme}
+			}
+		}
+
+		# Optional: Reverb WebSocket endpoint (enable only when BROADCAST_CONNECTION=reverb).
+		# If REVERB_SERVER_PATH is also set (e.g. /ws), match /replace-with-prefix/ws/app/*.
+		@meshvpn_reverb path /replace-with-prefix/app/*
+		handle @meshvpn_reverb {
+			reverse_proxy 127.0.0.1:18280 {
+				header_up X-Forwarded-For {remote_host}
+				header_up X-Forwarded-Proto {scheme}
+			}
+		}
+
+		# Admin UI SPA static assets from the release `ui/` directory (built with
+		# VITE_BASE_PATH=/replace-with-prefix/).
+		handle {
+			uri strip_prefix /replace-with-prefix
+			root * /opt/meshvpn-admin-api/current/ui
+			try_files {path} /index.html
+			file_server
 		}
 	}
 
-	# Optional: Reverb WebSocket endpoint (enable only when BROADCAST_CONNECTION=reverb).
-	# If REVERB_SERVER_PATH is also set (e.g. /ws), match /replace-with-prefix/ws/app/*.
-	@meshvpn_reverb path /replace-with-prefix/app/*
-	handle @meshvpn_reverb {
-		reverse_proxy 127.0.0.1:18280 {
-			header_up X-Forwarded-For {remote_host}
-			header_up X-Forwarded-Proto {scheme}
-		}
-	}
-
-	# Admin UI SPA static assets from the release `ui/` directory.
+	# Reject everything outside /replace-with-prefix/ (including `/` and `/up`) with a plain 404.
 	handle {
-		root * /opt/meshvpn-admin-api/current/ui
-		try_files {path} /index.html
-		file_server
+		header Content-Type "text/plain; charset=utf-8"
+		respond "404 page not found" 404
 	}
 }
