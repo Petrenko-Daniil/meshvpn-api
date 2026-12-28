@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	gosync "sync"
 	"testing"
 	"time"
@@ -381,7 +382,7 @@ func TestSubmitterReservesBeforeSubmitAndRetriesIdenticalBytes(t *testing.T) {
 	}
 	store.reserveErr = nil
 
-	// Definitive SubmitRejected clears PendingOp without advancing LastSeq.
+	// A peer rejection alone cannot clear a seat operation.
 	client.submitFn = func(req *sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
 		op, _ := oplog.Decode(req.Op)
 		oh, _ := op.Hash()
@@ -401,7 +402,7 @@ func TestSubmitterReservesBeforeSubmitAndRetriesIdenticalBytes(t *testing.T) {
 		State:      oplog.SeatActive,
 		Time:       f.now.Uint64() + 4,
 	})
-	if err != nil {
+	if !errors.Is(err, controlplane.ErrAmbiguousSubmit) {
 		t.Fatalf("rejected submit returned unexpected err: %v", err)
 	}
 	if rejResp.Status != sync.SubmitRejected {
@@ -411,8 +412,8 @@ func TestSubmitterReservesBeforeSubmitAndRetriesIdenticalBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.PendingOp != nil || st.LastSeq != 2 {
-		t.Fatalf("expected pending cleared and seq unchanged at 2, got seq=%d pending=%v", st.LastSeq, st.PendingOp)
+	if st.PendingOp == nil || st.LastSeq != 2 {
+		t.Fatalf("expected pending retained and seq unchanged at 2, got seq=%d pending=%v", st.LastSeq, st.PendingOp)
 	}
 }
 
@@ -1057,8 +1058,8 @@ func TestSubmitterConcurrentCommitAndClearAcrossInstancesDeterministic(t *testin
 
 	close(releaseA3)
 	outA3 := <-resA3
-	if outA3.err != nil || outA3.resp == nil || outA3.resp.Status != sync.SubmitRejected {
-		t.Fatalf("subA rejected op3 must return (SubmitRejected, nil): out=%+v", outA3)
+	if !errors.Is(outA3.err, controlplane.ErrAmbiguousSubmit) || outA3.hash != rejH {
+		t.Fatalf("subA cannot infer rejection from a different hash at seq=3: out=%+v", outA3)
 	}
 
 	// 3. Concurrent ReservePendingOp race: subA pauses before ReservePendingOp(seq=4)
@@ -1562,4 +1563,78 @@ func TestSubmitterReserveErrorAfterForeignCommitStaysAmbiguous(t *testing.T) {
 	if !errors.Is(err, controlplane.ErrAmbiguousSubmit) || h == (oplog.Hash{}) {
 		t.Fatalf("got hash=%x err=%v, want non-zero hash and ErrAmbiguousSubmit", h, err)
 	}
+}
+
+func TestReconcileSeatRequiresEvaluatedOutcome(t *testing.T) {
+	h := newH1Harness(t)
+	ctx := context.Background()
+	sub := h.submitter(t)
+	caller := sync.Caller{Role: sync.CallerAdmin, ID: "test"}
+	h.client.digestFn = func(r *sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) { return h.auth.SyncDigest(caller, r) }
+	h.client.opsFn = func(r *sync.SyncOpsRequest) (*sync.SyncOpsResponse, error) { return h.auth.SyncOps(caller, r) }
+	put := seatPut(0, bytes.Repeat([]byte{1}, 32), h.f.now.Uint64()+10)
+	id := oplog.SeatLeaseID(put.ResourceID, 0, 1)
+	seatID := hex.EncodeToString(id[:])
+	check := func(hash oplog.Hash, action uint8, want bool) {
+		t.Helper()
+		got, err := sub.ReconcileSeat(ctx, hash, seatID, action)
+		if err != nil || got != want {
+			t.Fatalf("applied=%v want %v err=%v", got, want, err)
+		}
+	}
+	// A replacement or rebuilt signer can have any cursor. Even an exact
+	// cursor match cannot prove evaluation of a missing operation.
+	missing := oplog.Hash{7}
+	for _, hash := range []string{"", strings.Repeat("aa", 32), hex.EncodeToString(missing[:])} {
+		st, _ := h.store.GetSigner(ctx, h.netHex)
+		st.LastSeq = 0
+		if hash != "" {
+			st.LastSeq = 1
+		}
+		st.PrevOpHash = hash
+		h.store.states[h.netHex] = st
+		check(missing, oplog.ActionPut, false)
+	}
+	st, _ := h.store.GetSigner(ctx, h.netHex)
+	st.LastSeq = 0
+	st.PrevOpHash = ""
+	h.store.states[h.netHex] = st
+	_, ph, err := sub.SubmitSeatLeasePut(ctx, put)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(ph, oplog.ActionPut, true)
+	// A replacement key at the same incarnation starts at zero while an
+	// earlier instance has already delivered the previous signer's Put.
+	saved, _ := h.store.GetSigner(ctx, h.netHex)
+	rotated := saved
+	rotated.KeyID = strings.Repeat("cd", 32)
+	rotated.LastSeq = 0
+	rotated.PrevOpHash = ""
+	if err := h.store.SaveSigner(ctx, rotated); err != nil {
+		t.Fatal(err)
+	}
+	check(ph, oplog.ActionPut, true)
+	if err := h.store.SaveSigner(ctx, saved); err != nil {
+		t.Fatal(err)
+	}
+	tomb := controlplane.SeatLeaseTombstone{ResourceID: put.ResourceID, Epoch: 1, Time: put.Time + 1, Deps: []oplog.Hash{missing}}
+	resp, th, err := sub.SubmitSeatLeaseTombstone(ctx, tomb)
+	if err != nil || resp.Status != sync.SubmitStored {
+		t.Fatalf("missing dependency: %v %v", resp, err)
+	}
+	check(th, oplog.ActionTombstone, false)
+	tomb.Deps = []oplog.Hash{ph}
+	tomb.Time = put.Time - 1
+	_, th, err = sub.SubmitSeatLeaseTombstone(ctx, tomb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(th, oplog.ActionTombstone, false)
+	tomb.Time = put.Time + 2
+	_, th, err = sub.SubmitSeatLeaseTombstone(ctx, tomb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(th, oplog.ActionTombstone, true)
 }

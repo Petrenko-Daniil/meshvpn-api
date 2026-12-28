@@ -11,6 +11,7 @@ import (
 
 	"meshvpn.local/admin-api/internal/domain"
 	"meshvpn.local/core/chain"
+	"meshvpn.local/core/hlc"
 	"meshvpn.local/core/oplog"
 	"meshvpn.local/core/sync"
 )
@@ -305,11 +306,7 @@ func (s *Submitter) signReserveAndSubmit(
 		if !errors.Is(err, ErrPendingOpExists) && !errors.Is(err, ErrChainConflict) {
 			// The write may have persisted even though it reported an error. A
 			// non-zero hash tells the caller that this op can still be delivered.
-			cur, gErr := s.store.GetSigner(context.WithoutCancel(ctx), netHex)
-			if gErr != nil || s.pendingOpFate(context.WithoutCancel(ctx), netID, cur, pending, h) != opNotCommitted {
-				return nil, h, fmt.Errorf("%w: %w", ErrAmbiguousSubmit, err)
-			}
-			return nil, oplog.Hash{}, err
+			return nil, h, fmt.Errorf("%w: %w", ErrAmbiguousSubmit, err)
 		}
 		if attempt+1 >= maxReserveAttempts {
 			return nil, oplog.Hash{}, err
@@ -326,6 +323,75 @@ func (s *Submitter) signReserveAndSubmit(
 		}
 	}
 	return nil, oplog.Hash{}, ErrChainConflict
+}
+
+// ReconcileSeat retries only the identical pending operation. Neither a local
+// cursor nor a peer's storage acknowledgement proves a seat mutation effective.
+func (s *Submitter) ReconcileSeat(ctx context.Context, hash oplog.Hash, seatID string, action uint8) (bool, error) {
+	if hash.IsZero() {
+		return false, ErrInvalidChainHead
+	}
+	netID := s.signer.NetworkID()
+	netHex := hex.EncodeToString(netID[:])
+	if err := s.retryMatchingPending(ctx, netID, netHex, hash); err != nil {
+		return false, err
+	}
+	snap, err := s.SyncOplog(ctx)
+	if err != nil {
+		return false, err
+	}
+	copies, ok := snap.Set.Copies(hash)
+	if !ok || len(copies) == 0 {
+		return false, nil
+	}
+	op, err := oplog.Decode(copies[0])
+	if err != nil {
+		return false, err
+	}
+	entity := op.Body.Entity
+	if entity.Type != oplog.EntitySeatLease || hex.EncodeToString(entity.ID) != seatID || op.Body.Action != action {
+		return false, ErrChainConflict
+	}
+	ev := oplog.NewEvaluator(snap.Chain, snap.Set, hlc.New(s.clock.NowUTC(ctx).UnixMilli(), 0))
+	if !ev.Valid(hash) {
+		return false, nil
+	}
+	state := ev.State()
+	key := oplog.EntityKey{Type: entity.Type, ID: string(entity.ID)}
+	switch action {
+	case oplog.ActionPut:
+		return state.Winners[key][oplog.SeatHolderID].OpHash == hash && state.Winners[key][oplog.SeatState].OpHash == hash, nil
+	case oplog.ActionTombstone:
+		// A missing entity alone is insufficient. Verify the issuance in
+		// the same snapshot and ensure no later Put beats the tombstone.
+		if _, visible := state.Entities[key]; visible || len(op.Deps) != 1 {
+			return false, nil
+		}
+		dep := oplog.Hash(op.Deps[0])
+		puts, ok := snap.Set.Copies(dep)
+		if !ok || len(puts) == 0 || !ev.Valid(dep) {
+			return false, nil
+		}
+		put, err := oplog.Decode(puts[0])
+		if err != nil {
+			return false, err
+		}
+		return put.Body.Action == oplog.ActionPut && put.Body.Entity.Type == entity.Type && bytes.Equal(put.Body.Entity.ID, entity.ID), nil
+	}
+	return false, ErrChainConflict
+}
+
+func (s *Submitter) retryMatchingPending(ctx context.Context, netID [32]byte, netHex string, hash oplog.Hash) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, err := s.store.GetSigner(ctx, netHex)
+	if err != nil {
+		return err
+	}
+	if st.PendingOp == nil || st.PendingOp.OpHash != hex.EncodeToString(hash[:]) {
+		return nil
+	}
+	return s.resolvePendingLocked(ctx, netID, netHex, *st.PendingOp)
 }
 
 // resolvePendingLocked resends pending bytes and reconciles the reservation.
@@ -370,7 +436,7 @@ func (s *Submitter) submitAndReconcile(ctx context.Context, netID [32]byte, netH
 		}
 		if err := s.store.CommitPendingOp(context.WithoutCancel(ctx), netHex, pending.Incarnation, pending.Seq, pending.OpHash, now); err != nil {
 			if errors.Is(err, ErrChainConflict) {
-				if cur, gErr := s.store.GetSigner(ctx, netHex); gErr == nil && s.pendingOpFate(ctx, netID, cur, pending, h) == opCommitted {
+				if cur, gErr := s.store.GetSigner(ctx, netHex); gErr == nil && s.pendingOpStored(ctx, netID, cur, pending, h) {
 					return resp, h, nil
 				}
 				return resp, h, fmt.Errorf("%w: %s", ErrAmbiguousSubmit, err.Error())
@@ -381,21 +447,24 @@ func (s *Submitter) submitAndReconcile(ctx context.Context, netID [32]byte, netH
 		}
 		return resp, h, nil
 	case sync.SubmitRejected:
+		// A replica may already have delivered these bytes to a different
+		// authority. A single peer cannot certify global rejection. Keep the
+		// seat operation and its author slot intact, including on RetryPending.
+		op, decodeErr := oplog.Decode(pending.Op)
+		if decodeErr != nil || op.Body.Entity.Type == oplog.EntitySeatLease {
+			return resp, h, ErrAmbiguousSubmit
+		}
 		if err := s.store.ClearPendingOp(context.WithoutCancel(ctx), netHex, pending.Incarnation, pending.Seq, pending.OpHash, now); err != nil {
 			if errors.Is(err, ErrChainConflict) {
 				cur, gErr := s.store.GetSigner(context.WithoutCancel(ctx), netHex)
 				if gErr != nil {
 					return nil, h, fmt.Errorf("%w: %w", ErrAmbiguousSubmit, gErr)
 				}
-				switch s.pendingOpFate(ctx, netID, cur, pending, h) {
-				case opNotCommitted:
-					return resp, h, nil
-				case opCommitted:
+				if s.pendingOpStored(ctx, netID, cur, pending, h) {
 					// Another instance got this op accepted: report it as such.
 					return &sync.SubmitOpResponse{Status: sync.SubmitDuplicate, OpHash: bytes.Clone(h[:])}, h, nil
-				default:
-					return nil, h, fmt.Errorf("%w: %s", ErrAmbiguousSubmit, err.Error())
 				}
+				return nil, h, fmt.Errorf("%w: %w", ErrAmbiguousSubmit, err)
 			}
 			return resp, h, err
 		}
@@ -413,37 +482,16 @@ func (s *Submitter) waitForRetry(ctx context.Context, attempt int) error {
 	return domain.SleepContext(ctx, delay)
 }
 
-type opFate int
-
-const (
-	opFateUnknown opFate = iota
-	opCommitted
-	opNotCommitted
-)
-
-// pendingOpFate reports what happened to a pending op that another instance may
-// have committed or cleared. Only the op hash proves either answer.
-func (s *Submitter) pendingOpFate(ctx context.Context, netID [32]byte, st SignerState, pending PendingOp, h oplog.Hash) opFate {
-	if st.Incarnation != pending.Incarnation {
-		return opFateUnknown
-	}
+// pendingOpStored resolves a concurrent signer commit, never a rejection
+// or an evaluated seat outcome. A different or regressed cursor proves nothing.
+func (s *Submitter) pendingOpStored(ctx context.Context, netID [32]byte, st SignerState, pending PendingOp, h oplog.Hash) bool {
 	if st.PendingOp != nil && st.PendingOp.OpHash == pending.OpHash {
-		return opFateUnknown // still reserved, outcome open
+		return false
 	}
-	switch {
-	case st.LastSeq < pending.Seq:
-		return opNotCommitted // cleared without taking its sequence number
-	case st.LastSeq == pending.Seq:
-		if st.PrevOpHash == pending.OpHash {
-			return opCommitted
-		}
-		return opNotCommitted // another op took this sequence number
+	if st.Incarnation == pending.Incarnation && st.LastSeq == pending.Seq && st.PrevOpHash == pending.OpHash {
+		return true
 	}
-	// Absence on one peer proves nothing: it may lag behind.
-	if s.authorityHasOp(ctx, netID, h) {
-		return opCommitted
-	}
-	return opFateUnknown
+	return s.authorityHasOp(ctx, netID, h)
 }
 
 // authorityHasOp reports whether the answering authority holds h.

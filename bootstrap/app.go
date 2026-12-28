@@ -48,6 +48,10 @@ const FleetPollTickName = "fleet-poll-health"
 // lastContactAt exceeded the configured stale threshold and publishes stale events.
 const FleetStaleTickName = "fleet-sweep-stale"
 
+// SeatsReconcileTickName is the registered tick that safely reconciles
+// ambiguous seat-lease reservations against the authority / signer state.
+const SeatsReconcileTickName = "seats-reconcile-reservations"
+
 // BuildOptions constructs laravel.Options alongside a closure that returns the
 // declared RouteAccess entries collected during route registration, used by
 // route authorization coverage tests.
@@ -141,6 +145,18 @@ func BuildOptions() (laravel.Options, func() []httpx.RouteAccess) {
 					}
 					_, err := svc.SweepStale(ctx)
 					return err
+				},
+			},
+			{
+				Name:  SeatsReconcileTickName,
+				Every: 15 * time.Second,
+				When:  func(host laravel.Host) bool { return host.IsServer() },
+				Run: func(ctx context.Context) error {
+					svc := services.From(ctx).Seats
+					if svc == nil {
+						return nil
+					}
+					return errors.Join(svc.ReconcileAllNetworks(ctx).Errors...)
 				},
 			},
 		},

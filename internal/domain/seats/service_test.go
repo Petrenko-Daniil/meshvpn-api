@@ -24,10 +24,12 @@ type fixedClock time.Time
 func (c fixedClock) NowUTC(context.Context) time.Time { return time.Time(c).UTC() }
 
 type memSeatsStore struct {
+	nextID       int64
 	mu           gosync.Mutex
 	resources    map[string]seats.Resource
 	leases       map[string]seats.SeatLease
 	reservations map[string]seats.SeatReservation
+	pending      map[string]seats.PendingSeatReservation
 }
 
 func newMemSeatsStore() *memSeatsStore {
@@ -35,6 +37,7 @@ func newMemSeatsStore() *memSeatsStore {
 		resources:    map[string]seats.Resource{},
 		leases:       map[string]seats.SeatLease{},
 		reservations: map[string]seats.SeatReservation{},
+		pending:      map[string]seats.PendingSeatReservation{},
 	}
 }
 
@@ -118,66 +121,72 @@ func (m *memSeatsStore) ReserveSeat(_ context.Context, networkID, resourceID str
 		return seats.SeatReservation{}, &domain.ValidationError{Field: "loanOfEpoch", Message: "loanOfEpoch must be less than lease epoch"}
 	}
 	seatID := in.SeatID(epoch)
+	m.nextID++
 	resv := seats.SeatReservation{
-		SeatID:     seatID,
-		Resource:   r,
-		SeatIdx:    in.SeatIdx,
-		LeaseEpoch: epoch,
-		ReservedAt: in.ReservedAt,
+		ReservationID: m.nextID,
+		SeatID:        seatID,
+		Resource:      r,
+		SeatIdx:       in.SeatIdx,
+		LeaseEpoch:    epoch,
+		ReservedAt:    in.ReservedAt,
 	}
 	m.reservations[m.key(networkID, seatID)] = resv
 	return resv, nil
 }
 
-func (m *memSeatsStore) CommitSeatReservation(_ context.Context, networkID string, seat seats.SeatLease) error {
+func (m *memSeatsStore) CommitSeatReservation(_ context.Context, networkID string, seat seats.SeatLease, id int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := m.key(networkID, seat.ID)
 	resv, ok := m.reservations[k]
-	if !ok || resv.Resource.ID != seat.ResourceID || resv.SeatIdx != seat.SeatIdx || resv.LeaseEpoch != seat.LeaseEpoch {
+	if !ok || resv.ReservationID != id || resv.Resource.ID != seat.ResourceID || resv.SeatIdx != seat.SeatIdx || resv.LeaseEpoch != seat.LeaseEpoch {
 		return domain.ErrConflict
 	}
 	delete(m.reservations, k)
+	delete(m.pending, k)
 	m.leases[k] = seat
 	return nil
 }
 
-func (m *memSeatsStore) ReserveSeatRevoke(_ context.Context, networkID, resourceID, seatID string, reservedAt int64) (seats.SeatLease, error) {
+func (m *memSeatsStore) ReserveSeatRevoke(_ context.Context, networkID, resourceID, seatID string, reservedAt int64) (seats.SeatLease, int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r, ok := m.resources[m.key(networkID, resourceID)]
 	if !ok {
-		return seats.SeatLease{}, domain.ErrNotFound
+		return seats.SeatLease{}, 0, domain.ErrNotFound
 	}
 	k := m.key(networkID, seatID)
 	s, ok := m.leases[k]
 	if !ok || s.ResourceID != resourceID {
-		return seats.SeatLease{}, domain.ErrNotFound
+		return seats.SeatLease{}, 0, domain.ErrNotFound
 	}
 	if s.State == seats.SeatStateReleased {
-		return seats.SeatLease{}, domain.ErrConflict
+		return seats.SeatLease{}, 0, domain.ErrConflict
 	}
 	if _, reserved := m.reservations[k]; reserved {
-		return seats.SeatLease{}, domain.ErrConflict
+		return seats.SeatLease{}, 0, domain.ErrConflict
 	}
+	m.nextID++
 	m.reservations[k] = seats.SeatReservation{
-		SeatID:     s.ID,
-		Resource:   r,
-		SeatIdx:    s.SeatIdx,
-		LeaseEpoch: s.LeaseEpoch,
-		ReservedAt: reservedAt,
+		ReservationID: m.nextID,
+		SeatID:        s.ID,
+		Resource:      r,
+		SeatIdx:       s.SeatIdx,
+		LeaseEpoch:    s.LeaseEpoch,
+		ReservedAt:    reservedAt,
 	}
-	return s, nil
+	return s, m.nextID, nil
 }
 
-func (m *memSeatsStore) CommitSeatRevoke(_ context.Context, networkID, resourceID, seatID string, updatedAt int64) error {
+func (m *memSeatsStore) CommitSeatRevoke(_ context.Context, networkID, resourceID, seatID string, updatedAt, id int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := m.key(networkID, seatID)
-	if _, ok := m.reservations[k]; !ok {
+	if r, ok := m.reservations[k]; !ok || r.ReservationID != id {
 		return domain.ErrConflict
 	}
 	delete(m.reservations, k)
+	delete(m.pending, k)
 	s, ok := m.leases[k]
 	if !ok || s.ResourceID != resourceID {
 		return domain.ErrNotFound
@@ -191,12 +200,42 @@ func (m *memSeatsStore) CommitSeatRevoke(_ context.Context, networkID, resourceI
 	return nil
 }
 
-func (m *memSeatsStore) ReleaseSeatReservation(_ context.Context, networkID, resourceID, seatID string) error {
+func (m *memSeatsStore) MarkSeatReservationAmbiguous(_ context.Context, networkID, resourceID, seatID string, pending seats.PendingSeatReservation) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := m.key(networkID, seatID)
-	if resv, ok := m.reservations[k]; ok && resv.Resource.ID == resourceID {
+	resv, ok := m.reservations[k]
+	if !ok || resv.ReservationID != pending.ReservationID || resv.Resource.ID != resourceID {
+		return domain.ErrConflict
+	}
+	if _, already := m.pending[k]; already {
+		return nil
+	}
+	pending.State = seats.SeatReservationStateAmbiguous
+	m.pending[k] = pending
+	return nil
+}
+
+func (m *memSeatsStore) ListSeatReservations(_ context.Context, networkID string) ([]seats.PendingSeatReservation, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prefix := networkID + ":"
+	var out []seats.PendingSeatReservation
+	for k, p := range m.pending {
+		if strings.HasPrefix(k, prefix) && p.State == seats.SeatReservationStateAmbiguous {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+func (m *memSeatsStore) ReleaseSeatReservation(_ context.Context, networkID, resourceID, seatID string, id int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := m.key(networkID, seatID)
+	if resv, ok := m.reservations[k]; ok && resv.ReservationID == id && resv.Resource.ID == resourceID {
 		delete(m.reservations, k)
+		delete(m.pending, k)
 	}
 	return nil
 }
@@ -479,26 +518,12 @@ func TestIssueSeatReservationRetentionAndRelease(t *testing.T) {
 		t.Fatalf("submitter called for reserved seat 0: got %d, want %d", sub.puts.Load(), callsBefore)
 	}
 
-	// Definitive rejection releases the reservation so seat 1 can be retried cleanly.
+	// A rejection cannot disprove a concurrent delivery.
 	sub.fn = func(controlplane.SeatLeasePut) (*sync.SubmitOpResponse, oplog.Hash, error) {
-		return &sync.SubmitOpResponse{Version: sync.ProtocolVersion, Status: sync.SubmitRejected, Reason: "policy"}, hashA, nil
+		return &sync.SubmitOpResponse{Status: sync.SubmitRejected}, hashA, nil
 	}
-	if _, err := svc.IssueSeat(ctx, owner, netID, resID, seats.CreateSeatLeaseInput{
-		SeatIdx: 1, HolderKind: seats.HolderKindNode, HolderID: nodeA,
-	}, "192.0.2.10"); !errors.Is(err, domain.ErrConflict) {
-		t.Fatalf("rejected submit: got %v, want ErrConflict", err)
-	}
-	sub.fn = func(controlplane.SeatLeasePut) (*sync.SubmitOpResponse, oplog.Hash, error) {
-		return &sync.SubmitOpResponse{Version: sync.ProtocolVersion, Status: sync.SubmitAccepted, OpHash: hashA[:]}, hashA, nil
-	}
-	lease, err := svc.IssueSeat(ctx, owner, netID, resID, seats.CreateSeatLeaseInput{
-		SeatIdx: 1, HolderKind: seats.HolderKindNode, HolderID: nodeB,
-	}, "192.0.2.10")
-	if err != nil {
-		t.Fatalf("re-issue seat 1 after rejection: %v", err)
-	}
-	if lease.LeaseEpoch != 1 {
-		t.Fatalf("expected epoch 1 after rejection, got %d", lease.LeaseEpoch)
+	if _, err := svc.IssueSeat(ctx, owner, netID, resID, seats.CreateSeatLeaseInput{SeatIdx: 1, HolderKind: seats.HolderKindNode, HolderID: nodeA}, ""); !errors.Is(err, domain.ErrUnavailable) || len(store.reservations) != 2 {
+		t.Fatalf("rejection released seat: %v", err)
 	}
 }
 
@@ -506,14 +531,14 @@ type cancelCheckingSeatsStore struct {
 	*memSeatsStore
 }
 
-func (c *cancelCheckingSeatsStore) ReleaseSeatReservation(ctx context.Context, networkID, resourceID, seatID string) error {
+func (c *cancelCheckingSeatsStore) ReleaseSeatReservation(ctx context.Context, networkID, resourceID, seatID string, id int64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return c.memSeatsStore.ReleaseSeatReservation(ctx, networkID, resourceID, seatID)
+	return c.memSeatsStore.ReleaseSeatReservation(ctx, networkID, resourceID, seatID, id)
 }
 
-func TestIssueSeatCancelAndRejectedCtxRelease(t *testing.T) {
+func TestIssueSeatCanceledBeforeAndAfterSubmission(t *testing.T) {
 	ctx := context.Background()
 	netID := "net-alpha"
 	resID := strings.Repeat("aa", 16)
@@ -551,7 +576,7 @@ func TestIssueSeatCancelAndRejectedCtxRelease(t *testing.T) {
 		t.Fatalf("expected seat reservation released on pre-reserve cancel, got %+v", base.reservations)
 	}
 
-	// SubmitRejected with canceled ctx still releases seat reservation via WithoutCancel.
+	// Once signed, keep the reservation even on rejection.
 	reqCtx2, cancel2 := context.WithCancel(ctx)
 	sub.fn = func(controlplane.SeatLeasePut) (*sync.SubmitOpResponse, oplog.Hash, error) {
 		cancel2()
@@ -559,10 +584,239 @@ func TestIssueSeatCancelAndRejectedCtxRelease(t *testing.T) {
 	}
 	if _, err := svc.IssueSeat(reqCtx2, owner, netID, resID, seats.CreateSeatLeaseInput{
 		SeatIdx: 0, HolderKind: seats.HolderKindNode, HolderID: nodeA,
-	}, "192.0.2.10"); !errors.Is(err, domain.ErrConflict) {
+	}, "192.0.2.10"); !errors.Is(err, domain.ErrUnavailable) {
 		t.Fatalf("rejected with canceled ctx: got %v, want ErrConflict", err)
 	}
-	if len(base.reservations) != 0 {
-		t.Fatalf("expected seat reservation released on SubmitRejected with canceled ctx, got %+v", base.reservations)
+	if len(base.pending) != 1 {
+		t.Fatalf("expected seat reservation retained on SubmitRejected with canceled ctx, got %+v", base.reservations)
+	}
+}
+
+type reconcilingSubmitter struct {
+	puts         atomic.Int64
+	tombstones   atomic.Int64
+	putFn        func(controlplane.SeatLeasePut) (*sync.SubmitOpResponse, oplog.Hash, error)
+	tombstoneFn  func(controlplane.SeatLeaseTombstone) (*sync.SubmitOpResponse, oplog.Hash, error)
+	reconcileFn  func(oplog.Hash, string, uint8) (bool, error)
+	reconcileHit atomic.Int64
+}
+
+func (r *reconcilingSubmitter) SubmitSeatLeasePut(_ context.Context, in controlplane.SeatLeasePut) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	r.puts.Add(1)
+	return r.putFn(in)
+}
+
+func (r *reconcilingSubmitter) SubmitSeatLeaseTombstone(_ context.Context, in controlplane.SeatLeaseTombstone) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	r.tombstones.Add(1)
+	return r.tombstoneFn(in)
+}
+
+func (r *reconcilingSubmitter) ReconcileSeat(_ context.Context, opHash oplog.Hash, id string, action uint8) (bool, error) {
+	r.reconcileHit.Add(1)
+	return r.reconcileFn(opHash, id, action)
+}
+
+func (*fakeSubmitter) ReconcileSeat(context.Context, oplog.Hash, string, uint8) (bool, error) {
+	return true, nil
+}
+
+func TestReconcileSeatIssueTimeoutAppliedAndUnknown(t *testing.T) {
+	ctx := context.Background()
+	netID := "net-alpha"
+	resID := strings.Repeat("aa", 16)
+	nodeA := strings.Repeat("bb", 32)
+	nodeB := strings.Repeat("cc", 32)
+	now := time.Unix(1_700_000_000, 0).UTC()
+
+	store := newMemSeatsStore()
+	store.resources[store.key(netID, resID)] = seats.Resource{
+		ID: resID, Label: "pool-a", Kind: "ext_sub", Delivery: "gateway",
+		CapacityMode: "unlimited", SourceGen: 1, Status: "active", Tags: []string{}, UpdatedAt: now.UnixMilli(),
+	}
+	owner := &authz.Subject{
+		OperatorID: 1, Handle: "op-owner", GlobalRole: authz.RoleOwner,
+		NetworkRoles: map[string]authz.Role{netID: authz.RoleOwner},
+	}
+	sub := &reconcilingSubmitter{}
+	svc := seats.NewService(store, &memAuditor{}, func(context.Context, string) (seats.Submitter, error) {
+		return sub, nil
+	}, authz.NewDefaultPolicy(), fixedClock(now))
+
+	// --- Case 1: timeout-but-applied on seat 0 ---
+	hash0 := oplog.Hash(bytes.Repeat([]byte{0x61}, 32))
+	sub.putFn = func(controlplane.SeatLeasePut) (*sync.SubmitOpResponse, oplog.Hash, error) {
+		return nil, hash0, controlplane.ErrAmbiguousSubmit
+	}
+	if _, err := svc.IssueSeat(ctx, owner, netID, resID, seats.CreateSeatLeaseInput{
+		SeatIdx: 0, HolderKind: seats.HolderKindNode, HolderID: nodeA,
+	}, "192.0.2.10"); !errors.Is(err, domain.ErrUnavailable) {
+		t.Fatalf("seat 0 ambiguous submit: got %v, want ErrUnavailable", err)
+	}
+
+	// While authority status is unknown, NEVER release reservation.
+	sub.reconcileFn = func(oplog.Hash, string, uint8) (bool, error) {
+		return false, nil
+	}
+	rep, err := svc.ReconcileReservations(ctx, netID)
+	if err != nil || rep.Checked != 1 || rep.Pending != 1 || rep.Committed != 0 {
+		t.Fatalf("reconcile unknown: rep=%+v err=%v", rep, err)
+	}
+	if len(store.reservations) != 1 || len(store.leases) != 0 {
+		t.Fatalf("expected reservation retained while unknown: resv=%d leases=%d", len(store.reservations), len(store.leases))
+	}
+
+	// Now authority confirms op WAS applied -> commit original lease for nodeA.
+	sub.reconcileFn = func(gotHash oplog.Hash, id string, action uint8) (bool, error) {
+		if gotHash != hash0 || id == "" || action != oplog.ActionPut {
+			t.Fatalf("unexpected reconcile args: hash=%x id=%s action=%d", gotHash, id, action)
+		}
+		return true, nil
+	}
+	rep, err = svc.ReconcileReservations(ctx, netID)
+	if err != nil || rep.Checked != 1 || rep.Committed != 1 {
+		t.Fatalf("reconcile applied: rep=%+v err=%v", rep, err)
+	}
+	if len(store.reservations) != 0 || len(store.leases) != 1 {
+		t.Fatalf("expected reservation committed: resv=%d leases=%d", len(store.reservations), len(store.leases))
+	}
+	for _, l := range store.leases {
+		if l.HolderID != nodeA || l.State != seats.SeatStateActive || l.LeaseEpoch != 1 {
+			t.Fatalf("unexpected committed lease: %+v", l)
+		}
+	}
+	// Another caller attempting seat 0 must still get ErrConflict.
+	if _, err := svc.IssueSeat(ctx, owner, netID, resID, seats.CreateSeatLeaseInput{
+		SeatIdx: 0, HolderKind: seats.HolderKindNode, HolderID: nodeB,
+	}, "192.0.2.10"); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("seat 0 after applied reconcile: got %v, want ErrConflict", err)
+	}
+
+	// --- Case 2: timeout-not-applied on seat 1 ---
+	hash1 := oplog.Hash(bytes.Repeat([]byte{0x62}, 32))
+	sub.putFn = func(controlplane.SeatLeasePut) (*sync.SubmitOpResponse, oplog.Hash, error) {
+		return nil, hash1, controlplane.ErrAmbiguousSubmit
+	}
+	if _, err := svc.IssueSeat(ctx, owner, netID, resID, seats.CreateSeatLeaseInput{
+		SeatIdx: 1, HolderKind: seats.HolderKindNode, HolderID: nodeA,
+	}, "192.0.2.10"); !errors.Is(err, domain.ErrUnavailable) {
+		t.Fatalf("seat 1 ambiguous submit: got %v, want ErrUnavailable", err)
+	}
+
+	sub.reconcileFn = func(oplog.Hash, string, uint8) (bool, error) { return false, nil }
+	if _, err := svc.IssueSeat(ctx, owner, netID, resID, seats.CreateSeatLeaseInput{SeatIdx: 1, HolderKind: seats.HolderKindNode, HolderID: nodeB}, ""); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("unverified seat reused: %v", err)
+	}
+}
+
+func TestReconcileSeatRevokeRequiresEvaluation(t *testing.T) {
+	for name, status := range map[string]uint8{"timeout": 0, "accepted": sync.SubmitAccepted, "stored": sync.SubmitStored, "duplicate": sync.SubmitDuplicate} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			netID := "net-alpha"
+			resID := strings.Repeat("aa", 16)
+			nodeA := strings.Repeat("bb", 32)
+			now := time.Unix(1_700_000_000, 0).UTC()
+
+			store := newMemSeatsStore()
+			store.resources[store.key(netID, resID)] = seats.Resource{
+				ID: resID, Label: "pool-a", Kind: "ext_sub", Delivery: "gateway",
+				CapacityMode: "unlimited", SourceGen: 1, Status: "active", Tags: []string{}, UpdatedAt: now.UnixMilli(),
+			}
+			owner := &authz.Subject{
+				OperatorID: 1, Handle: "op-owner", GlobalRole: authz.RoleOwner,
+				NetworkRoles: map[string]authz.Role{netID: authz.RoleOwner},
+			}
+			sub := &reconcilingSubmitter{}
+			svc := seats.NewService(store, &memAuditor{}, func(context.Context, string) (seats.Submitter, error) {
+				return sub, nil
+			}, authz.NewDefaultPolicy(), fixedClock(now))
+
+			hPut := oplog.Hash(bytes.Repeat([]byte{0x71}, 32))
+			sub.putFn = func(controlplane.SeatLeasePut) (*sync.SubmitOpResponse, oplog.Hash, error) {
+				return &sync.SubmitOpResponse{Version: sync.ProtocolVersion, Status: sync.SubmitAccepted, OpHash: hPut[:]}, hPut, nil
+			}
+			lease, err := svc.IssueSeat(ctx, owner, netID, resID, seats.CreateSeatLeaseInput{
+				SeatIdx: 0, HolderKind: seats.HolderKindNode, HolderID: nodeA,
+			}, "192.0.2.10")
+			if err != nil {
+				t.Fatalf("IssueSeat: %v", err)
+			}
+
+			// A transport acknowledgement alone must never free the seat.
+			sub.reconcileFn = func(oplog.Hash, string, uint8) (bool, error) { return false, nil }
+			hRev := oplog.Hash(bytes.Repeat([]byte{0x72}, 32))
+			sub.tombstoneFn = func(controlplane.SeatLeaseTombstone) (*sync.SubmitOpResponse, oplog.Hash, error) {
+				if status == 0 {
+					return nil, hRev, controlplane.ErrAmbiguousSubmit
+				}
+				return &sync.SubmitOpResponse{Status: status, OpHash: hRev[:]}, hRev, nil
+			}
+			if err := svc.RevokeSeat(ctx, owner, netID, resID, lease.ID, "192.0.2.10"); !errors.Is(err, domain.ErrUnavailable) {
+				t.Fatalf("ambiguous revoke: got %v, want ErrUnavailable", err)
+			}
+
+			// Unverified tombstone keeps the seat active and reserved.
+			rep, err := svc.ReconcileReservations(ctx, netID)
+			if err != nil || rep.Pending != 1 || rep.Committed != 0 {
+				t.Fatalf("revoke not-applied reconcile: rep=%+v err=%v", rep, err)
+			}
+			got, err := store.GetSeat(ctx, netID, resID, lease.ID)
+			if err != nil || got.State != seats.SeatStateActive {
+				t.Fatalf("expected seat still active after not-applied revoke: %+v err=%v", got, err)
+			}
+
+			if err := svc.RevokeSeat(ctx, owner, netID, resID, lease.ID, ""); !errors.Is(err, domain.ErrConflict) {
+				t.Fatalf("unverified revoke repeated: %v", err)
+			}
+			sub.reconcileFn = func(oplog.Hash, string, uint8) (bool, error) {
+				return true, nil
+			}
+			rep, err = svc.ReconcileReservations(ctx, netID)
+			if err != nil || rep.Committed != 1 {
+				t.Fatalf("revoke applied reconcile: rep=%+v err=%v", rep, err)
+			}
+			got, err = store.GetSeat(ctx, netID, resID, lease.ID)
+			if err != nil || got.State != seats.SeatStateReleased {
+				t.Fatalf("expected seat released after applied revoke: %+v err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestReconcileDoesNotReleaseOnCorruptPendingState(t *testing.T) {
+	ctx := context.Background()
+	netID := "net-alpha"
+	resID := strings.Repeat("aa", 16)
+	seatID := strings.Repeat("dd", 32)
+	now := time.Unix(1_700_000_000, 0).UTC()
+
+	store := newMemSeatsStore()
+	store.reservations[store.key(netID, seatID)] = seats.SeatReservation{SeatID: seatID, Resource: seats.Resource{ID: resID}, SeatIdx: 0, LeaseEpoch: 1}
+	store.pending[store.key(netID, seatID)] = seats.PendingSeatReservation{
+		ResourceID:       resID,
+		SeatID:           seatID,
+		SeatIdx:          0,
+		LeaseEpoch:       1,
+		Action:           seats.SeatReservationActionIssue,
+		State:            seats.SeatReservationStateAmbiguous,
+		PendingOpHash:    strings.Repeat("11", 32),
+		PendingStateJSON: "{not-json",
+	}
+
+	sub := &reconcilingSubmitter{
+		reconcileFn: func(oplog.Hash, string, uint8) (bool, error) {
+			return true, nil
+		},
+	}
+	svc := seats.NewService(store, &memAuditor{}, func(context.Context, string) (seats.Submitter, error) {
+		return sub, nil
+	}, authz.NewDefaultPolicy(), fixedClock(now))
+
+	rep, err := svc.ReconcileReservations(ctx, netID)
+	if err != nil || rep.Pending != 1 || rep.Committed != 0 || len(rep.Errors) != 1 {
+		t.Fatalf("expected fail-closed pending on corrupt state: rep=%+v err=%v", rep, err)
+	}
+	if len(store.reservations) != 1 {
+		t.Fatalf("expected reservation retained on corrupt state")
 	}
 }

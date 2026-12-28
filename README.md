@@ -88,6 +88,40 @@ printf '%s\n' "$DELEGATED_KEY_SEED_HEX" | go run . signer:import \
 before sealing it with AES-256-GCM (bound to `network_id` and `key_id`) and
 storing it in `network_signers`.
 
+## Seat reservations and POST retries
+
+The server checks outstanding seat reservations every 15 seconds. The tick
+reports retained rows by numeric reservation ID. Inspect only the operational
+fields when investigating a report.
+
+```sql
+SELECT id, action, state, created_at, updated_at
+FROM seat_lease_reservations
+ORDER BY id
+```
+
+- `pending` may be a live request. After one minute the tick reports missing
+  metadata, including interruptions before the submit result was saved.
+- `legacy` marks rows created before migration 18. Their action is unknown.
+- `ambiguous` holds a signed operation hash. The service can resend matching
+  pending bytes and checks the evaluated oplog before committing locally.
+  A revoke must hide the original issuance in the verified state.
+
+A single peer rejection cannot rule out delivery to another peer. The signer
+slot can therefore stay occupied, blocking further mutations and signer
+rotation. Expired signing credentials can also prevent recovery. Investigate
+retained rows against authority and signer records. Never clear a reservation
+or reset the signer on the basis of age, sequence numbers or a missing peer
+response.
+
+User, device and seat creation support `Idempotency-Key`. A completed reply
+can be replayed for 24 hours from the claim. An interrupted or unsuccessful
+handler leaves an unresolved claim. Reuse returns HTTP 409 even after 24
+hours. Verify the original effect before submitting a fresh key. A successful
+response carrying `Idempotency-Status: unresolved` means replay persistence
+failed. Preserve the returned entity ID. Only use this middleware on endpoints
+whose response bodies can safely be stored in the database.
+
 ## Fleet monitoring
 
 The fleet service polls configured network authorities via `GET /v1/health` over

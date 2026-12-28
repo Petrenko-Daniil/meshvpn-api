@@ -30,6 +30,10 @@ func resolvePolicy(r *web.Request) *authz.Policy {
 	return services.From(r).Policy
 }
 
+func resolveIdempotency(r *web.Request) httpx.IdempotencyStore {
+	return services.From(r).Idempotency
+}
+
 // RegisterAPI mounts all JSON API routes under APIPrefix and records their
 // declared access metadata into declared (if non-nil).
 func RegisterAPI(declared *[]httpx.RouteAccess) func(route *routing.Router, cfg *config.Config) {
@@ -58,20 +62,21 @@ func RegisterAPI(declared *[]httpx.RouteAccess) func(route *routing.Router, cfg 
 		// Users and devices management endpoints.
 		userMutateLimit := httpx.NewRateLimit("users:mutate", 60)
 		deviceMutateLimit := httpx.NewRateLimit("devices:mutate", 60)
+		idempotency := httpx.NewIdempotency(resolveIdempotency)
 		r.NetworkProtected(http.MethodGet, "/networks/{networkId}/users", "networkId", authz.PermUsersRead, users.Index).Name("users.index")
-		r.NetworkProtected(http.MethodPost, "/networks/{networkId}/users", "networkId", authz.PermUsersCreate, users.Create, userMutateLimit).Name("users.create")
+		r.NetworkProtected(http.MethodPost, "/networks/{networkId}/users", "networkId", authz.PermUsersCreate, users.Create, userMutateLimit, idempotency).Name("users.create")
 		r.NetworkProtected(http.MethodGet, "/networks/{networkId}/users/{userId}", "networkId", authz.PermUsersRead, users.Show).Name("users.show")
 		r.NetworkProtected(http.MethodPatch, "/networks/{networkId}/users/{userId}", "networkId", authz.PermUsersUpdate, users.Update, userMutateLimit).Name("users.update")
 		r.NetworkProtected(http.MethodDelete, "/networks/{networkId}/users/{userId}", "networkId", authz.PermUsersRevoke, users.Revoke, userMutateLimit).Name("users.revoke")
 		r.NetworkProtected(http.MethodGet, "/networks/{networkId}/users/{userId}/devices", "networkId", authz.PermDevicesRead, users.DevicesIndex).Name("devices.index")
-		r.NetworkProtected(http.MethodPost, "/networks/{networkId}/users/{userId}/devices", "networkId", authz.PermDevicesCreate, users.DevicesCreate, deviceMutateLimit).Name("devices.create")
+		r.NetworkProtected(http.MethodPost, "/networks/{networkId}/users/{userId}/devices", "networkId", authz.PermDevicesCreate, users.DevicesCreate, deviceMutateLimit, idempotency).Name("devices.create")
 		r.NetworkProtected(http.MethodDelete, "/networks/{networkId}/devices/{deviceId}", "networkId", authz.PermDevicesRevoke, users.DevicesRevoke, deviceMutateLimit).Name("devices.revoke")
 
 		// Resources listing and delegated res:lease seat management.
 		seatMutateLimit := httpx.NewRateLimit("seats:mutate", 60)
 		r.NetworkProtected(http.MethodGet, "/networks/{networkId}/resources", "networkId", authz.PermResourcesRead, seats.ResourcesIndex).Name("resources.index")
 		r.NetworkProtected(http.MethodGet, "/networks/{networkId}/resources/{resourceId}/seats", "networkId", authz.PermSeatsRead, seats.Index).Name("seats.index")
-		r.NetworkProtected(http.MethodPost, "/networks/{networkId}/resources/{resourceId}/seats", "networkId", authz.PermSeatsCreate, seats.Create, seatMutateLimit).Name("seats.create")
+		r.NetworkProtected(http.MethodPost, "/networks/{networkId}/resources/{resourceId}/seats", "networkId", authz.PermSeatsCreate, seats.Create, seatMutateLimit, idempotency).Name("seats.create")
 		r.NetworkProtected(http.MethodDelete, "/networks/{networkId}/resources/{resourceId}/seats/{seatId}", "networkId", authz.PermSeatsRevoke, seats.Revoke, seatMutateLimit).Name("seats.revoke")
 
 		// Private broadcast channel authorization (Bearer auth + policy check).
