@@ -369,7 +369,8 @@ func (SignerStore) ReservePendingOp(ctx context.Context, networkID string, incar
 		created = time.Now().UTC()
 	}
 
-	return db.Transaction(ctx, func(txCtx context.Context) error {
+	inserted := false
+	err := db.Transaction(ctx, func(txCtx context.Context) error {
 		row, err := selectSigner(txCtx, networkID, true)
 		if err != nil {
 			return err
@@ -401,8 +402,24 @@ func (SignerStore) ReservePendingOp(ctx context.Context, networkID string, incar
 			}
 			return mapDBError(err)
 		}
+		inserted = true
 		return nil
 	})
+	if err == nil || errors.Is(err, controlplane.ErrPendingOpExists) || errors.Is(err, controlplane.ErrChainConflict) {
+		return err
+	}
+	if !inserted {
+		// The transaction never reached COMMIT.
+		return errors.Join(controlplane.ErrReservationRolledBack, err)
+	}
+	// A lost COMMIT reply may precede visibility on another connection.
+	// Wait for the original signer lock before allowing a read-back.
+	if db.From(ctx).Dialect() == db.Postgres {
+		if _, lockErr := selectSigner(context.WithoutCancel(ctx), networkID, true); lockErr != nil {
+			return errors.Join(controlplane.ErrAmbiguousSubmit, err, lockErr)
+		}
+	}
+	return err
 }
 
 // CommitPendingOp deletes the matching pending op and advances the chain head atomically.

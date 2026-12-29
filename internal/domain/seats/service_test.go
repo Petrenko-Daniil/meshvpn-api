@@ -820,3 +820,21 @@ func TestReconcileDoesNotReleaseOnCorruptPendingState(t *testing.T) {
 		t.Fatalf("expected reservation retained on corrupt state")
 	}
 }
+
+func TestRevokeRequiresIssuanceHash(t *testing.T) {
+	store := newMemSeatsStore()
+	netID, resourceID, seatID := "network", strings.Repeat("ab", 16), strings.Repeat("cd", 32)
+	store.resources[store.key(netID, resourceID)] = seats.Resource{ID: resourceID}
+	owner := &authz.Subject{GlobalRole: authz.RoleOwner, NetworkRoles: map[string]authz.Role{netID: authz.RoleOwner}}
+	sub := &reconcilingSubmitter{tombstoneFn: func(controlplane.SeatLeaseTombstone) (*sync.SubmitOpResponse, oplog.Hash, error) {
+		t.Fatal("submitted an unverifiable revoke")
+		return nil, oplog.Hash{}, nil
+	}}
+	svc := seats.NewService(store, nil, func(context.Context, string) (seats.Submitter, error) { return sub, nil }, authz.NewDefaultPolicy(), nil)
+	for _, hash := range []string{"", "abcd", strings.Repeat("zz", 32), strings.Repeat("00", 32)} {
+		store.leases[store.key(netID, seatID)] = seats.SeatLease{ID: seatID, ResourceID: resourceID, State: seats.SeatStateActive, LeaseEpoch: 1, OpHash: hash}
+		if err := svc.RevokeSeat(context.Background(), owner, netID, resourceID, seatID, ""); !errors.Is(err, domain.ErrConflict) || len(store.reservations) != 0 {
+			t.Fatalf("hash %q: err=%v reservations=%d", hash, err, len(store.reservations))
+		}
+	}
+}

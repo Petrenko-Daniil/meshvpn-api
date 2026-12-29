@@ -356,16 +356,17 @@ func (s *Service) RevokeSeat(ctx context.Context, sub *authz.Subject, networkID,
 		return err
 	}
 
+	raw, err := decodeLowerHex(seat.OpHash, 32, 32, "op_hash")
+	if err != nil || oplog.Hash(raw).IsZero() {
+		return errors.Join(fmt.Errorf("%w: missing or invalid seat issuance hash", domain.ErrConflict),
+			s.store.ReleaseSeatReservation(context.WithoutCancel(ctx), networkID, resourceID, seatID, reservationID))
+	}
 	tombstone := controlplane.SeatLeaseTombstone{
 		ResourceID: resBytes,
 		SeatIdx:    seat.SeatIdx,
 		Epoch:      seat.LeaseEpoch,
 		Time:       s.nextHLC(now),
-	}
-	if seat.OpHash != "" {
-		if raw, decErr := hex.DecodeString(seat.OpHash); decErr == nil && len(raw) == 32 {
-			tombstone.Deps = []oplog.Hash{oplog.Hash(raw)}
-		}
+		Deps:       []oplog.Hash{oplog.Hash(raw)},
 	}
 
 	resp, opHash, submitErr := submitter.SubmitSeatLeaseTombstone(ctx, tombstone)

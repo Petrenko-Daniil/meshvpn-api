@@ -243,8 +243,9 @@ func TestSeatsStoreConcurrentIssueAcrossInstances(t *testing.T) {
 }
 
 type memSignerStore struct {
-	mu     gosync.Mutex
-	states map[string]controlplane.SignerState
+	reserveErr error
+	mu         gosync.Mutex
+	states     map[string]controlplane.SignerState
 }
 
 func (m *memSignerStore) GetSigner(_ context.Context, networkID string) (controlplane.SignerState, error) {
@@ -272,6 +273,9 @@ func (m *memSignerStore) SaveSigner(_ context.Context, st controlplane.SignerSta
 func (m *memSignerStore) ReservePendingOp(_ context.Context, networkID string, incarnation, expectedLastSeq uint64, pending controlplane.PendingOp) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.reserveErr != nil {
+		return m.reserveErr
+	}
 	st, ok := m.states[networkID]
 	if !ok {
 		return controlplane.ErrChainConflict
@@ -1019,6 +1023,18 @@ func TestSeatStoreReconcileTimeoutAppliedAndUnknown(t *testing.T) {
 	svc := seats.NewService(dbstore.SeatsStore{}, nil, func(context.Context, string) (seats.Submitter, error) {
 		return submitter, nil
 	}, authz.NewDefaultPolicy(), fixedDomainClock(now))
+
+	// A failed reserve with an unchanged, empty signer slot must allow retry.
+	signerStore.reserveErr = errors.New("temporary database failure")
+	if _, err := svc.IssueSeat(ctx, owner, netHex, resID, seats.CreateSeatLeaseInput{
+		SeatIdx: 0, HolderKind: seats.HolderKindNode, HolderID: nodeB,
+	}, ""); !errors.Is(err, domain.ErrUnavailable) {
+		t.Fatalf("reserve error: %v", err)
+	}
+	if rows, err := (dbstore.SeatsStore{}).ListSeatReservations(ctx, netHex); err != nil || len(rows) != 0 {
+		t.Fatalf("stranded reservation: %v, %v", rows, err)
+	}
+	signerStore.reserveErr = nil
 
 	// 1. Timeout-but-applied on seat 0.
 	if _, err := svc.IssueSeat(ctx, owner, netHex, resID, seats.CreateSeatLeaseInput{

@@ -32,6 +32,8 @@ var (
 	// ErrPendingOpExists indicates a signed operation already reserves the
 	// current author-chain slot and has not yet reached a definitive outcome.
 	ErrPendingOpExists = errors.New("controlplane: pending op already reserved; retry or resolve it before signing another op")
+	// ErrReservationRolledBack guarantees the signed bytes were never published.
+	ErrReservationRolledBack = errors.New("controlplane: pending reservation rolled back")
 	// ErrNoPendingOp indicates there is no reserved pending op to retry.
 	ErrNoPendingOp = errors.New("controlplane: no pending op to retry")
 	// ErrChainConflict indicates the persisted signer state does not match the
@@ -85,6 +87,8 @@ type SignerState struct {
 type SignerStore interface {
 	GetSigner(ctx context.Context, networkID string) (SignerState, error)
 	SaveSigner(ctx context.Context, st SignerState) error
+	// A store must return ErrAmbiguousSubmit if a failed write could still
+	// become visible after a subsequent GetSigner.
 	ReservePendingOp(ctx context.Context, networkID string, incarnation, expectedLastSeq uint64, pending PendingOp) error
 	CommitPendingOp(ctx context.Context, networkID string, incarnation, seq uint64, opHash string, updatedAt time.Time) error
 	ClearPendingOp(ctx context.Context, networkID string, incarnation, seq uint64, opHash string, updatedAt time.Time) error

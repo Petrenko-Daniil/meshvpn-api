@@ -307,6 +307,18 @@ func (s *Submitter) signReserveAndSubmit(
 			return s.submitAndReconcile(ctx, netID, netHex, pending)
 		}
 		if !errors.Is(err, ErrPendingOpExists) && !errors.Is(err, ErrChainConflict) {
+			if errors.Is(err, ErrReservationRolledBack) {
+				return nil, oplog.Hash{}, errors.Join(domain.ErrUnavailable, err)
+			}
+			// Seat rejections never clear a slot. Once the write has settled,
+			// an unchanged, empty slot proves these bytes were never durable.
+			if op.Body.Entity.Type == oplog.EntitySeatLease && !errors.Is(err, ErrAmbiguousSubmit) {
+				cur, readErr := s.store.GetSigner(context.WithoutCancel(ctx), netHex)
+				if readErr == nil && cur.PendingOp == nil && cur.KeyID == st.KeyID &&
+					cur.Incarnation == st.Incarnation && cur.LastSeq == st.LastSeq && cur.PrevOpHash == st.PrevOpHash {
+					return nil, oplog.Hash{}, errors.Join(domain.ErrUnavailable, err)
+				}
+			}
 			// The write may have persisted even though it reported an error. A
 			// non-zero hash tells the caller that this op can still be delivered.
 			return nil, h, fmt.Errorf("%w: %w", ErrAmbiguousSubmit, err)
