@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"sync"
+	"time"
 
 	"go.laravel.com/auth"
-	"go.laravel.com/rate"
+	"go.laravel.com/date"
 	"go.laravel.com/web"
 
 	"meshvpn.local/admin-api/internal/domain"
@@ -16,6 +18,11 @@ import (
 
 // TokenAuthenticator resolves a raw bearer token into a domain Principal.
 type TokenAuthenticator func(ctx context.Context, rawToken string) (*domainauth.Principal, error)
+
+// TokenPrecheck verifies in memory whether rawToken could have been issued by
+// this server (for example, checking its HMAC tag) before querying the session
+// store. Tokens that fail precheck are rejected with zero DB lookups.
+type TokenPrecheck func(r *web.Request, rawToken string) bool
 
 // AuthPrincipal adapts domain/auth.Principal to go.laravel.com/auth.Authenticatable
 // so both API routes and routing.Channels can resolve the signed-in operator
@@ -38,79 +45,171 @@ func (AuthPrincipal) AuthPassword() string { return "" }
 // AuthRememberToken returns an empty string because API sessions are stateless.
 func (AuthPrincipal) AuthRememberToken() string { return "" }
 
-// DefaultBearerAuthFailPerMinute caps failed/unauthenticated requests to
-// protected routes per source IP (or IPv6 /64) per minute before BearerAuth
-// queries operator_sessions.
-const DefaultBearerAuthFailPerMinute = 30
+const (
+	// DefaultBearerAuthFailPerMinute caps forged (invalid-signature) Bearer
+	// token attempts per source IP (or IPv6 /64) per minute before returning 429.
+	// Valid server-signed tokens bypass this bucket completely.
+	DefaultBearerAuthFailPerMinute = 30
+
+	// DefaultBearerTokenFailPerMinute caps repeated 401 failures for a single
+	// signed-but-revoked/expired Bearer token hash per minute before rejecting
+	// from memory with 429 and zero DB lookups.
+	DefaultBearerTokenFailPerMinute = 5
+
+	maxMemLimiterEntries = 4096
+)
+
+type memRateWindow struct {
+	count   int
+	resetAt time.Time
+}
+
+// memRateLimiter is a bounded in-memory fixed-window limiter so unauthenticated
+// Bearer floods never query PostgreSQL (neither operator_sessions nor cache).
+type memRateLimiter struct {
+	mu      sync.Mutex
+	limit   int
+	window  time.Duration
+	entries map[string]memRateWindow
+}
+
+func newMemRateLimiter(limit int, window time.Duration) *memRateLimiter {
+	return &memRateLimiter{
+		limit:   limit,
+		window:  window,
+		entries: map[string]memRateWindow{},
+	}
+}
+
+func (l *memRateLimiter) check(key string, now time.Time) (time.Duration, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	w, ok := l.entries[key]
+	if !ok || !now.Before(w.resetAt) {
+		return 0, true
+	}
+	if w.count >= l.limit {
+		return w.resetAt.Sub(now), false
+	}
+	return 0, true
+}
+
+func (l *memRateLimiter) hit(key string, now time.Time) (time.Duration, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	w, ok := l.entries[key]
+	if !ok || !now.Before(w.resetAt) {
+		if len(l.entries) >= maxMemLimiterEntries {
+			for k, v := range l.entries {
+				if !now.Before(v.resetAt) {
+					delete(l.entries, k)
+				}
+			}
+			if len(l.entries) >= maxMemLimiterEntries {
+				clear(l.entries)
+			}
+		}
+		w = memRateWindow{resetAt: now.Add(l.window)}
+	}
+	w.count++
+	l.entries[key] = w
+	if w.count > l.limit {
+		return w.resetAt.Sub(now), false
+	}
+	return 0, true
+}
 
 // BearerAuth is a thin named middleware wrapping go.laravel.com/auth.Via so
-// route metadata carries an explicit, stable middleware name while optionally
-// enforcing a per-IP rate limit on failed authentication attempts before
-// hitting the session store.
+// route metadata carries an explicit, stable middleware name while throttling
+// forged and repeatedly-failing tokens in memory without ever locking out
+// legitimate valid credentials.
 type BearerAuth struct {
-	guard        web.Middleware
-	hasFailLimit bool
-	failLimit    rate.Limit
+	resolve          func(r *web.Request) TokenAuthenticator
+	precheck         TokenPrecheck
+	hasFailLimit     bool
+	forgedLimiter    *memRateLimiter
+	tokenFailLimiter *memRateLimiter
 }
 
 // NewBearerAuth constructs a stateless Bearer token authentication middleware.
 func NewBearerAuth(resolve func(r *web.Request) TokenAuthenticator) BearerAuth {
-	guard := auth.Via(func(r *web.Request) (*AuthPrincipal, error) {
-		token := r.BearerToken()
-		if token == "" {
-			return nil, nil
+	return BearerAuth{resolve: resolve}
+}
+
+// WithTokenPrecheck returns a copy of m that runs precheck in memory on every
+// non-empty Bearer token before querying TokenAuthenticator.
+func (m BearerAuth) WithTokenPrecheck(precheck TokenPrecheck) BearerAuth {
+	m.precheck = precheck
+	return m
+}
+
+// WithFailRateLimit returns a copy of m that enforces in-memory ceilings on
+// forged Bearer tokens (per source IP) and repeated 401 failures of a single
+// revoked/expired token (per token hash) without blocking valid credentials.
+func (m BearerAuth) WithFailRateLimit(perMinute int) BearerAuth {
+	if perMinute <= 0 {
+		perMinute = DefaultBearerAuthFailPerMinute
+	}
+	m.hasFailLimit = true
+	m.forgedLimiter = newMemRateLimiter(perMinute, time.Minute)
+	m.tokenFailLimiter = newMemRateLimiter(DefaultBearerTokenFailPerMinute, time.Minute)
+	return m
+}
+
+// Handle authenticates the Bearer token while ensuring:
+//  1. Missing Authorization headers return 401 in memory without touching the
+//     store or consuming any rate-limit bucket.
+//  2. Forged tokens failing precheck are rejected in memory (zero DB lookups)
+//     and rate-limited per IP, never affecting valid tokens from the same IP.
+//  3. Signed-but-revoked/expired tokens are rate-limited strictly by token hash
+//     only on definitive 401 failures (never on transient 5xx store errors), so
+//     other callers' failures never lock out a valid credential.
+func (m BearerAuth) Handle(r *web.Request, next web.Next) *web.Response {
+	token := r.BearerToken()
+	if token == "" {
+		return Error(r, domain.ErrUnauthorized)
+	}
+
+	var now time.Time
+	var tokenHash string
+	if m.hasFailLimit {
+		now = date.Now(r)
+		if m.precheck != nil && !m.precheck(r, token) {
+			if retryAfter, ok := m.forgedLimiter.hit(sourceKey(ClientIP(r)), now); !ok {
+				return Error(r, &domain.RateLimitedError{RetryAfter: retryAfter})
+			}
+			return Error(r, domain.ErrUnauthorized)
 		}
-		authenticator := resolve(r)
+		tokenHash = domainauth.HashToken(token)
+		if retryAfter, ok := m.tokenFailLimiter.check(tokenHash, now); !ok {
+			return Error(r, &domain.RateLimitedError{RetryAfter: retryAfter})
+		}
+	}
+
+	unauthorized := false
+	guard := auth.Via(func(r *web.Request) (*AuthPrincipal, error) {
+		authenticator := m.resolve(r)
 		if authenticator == nil {
 			return nil, errors.New("httpx: bearer authenticator is not configured")
 		}
 		principal, err := authenticator(r, token)
 		if err != nil {
 			if errors.Is(err, domain.ErrUnauthorized) {
+				unauthorized = true
 				return nil, nil
 			}
 			return nil, err
 		}
 		if principal == nil {
+			unauthorized = true
 			return nil, nil
 		}
 		return &AuthPrincipal{Principal: principal}, nil
 	})
-	return BearerAuth{guard: guard}
-}
 
-// WithFailRateLimit returns a copy of m that enforces a per-IP ceiling on
-// failed authentication attempts before invoking TokenAuthenticator.
-func (m BearerAuth) WithFailRateLimit(perMinute int) BearerAuth {
-	if perMinute <= 0 {
-		perMinute = DefaultBearerAuthFailPerMinute
-	}
-	m.hasFailLimit = true
-	m.failLimit = rate.PerMinute(perMinute)
-	return m
-}
-
-// Handle checks the per-IP failed-authentication limit before delegating to
-// the wrapped guard, and records a failure whenever authentication does not
-// succeed so forged Bearer floods cannot trigger unbounded DB lookups.
-func (m BearerAuth) Handle(r *web.Request, next web.Next) *web.Response {
-	if !m.hasFailLimit {
-		return m.guard.Handle(r, next)
-	}
-	failKey := "auth:bearer:fail:" + sourceKey(ClientIP(r))
-	if _, err := rate.Check(r, failKey, m.failLimit); err != nil {
-		if tooMany, ok := errors.AsType[*rate.TooManyAttemptsError](err); ok {
-			return Error(r, &domain.RateLimitedError{RetryAfter: tooMany.RetryAfter})
-		}
-		return Error(r, err)
-	}
-	authenticated := false
-	res := m.guard.Handle(r, func(r *web.Request) *web.Response {
-		authenticated = true
-		return next(r)
-	})
-	if !authenticated {
-		_ = rate.Hit(r, failKey, m.failLimit)
+	res := guard.Handle(r, next)
+	if m.hasFailLimit && unauthorized {
+		m.tokenFailLimiter.hit(tokenHash, now)
 	}
 	return res
 }

@@ -26,6 +26,10 @@ func resolveAuthenticator(r *web.Request) httpx.TokenAuthenticator {
 	return services.From(r).Auth.AuthenticateToken
 }
 
+func resolveTokenPrecheck(r *web.Request, rawToken string) bool {
+	return services.From(r).Auth.VerifySessionTokenSignature(rawToken)
+}
+
 func resolvePolicy(r *web.Request) *authz.Policy {
 	return services.From(r).Policy
 }
@@ -40,7 +44,8 @@ func RegisterAPI(declared *[]httpx.RouteAccess) func(route *routing.Router, cfg 
 	channels := NewChannels()
 
 	return func(route *routing.Router, _ *config.Config) {
-		r := httpx.NewRouter(route, APIPrefix, resolveAuthenticator, resolvePolicy)
+		r := httpx.NewRouter(route, APIPrefix, resolveAuthenticator, resolvePolicy).
+			WithTokenPrecheck(resolveTokenPrecheck)
 
 		// Public auth entry point (rate-limited by account and IP inside domain).
 		r.Public(http.MethodPost, "/auth/login", authhandler.Login).Name("auth.login")

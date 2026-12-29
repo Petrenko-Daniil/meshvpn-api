@@ -2,10 +2,12 @@
 package auth
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"strings"
 	"time"
 
 	"meshvpn.local/admin-api/internal/domain/authz"
@@ -137,4 +139,55 @@ func GenerateOpaqueToken() (string, error) {
 		return "", err
 	}
 	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+const (
+	tokenPurposeSession = "session"
+	tokenPurposeDevice  = "device"
+	tokenMACTagBytes    = 16
+	tokenMACTagChars    = 22 // base64.RawURLEncoding.EncodedLen(16)
+)
+
+// DeriveTokenMACKey derives a 32-byte domain-separated HMAC key from secret
+// (such as APP_KEY). Returns nil when secret is empty.
+func DeriveTokenMACKey(secret string) []byte {
+	if secret == "" {
+		return nil
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte("meshvpn-admin-api:token-mac-v1"))
+	return mac.Sum(nil)
+}
+
+func signToken(key []byte, purpose, payload string) string {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(purpose))
+	mac.Write([]byte{':'})
+	mac.Write([]byte(payload))
+	tag := mac.Sum(nil)[:tokenMACTagBytes]
+	return payload + "." + base64.RawURLEncoding.EncodeToString(tag)
+}
+
+func verifyToken(keys [][]byte, purpose, raw string) bool {
+	payload, sig, ok := strings.Cut(raw, ".")
+	if !ok || payload == "" || len(sig) != tokenMACTagChars {
+		return false
+	}
+	gotTag, err := base64.RawURLEncoding.DecodeString(sig)
+	if err != nil || len(gotTag) != tokenMACTagBytes {
+		return false
+	}
+	for _, key := range keys {
+		if len(key) == 0 {
+			continue
+		}
+		mac := hmac.New(sha256.New, key)
+		mac.Write([]byte(purpose))
+		mac.Write([]byte{':'})
+		mac.Write([]byte(payload))
+		if hmac.Equal(gotTag, mac.Sum(nil)[:tokenMACTagBytes]) {
+			return true
+		}
+	}
+	return false
 }

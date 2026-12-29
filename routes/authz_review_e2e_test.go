@@ -363,7 +363,9 @@ func TestAuthzReviewMutationRouteRateLimits(t *testing.T) {
 }
 
 // TestAuthzReviewUnauthenticatedBearerFloodRateLimited verifies that forged
-// Bearer tokens on protected routes hit a per-IP failed-authentication limit.
+// Bearer tokens on protected routes hit a per-IP failed-authentication limit
+// and revoked tokens hit a per-token limit without EVER locking out a valid
+// Bearer credential from the same source IP.
 func TestAuthzReviewUnauthenticatedBearerFloodRateLimited(t *testing.T) {
 	f := newNegFixture(t, negOptions{})
 	for i := range 30 {
@@ -381,7 +383,52 @@ func TestAuthzReviewUnauthenticatedBearerFloodRateLimited(t *testing.T) {
 	if over.Header.Get("Retry-After") == "" {
 		t.Fatal("expected Retry-After on 429 failed-auth response")
 	}
-	// Another source IP is not affected.
+
+	// Valid credential from the EXACT SAME flooded IP must never be locked out.
+	f.client.NewBrowser().
+		WithIP("198.51.100.88").
+		WithHeader("Authorization", f.tokenA).
+		Get("/api/v1/networks").
+		AssertStatus(http.StatusOK)
+	f.client.NewBrowser().
+		WithIP("198.51.100.88").
+		WithHeader("Authorization", f.tokenA).
+		Get("/api/v1/auth/session").
+		AssertStatus(http.StatusOK)
+
+	// A revoked (formerly valid, server-signed) token is throttled per token
+	// hash without locking out another valid token from the same IP.
+	ctx := f.client.Context()
+	revokedRes, err := services.From(ctx).Auth.Login(ctx, auth.LoginInput{
+		NetworkID: f.netA, Handle: "neg-owner-a", Credential: "fake-test-password-123", RemoteIP: "198.51.100.88",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.client.NewBrowser().
+		WithIP("198.51.100.88").
+		WithHeader("Authorization", "Bearer "+revokedRes.Token).
+		Post("/api/v1/auth/logout", nil).
+		AssertStatus(http.StatusNoContent)
+	for range 5 {
+		f.client.NewBrowser().
+			WithIP("198.51.100.88").
+			WithHeader("Authorization", "Bearer "+revokedRes.Token).
+			Get("/api/v1/networks").
+			AssertStatus(http.StatusUnauthorized)
+	}
+	f.client.NewBrowser().
+		WithIP("198.51.100.88").
+		WithHeader("Authorization", "Bearer "+revokedRes.Token).
+		Get("/api/v1/networks").
+		AssertStatus(http.StatusTooManyRequests)
+	f.client.NewBrowser().
+		WithIP("198.51.100.88").
+		WithHeader("Authorization", f.tokenA).
+		Get("/api/v1/networks").
+		AssertStatus(http.StatusOK)
+
+	// Another source IP is not affected by the forged-token flood.
 	f.client.NewBrowser().
 		WithIP("198.51.100.89").
 		WithHeader("Authorization", "Bearer forged-other").

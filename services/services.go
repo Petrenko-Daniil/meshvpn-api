@@ -77,6 +77,15 @@ func New(env *config.Env, app *laravel.App) Services {
 	// Behind a secret path prefix the framework's publisher cannot reach the
 	// Reverb server, so publish over a connection that adds the prefix.
 	cfg := app.Config()
+	if primary := domainauth.DeriveTokenMACKey(cfg.App.Key); len(primary) > 0 {
+		prev := make([][]byte, 0, len(cfg.App.PreviousKeys))
+		for _, k := range cfg.App.PreviousKeys {
+			if derived := domainauth.DeriveTokenMACKey(k); len(derived) > 0 {
+				prev = append(prev, derived)
+			}
+		}
+		authSvc.SetTokenMACKeys(primary, prev...)
+	}
 	var publisher broadcaster.ReverbPublisher
 	var reverbConn config.BroadcastConnection
 	if cfg.Broadcasting.Connection == "reverb" {

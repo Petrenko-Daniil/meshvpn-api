@@ -125,6 +125,9 @@ type Service struct {
 	realtimeSessions map[int64]realtimeLease
 	pendingTerminate map[int64]struct{}
 
+	tokenKeyMu sync.RWMutex
+	tokenKeys  [][]byte
+
 	dummyMu   sync.Mutex
 	dummyHash string
 }
@@ -145,6 +148,8 @@ func NewService(
 	if sessionTTL <= 0 {
 		sessionTTL = 12 * time.Hour
 	}
+	ephemeralKey := make([]byte, 32)
+	_, _ = rand.Read(ephemeralKey)
 	return &Service{
 		tx:               tx,
 		store:            store,
@@ -157,7 +162,53 @@ func NewService(
 		realtimeMaxTTL:   DefaultRealtimeMaxTTL,
 		realtimeSessions: map[int64]realtimeLease{},
 		pendingTerminate: map[int64]struct{}{},
+		tokenKeys:        [][]byte{ephemeralKey},
 	}
+}
+
+// SetTokenMACKeys configures the primary (signing + verifying) and optional
+// previous (verifying-only, for key rotation) HMAC keys used to authenticate
+// opaque session and device tokens before querying the database.
+func (s *Service) SetTokenMACKeys(primary []byte, previous ...[]byte) {
+	if len(primary) == 0 {
+		return
+	}
+	keys := make([][]byte, 0, 1+len(previous))
+	keys = append(keys, append([]byte(nil), primary...))
+	for _, k := range previous {
+		if len(k) > 0 {
+			keys = append(keys, append([]byte(nil), k...))
+		}
+	}
+	s.tokenKeyMu.Lock()
+	s.tokenKeys = keys
+	s.tokenKeyMu.Unlock()
+}
+
+func (s *Service) signTokenValue(purpose, payload string) string {
+	s.tokenKeyMu.RLock()
+	key := s.tokenKeys[0]
+	s.tokenKeyMu.RUnlock()
+	return signToken(key, purpose, payload)
+}
+
+func (s *Service) verifyTokenValue(purpose, raw string) bool {
+	s.tokenKeyMu.RLock()
+	keys := s.tokenKeys
+	s.tokenKeyMu.RUnlock()
+	return verifyToken(keys, purpose, raw)
+}
+
+// VerifySessionTokenSignature reports whether rawToken carries a valid server
+// MAC for a session bearer token without querying the database.
+func (s *Service) VerifySessionTokenSignature(rawToken string) bool {
+	return s.verifyTokenValue(tokenPurposeSession, rawToken)
+}
+
+// VerifyDeviceTokenSignature reports whether rawToken carries a valid server
+// MAC for a trusted-browser device cookie without querying the database.
+func (s *Service) VerifyDeviceTokenSignature(rawToken string) bool {
+	return s.verifyTokenValue(tokenPurposeDevice, rawToken)
 }
 
 // SetRealtimeTerminator configures active WebSocket termination and the maximum
@@ -447,10 +498,11 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 		return LoginResult{}, domain.ErrInvalidCredentials
 	}
 
-	rawToken, err := GenerateOpaqueToken()
+	rawOpaque, err := GenerateOpaqueToken()
 	if err != nil {
 		return LoginResult{}, fmt.Errorf("generate session token: %w", err)
 	}
+	rawToken := s.signTokenValue(tokenPurposeSession, rawOpaque)
 	tokenHash := HashToken(rawToken)
 	expiresAt := now.Add(s.sessionTTL).UTC()
 
@@ -474,10 +526,11 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 	var newDevice Device
 	var rawDevice string
 	if known == nil {
-		rawDevice, err = GenerateOpaqueToken()
+		rawDeviceOpaque, err := GenerateOpaqueToken()
 		if err != nil {
 			return LoginResult{}, fmt.Errorf("generate device token: %w", err)
 		}
+		rawDevice = s.signTokenValue(tokenPurposeDevice, rawDeviceOpaque)
 		newDevice = Device{
 			OperatorID: op.ID,
 			TokenHash:  HashToken(rawDevice),
@@ -580,7 +633,7 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 // AuthenticateToken validates a bearer token against hashed operator_sessions
 // and resolves the operator's granted network roles.
 func (s *Service) AuthenticateToken(ctx context.Context, rawToken string) (*Principal, error) {
-	if rawToken == "" {
+	if rawToken == "" || !s.VerifySessionTokenSignature(rawToken) {
 		return nil, domain.ErrUnauthorized
 	}
 	sess, err := s.store.FindSessionByTokenHash(ctx, HashToken(rawToken))

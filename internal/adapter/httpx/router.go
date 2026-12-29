@@ -116,6 +116,13 @@ func NewRouter(
 	}
 }
 
+// WithTokenPrecheck attaches an in-memory Bearer token signature precheck to
+// the router's BearerAuth middleware before routes are registered.
+func (rt *Router) WithTokenPrecheck(precheck TokenPrecheck) *Router {
+	rt.bearerAuth = rt.bearerAuth.WithTokenPrecheck(precheck)
+	return rt
+}
+
 // Public registers an explicitly public (unauthenticated) route.
 func (rt *Router) Public(method, path string, handler web.Handler, extra ...web.Middleware) *routing.Route {
 	mw := append([]web.Middleware{PublicRoute{}}, extra...)
