@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"go.laravel.com/console"
+	"go.laravel.com/crypt"
 	"go.laravel.com/db"
 	"go.laravel.com/laraveltest"
 
@@ -319,10 +320,12 @@ func TestSeatsRuntimeWiringEndToEnd(t *testing.T) {
 	// Shared DB migrated directly so we can test full restarts with fresh
 	// services.New instances (laraveltest.RefreshDatabase rewrites sqlite: to :memory:).
 	dbURL, drivers := testenv.NewIsolatedDB(t, "signer_wired")
+	appKey := crypt.GenerateKey(crypt.AES256CBC)
 	bootExisting := func(masterKey string) *laraveltest.Client {
 		opts := bootstrap.Options() // REAL services.New wiring, NO override!
 		extra := map[string]string{
 			"DATABASE_URL": dbURL,
+			"APP_KEY":      appKey,
 		}
 		if masterKey != "" {
 			extra[signerresolver.EnvMasterKey] = masterKey
