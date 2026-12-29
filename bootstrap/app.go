@@ -84,6 +84,10 @@ func BuildOptions() (laravel.Options, func() []httpx.RouteAccess) {
 					cfg.Filesystems.Disks[name] = local
 				}
 			}
+
+			// Enforce conservative Reverb connection, channel, and message rate
+			// limits whenever they are not explicitly overridden in the env.
+			applySafeReverbDefaults(cfg, env)
 		},
 		Middleware: func(m *laravel.Middleware, _ *config.Config) {
 			// Always assigned, so that a platform default cannot trust every peer.
@@ -183,5 +187,39 @@ func BuildOptions() (laravel.Options, func() []httpx.RouteAccess) {
 		out := make([]httpx.RouteAccess, len(declared))
 		copy(out, declared)
 		return out
+	}
+}
+
+const (
+	defaultReverbMaxConnections           = 128
+	defaultReverbMaxChannelsPerConnection = 16
+	defaultReverbRateLimitAttempts        = 30
+	defaultReverbRateLimitDecay           = 60 * time.Second
+)
+
+func applySafeReverbDefaults(cfg *config.Config, env *config.Env) {
+	_, hasMaxConns := env.Lookup("REVERB_APP_MAX_CONNECTIONS")
+	_, hasMaxChannels := env.Lookup("REVERB_APP_MAX_CHANNELS_PER_CONNECTION")
+	_, hasRateLimit := env.Lookup("REVERB_APP_RATE_LIMITING_ENABLED")
+	_, hasClientEvents := env.Lookup("REVERB_APP_ACCEPT_CLIENT_EVENTS_FROM")
+
+	for i := range cfg.Reverb.Apps {
+		app := &cfg.Reverb.Apps[i]
+		if !hasMaxConns && app.MaxConnections == 0 {
+			app.MaxConnections = defaultReverbMaxConnections
+		}
+		if !hasMaxChannels {
+			app.MaxChannelsPerConnection = defaultReverbMaxChannelsPerConnection
+		}
+		if !hasRateLimit && app.RateLimit == nil {
+			app.RateLimit = &config.ReverbRateLimit{
+				MaxAttempts: defaultReverbRateLimitAttempts,
+				Decay:       defaultReverbRateLimitDecay,
+				Terminate:   true,
+			}
+		}
+		if !hasClientEvents {
+			app.ClientEvents = config.ClientEventsFromNone
+		}
 	}
 }

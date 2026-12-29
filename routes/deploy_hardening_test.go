@@ -13,6 +13,7 @@ import (
 	"time"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/config"
 	"go.laravel.com/console"
 
 	"meshvpn.local/admin-api/bootstrap"
@@ -158,6 +159,102 @@ func TestDeployReverbUnitAndEnvIsolation(t *testing.T) {
 		switch key {
 		case "SIGNER_MASTER_KEY", "DATABASE_URL", "APP_KEY":
 			t.Errorf("deploy/reverb.env.example must not define %s", key)
+		}
+	}
+}
+
+func TestReverbAppliesConservativeDefaultLimitsAndEnforcesQuotas(t *testing.T) {
+	// 1. Verify bootstrap applies conservative limits even when env vars are omitted.
+	app, _ := startReverb(t, nil)
+	apps := app.Config().Reverb.Apps
+	if len(apps) != 1 {
+		t.Fatalf("expected 1 Reverb app, got %d", len(apps))
+	}
+	a := apps[0]
+	if a.MaxConnections <= 0 || a.MaxChannelsPerConnection != 16 {
+		t.Fatalf("unexpected default Reverb quotas: maxConns=%d maxChannels=%d", a.MaxConnections, a.MaxChannelsPerConnection)
+	}
+	if a.RateLimit == nil || !a.RateLimit.Terminate || a.RateLimit.MaxAttempts <= 0 {
+		t.Fatalf("expected terminating default Reverb rate limit, got %+v", a.RateLimit)
+	}
+	if a.ClientEvents != config.ClientEventsFromNone {
+		t.Fatalf("expected ClientEventsFromNone by default, got %v", a.ClientEvents)
+	}
+
+	// 2. Verify live Reverb server enforces connection cap and terminating message rate limit.
+	_, addr := startReverb(t, map[string]string{
+		"REVERB_APP_MAX_CONNECTIONS":             "2",
+		"REVERB_APP_MAX_CHANNELS_PER_CONNECTION": "1",
+		"REVERB_APP_RATE_LIMITING_ENABLED":       "true",
+		"REVERB_APP_RATE_LIMIT_MAX_ATTEMPTS":     "2",
+		"REVERB_APP_RATE_LIMIT_DECAY_SECONDS":    "60",
+		"REVERB_APP_RATE_LIMIT_TERMINATE":        "true",
+	})
+
+	ws1 := dialReverbWS(t, addr, "/app/testkey?protocol=7")
+	if msg := ws1.readTextJSON(t, 3*time.Second); msg["event"] != "pusher:connection_established" {
+		t.Fatalf("ws1: got %+v", msg)
+	}
+	ws2 := dialReverbWS(t, addr, "/app/testkey?protocol=7")
+	if msg := ws2.readTextJSON(t, 3*time.Second); msg["event"] != "pusher:connection_established" {
+		t.Fatalf("ws2: got %+v", msg)
+	}
+
+	// 3rd concurrent connection exceeds REVERB_APP_MAX_CONNECTIONS=2 and is rejected.
+	ws3 := dialReverbWS(t, addr, "/app/testkey?protocol=7")
+	errMsg := ws3.readTextJSON(t, 3*time.Second)
+	if errMsg["event"] != "pusher:error" {
+		t.Fatalf("ws3 over connection quota: expected pusher:error, got %+v", errMsg)
+	}
+	ws3.assertClosed(t, 3*time.Second)
+
+	// Exceeding REVERB_APP_MAX_CHANNELS_PER_CONNECTION=1 returns a subscription_error.
+	ws1.sendText(t, []byte(`{"event":"pusher:subscribe","data":{"channel":"pub-one"}}`))
+	if msg := ws1.readTextJSON(t, 3*time.Second); msg["event"] != "pusher_internal:subscription_succeeded" {
+		t.Fatalf("first channel subscribe: got %+v", msg)
+	}
+	ws1.sendText(t, []byte(`{"event":"pusher:subscribe","data":{"channel":"pub-two"}}`))
+	if msg := ws1.readTextJSON(t, 3*time.Second); msg["event"] != "pusher:subscription_error" {
+		t.Fatalf("second channel over quota: expected pusher:subscription_error, got %+v", msg)
+	}
+
+	// Exceeding REVERB_APP_RATE_LIMIT_MAX_ATTEMPTS=2 (3rd message on ws1) terminates ws1.
+	ws1.sendText(t, []byte(`{"event":"pusher:ping","data":{}}`))
+	rlMsg := ws1.readTextJSON(t, 3*time.Second)
+	if rlMsg["event"] != "pusher:error" {
+		t.Fatalf("over message rate limit: expected pusher:error, got %+v", rlMsg)
+	}
+	ws1.assertClosed(t, 3*time.Second)
+}
+
+func TestDeployEnvTemplatesConfigureReverbLimitsAndOrigins(t *testing.T) {
+	files := []string{
+		"../deploy/env.example",
+		"../deploy/reverb.env.example",
+		"../.env.example",
+	}
+	required := []string{
+		"REVERB_APP_ALLOWED_ORIGINS=",
+		"REVERB_APP_ACCEPT_CLIENT_EVENTS_FROM=none",
+		"REVERB_APP_MAX_CONNECTIONS=",
+		"REVERB_APP_MAX_CHANNELS_PER_CONNECTION=",
+		"REVERB_APP_RATE_LIMITING_ENABLED=true",
+		"REVERB_APP_RATE_LIMIT_MAX_ATTEMPTS=",
+		"REVERB_APP_RATE_LIMIT_TERMINATE=true",
+	}
+	for _, path := range files {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		text := string(raw)
+		for _, want := range required {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s missing %q", path, want)
+			}
+		}
+		if strings.Contains(text, "REVERB_APP_ALLOWED_ORIGINS=*") {
+			t.Errorf("%s must not set wildcard REVERB_APP_ALLOWED_ORIGINS=*", path)
 		}
 	}
 }
