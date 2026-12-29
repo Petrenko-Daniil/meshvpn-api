@@ -18,34 +18,34 @@ const DefaultDeviceTTL = 180 * 24 * time.Hour
 // MaxDevicesPerOperator bounds the stored device cookies of one operator.
 const MaxDevicesPerOperator = 10
 
-// knownDevice returns the device presented by token if it is live and belongs
-// to the operator named handle. Any other case (no token, unknown, foreign,
-// revoked, expired, disabled operator) yields nil so the caller falls back to the shared limits.
-func (s *Service) knownDevice(ctx context.Context, handle, token string, now time.Time) (*Device, error) {
+// lookupDevice loads the live device presented by token and reports whether it
+// belongs to an active (non-disabled) operator named handle. Missing, revoked,
+// or expired devices return (nil, false, nil).
+func (s *Service) lookupDevice(ctx context.Context, handle, token string, now time.Time) (*Device, bool, error) {
 	if token == "" || len(token) > 128 {
-		return nil, nil
+		return nil, false, nil
 	}
 	dev, err := s.store.FindDeviceByTokenHash(ctx, HashToken(token))
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
-			return nil, nil
+			return nil, false, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
 	if dev.RevokedAt != nil || !dev.ExpiresAt.After(now) {
-		return nil, nil
+		return nil, false, nil
 	}
 	op, err := s.store.FindOperatorByHandle(ctx, handle)
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
-			return nil, nil
+			return &dev, false, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
 	if op.ID != dev.OperatorID || op.DisabledAt != nil {
-		return nil, nil
+		return &dev, false, nil
 	}
-	return &dev, nil
+	return &dev, true, nil
 }
 
 // ChangePassword replaces an operator's password after verifying the current

@@ -54,40 +54,57 @@ func (h *fakeHasher) NeedsRehash(_ context.Context, _ string) bool {
 }
 
 type fakeLimiter struct {
-	accountCounts map[string]int
-	ipCounts      map[string]int
-	blockedIPs    map[string]bool
-	maxAccount    int
-	maxIP         int
-	deviceCounts  map[string]int
-	maxDevice     int
+	accountCounts     map[string]int
+	ipCounts          map[string]int
+	blockedIPs        map[string]bool
+	maxAccount        int
+	maxIP             int
+	deviceCounts      map[string]int
+	deviceTokenCounts map[string]int
+	maxDevice         int
 }
 
 func newFakeLimiter(maxAccount, maxIP int) *fakeLimiter {
 	return &fakeLimiter{
-		accountCounts: map[string]int{},
-		ipCounts:      map[string]int{},
-		blockedIPs:    map[string]bool{},
-		maxAccount:    maxAccount,
-		maxIP:         maxIP,
-		deviceCounts:  map[string]int{},
-		maxDevice:     3,
+		accountCounts:     map[string]int{},
+		ipCounts:          map[string]int{},
+		blockedIPs:        map[string]bool{},
+		maxAccount:        maxAccount,
+		maxIP:             maxIP,
+		deviceCounts:      map[string]int{},
+		deviceTokenCounts: map[string]int{},
+		maxDevice:         3,
 	}
 }
 
-func (l *fakeLimiter) CheckSource(_ context.Context, ipKey string) error {
+func (l *fakeLimiter) CheckBlocked(ipKey string) error {
 	if l.blockedIPs[ipKey] {
 		return &domain.RateLimitedError{}
 	}
-	l.ipCounts[ipKey]++
-	if l.ipCounts[ipKey] > l.maxIP {
+	return nil
+}
+
+func (l *fakeLimiter) AllowDeviceToken(_ context.Context, tokenHash string) error {
+	l.deviceTokenCounts[tokenHash]++
+	if l.deviceTokenCounts[tokenHash] > l.maxDevice {
 		return &domain.RateLimitedError{RetryAfter: 30 * time.Second}
 	}
 	return nil
 }
 
+func (l *fakeLimiter) AllowLogin(ctx context.Context, accountKey, ipKey string) error {
+	if err := l.CheckBlocked(ipKey); err != nil {
+		return err
+	}
+	l.ipCounts[ipKey]++
+	if l.ipCounts[ipKey] > l.maxIP {
+		return &domain.RateLimitedError{RetryAfter: 30 * time.Second}
+	}
+	return l.AllowAccountLogin(ctx, accountKey, ipKey)
+}
+
 // AllowDeviceBucket models the strict bucket of a handle presenting a valid
-// device: it never touches the shared account counters.
+// device: it never touches the shared IP or account counters.
 func (l *fakeLimiter) AllowDeviceBucket(_ context.Context, accountKey string) error {
 	l.deviceCounts[accountKey]++
 	if l.deviceCounts[accountKey] > l.maxDevice {

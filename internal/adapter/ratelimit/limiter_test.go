@@ -109,26 +109,37 @@ func TestDeviceLoginStaysBlockedForBlockedAddresses(t *testing.T) {
 	}
 }
 
-func TestDeviceLoginEnforcesPerIPLimitAndBoundsAcrossAddresses(t *testing.T) {
+func TestDeviceLoginIgnoresStrangersPerIPLimitAndBoundsAcrossAddresses(t *testing.T) {
 	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(testenv.CacheOnlyEnv(nil)))
 	limiter := ratelimit.NewLoginLimiter(5, 3)
 	ctx := client.Context()
+
+	// Strangers exhaust login:ip on both IPv4 and an IPv6 /64.
 	for i := range 3 {
 		if err := limiter.AllowLogin(ctx, "u"+string(rune('a'+i)), "192.0.2.50"); err != nil {
-			t.Fatalf("stranger attempt %d: %v", i, err)
+			t.Fatalf("stranger ipv4 attempt %d: %v", i, err)
+		}
+		if err := limiter.AllowLogin(ctx, "v"+string(rune('a'+i)), fmt.Sprintf("2001:db8:cafe:9::%x", i+1)); err != nil {
+			t.Fatalf("stranger ipv6 attempt %d: %v", i, err)
 		}
 	}
-	// An exhausted IP is rejected even when presenting a valid device cookie,
-	// preventing handle enumeration via a stolen cookie and matching README.md.
 	if err := limiter.AllowLogin(ctx, "alice", "192.0.2.50"); err == nil {
-		t.Fatal("source should be exhausted for strangers")
+		t.Fatal("IPv4 source should be exhausted for strangers")
 	}
-	if err := limiter.AllowDeviceLogin(ctx, "alice", "192.0.2.50"); err == nil {
-		t.Fatal("exhausted IP bypassed per-IP limit with device cookie")
+	if err := limiter.AllowLogin(ctx, "alice", "2001:db8:cafe:9::99"); err == nil {
+		t.Fatal("IPv6 /64 source should be exhausted for strangers")
 	}
-	// From a clean IP, a known browser still has its own 5/min device bucket,
-	// and a stolen cookie gains nothing by rotating addresses.
-	for i := range 5 {
+
+	// A known browser behind the same NAT or IPv6 /64 is NOT locked out by
+	// strangers' failures, while its own device bucket remains strict (5/min)
+	// across all addresses.
+	if err := limiter.AllowDeviceLogin(ctx, "alice", "192.0.2.50"); err != nil {
+		t.Fatalf("known browser behind shared IPv4 NAT was locked out: %v", err)
+	}
+	if err := limiter.AllowDeviceLogin(ctx, "alice", "2001:db8:cafe:9::99"); err != nil {
+		t.Fatalf("known browser behind shared IPv6 /64 was locked out: %v", err)
+	}
+	for i := range 3 {
 		ip := fmt.Sprintf("198.51.100.%d", 10+i)
 		if err := limiter.AllowDeviceLogin(ctx, "alice", ip); err != nil {
 			t.Fatalf("device attempt %d: %v", i, err)
@@ -136,6 +147,19 @@ func TestDeviceLoginEnforcesPerIPLimitAndBoundsAcrossAddresses(t *testing.T) {
 	}
 	if err := limiter.AllowDeviceLogin(ctx, "alice", "198.51.100.99"); err == nil {
 		t.Fatal("device bucket must bound guesses across addresses")
+	}
+
+	// AllowDeviceToken strictly bounds probes per cookie hash (5/min).
+	for i := range 5 {
+		if err := limiter.AllowDeviceToken(ctx, "cookie-hash-1"); err != nil {
+			t.Fatalf("device token attempt %d: %v", i, err)
+		}
+	}
+	if err := limiter.AllowDeviceToken(ctx, "cookie-hash-1"); err == nil {
+		t.Fatal("device token bucket must cap attempts per cookie")
+	}
+	if err := limiter.AllowDeviceToken(ctx, "cookie-hash-2"); err != nil {
+		t.Fatalf("distinct device token was affected: %v", err)
 	}
 }
 

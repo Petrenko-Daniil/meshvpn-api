@@ -44,17 +44,22 @@ type PasswordHasher interface {
 
 // LoginRateLimiter enforces independent account and IP rate limits on login.
 type LoginRateLimiter interface {
-	// CheckSource enforces the blocked-address list and per-IP ceiling before
-	// any database lookup (including device-cookie lookup).
-	CheckSource(ctx context.Context, ipKey string) error
+	// CheckBlocked rejects permanently blocked addresses before any DB lookup.
+	CheckBlocked(ipKey string) error
+	// AllowDeviceToken enforces a strict per-cookie ceiling before querying
+	// operator_devices for a server-signed device cookie.
+	AllowDeviceToken(ctx context.Context, tokenHash string) error
+	// AllowLogin enforces blocked addresses, the per-IP ceiling, per-(account,
+	// source) pair limit, and per-account limit for callers without a valid
+	// device cookie.
+	AllowLogin(ctx context.Context, accountKey, ipKey string) error
 	// AllowAccountLogin enforces the per-(account, source) and per-account
-	// buckets after CheckSource has already passed.
+	// buckets without consuming or being blocked by login:ip.
 	AllowAccountLogin(ctx context.Context, accountKey, ipKey string) error
 	ClearAccount(ctx context.Context, accountKey string) error
-	// AllowDeviceBucket enforces the strict per-account device bucket after
-	// CheckSource has passed and the request presented a valid device cookie of
-	// the handle. Blocked addresses and per-IP ceilings still apply via
-	// CheckSource, while strangers on other addresses cannot exhaust this bucket.
+	// AllowDeviceBucket enforces the strict per-account device bucket for a
+	// request presenting a valid device cookie of the handle, independent of
+	// strangers exhausting the shared per-IP bucket behind a NAT or IPv6 /64.
 	AllowDeviceBucket(ctx context.Context, accountKey string) error
 }
 
@@ -406,31 +411,53 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 	accountKey := strings.ToLower(handle)
 
 	if s.limiter != nil {
-		// Enforce blocked addresses and per-IP rate ceiling before any database
-		// lookup (including operator_devices) so blocked or rate-limited peers
-		// cannot trigger DB load or probe handles with a stolen pref cookie.
-		if err := s.limiter.CheckSource(ctx, remoteIP); err != nil {
+		// Always reject operator-blocked addresses before any DB lookup.
+		if err := s.limiter.CheckBlocked(remoteIP); err != nil {
 			return LoginResult{}, err
 		}
 	}
 
-	known, err := s.knownDevice(ctx, handle, in.DeviceToken, now)
-	if err != nil {
-		return LoginResult{}, err
-	}
-
-	if s.limiter != nil {
-		// Rejected attempts are answered with 429 and deliberately write no audit
-		// row: an unauthenticated client must not be able to grow audit_logs by
-		// sending requests. The limiter itself still enforces the ceiling.
-		var limitErr error
-		if known != nil {
-			limitErr = s.limiter.AllowDeviceBucket(ctx, accountKey)
-		} else {
-			limitErr = s.limiter.AllowAccountLogin(ctx, accountKey, remoteIP)
+	var known *Device
+	if in.DeviceToken != "" && len(in.DeviceToken) <= 128 && s.VerifyDeviceTokenSignature(in.DeviceToken) {
+		// Server-signed device cookie: bound DB lookups and handle-probing
+		// strictly per cookie hash before hitting operator_devices.
+		if s.limiter != nil {
+			if err := s.limiter.AllowDeviceToken(ctx, HashToken(in.DeviceToken)); err != nil {
+				return LoginResult{}, err
+			}
 		}
-		if limitErr != nil {
-			return LoginResult{}, limitErr
+		dev, matchesHandle, err := s.lookupDevice(ctx, handle, in.DeviceToken, now)
+		if err != nil {
+			return LoginResult{}, err
+		}
+		if s.limiter != nil {
+			var limitErr error
+			switch {
+			case dev == nil:
+				// Revoked/expired/unknown cookie falls back to full stranger limits.
+				limitErr = s.limiter.AllowLogin(ctx, accountKey, remoteIP)
+			case matchesHandle:
+				// Trusted browser of this handle: immune to strangers exhausting
+				// login:ip behind a shared NAT or IPv6 /64.
+				known = dev
+				limitErr = s.limiter.AllowDeviceBucket(ctx, accountKey)
+			default:
+				// Live cookie presented with a non-matching/disabled handle:
+				// keep account/pair limits (so foreign cookies cannot bypass
+				// another account's bucket) without tripping login:ip (avoiding
+				// a 401-vs-429 handle-enumeration oracle after IP exhaustion).
+				limitErr = s.limiter.AllowAccountLogin(ctx, accountKey, remoteIP)
+			}
+			if limitErr != nil {
+				return LoginResult{}, limitErr
+			}
+		} else if dev != nil && matchesHandle {
+			known = dev
+		}
+	} else if s.limiter != nil {
+		// Empty or forged/unsigned cookie: zero DB lookup on operator_devices.
+		if err := s.limiter.AllowLogin(ctx, accountKey, remoteIP); err != nil {
+			return LoginResult{}, err
 		}
 	}
 

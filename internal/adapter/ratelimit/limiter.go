@@ -80,8 +80,8 @@ func sourcePrefix(ipKey string) (netip.Prefix, bool) {
 	return netip.PrefixFrom(addr, 64).Masked(), true
 }
 
-// checkBlocked rejects operator-blocked addresses.
-func (l *LoginLimiter) checkBlocked(ipKey string) error {
+// CheckBlocked rejects operator-blocked addresses before any database lookup.
+func (l *LoginLimiter) CheckBlocked(ipKey string) error {
 	if addr, err := parseSource(ipKey); err == nil {
 		for _, prefix := range l.blocked {
 			if prefix.Contains(addr) {
@@ -92,12 +92,26 @@ func (l *LoginLimiter) checkBlocked(ipKey string) error {
 	return nil
 }
 
+// AllowDeviceToken enforces a strict per-device-cookie ceiling (5/min) across
+// all handles and source addresses before looking up operator_devices.
+func (l *LoginLimiter) AllowDeviceToken(ctx context.Context, tokenHash string) error {
+	if tokenHash == "" {
+		return nil
+	}
+	if _, err := rate.Attempt(ctx, "login:device_token:"+tokenHash, l.deviceLimit); err != nil {
+		if tooMany, ok := errors.AsType[*rate.TooManyAttemptsError](err); ok {
+			return &domain.RateLimitedError{RetryAfter: tooMany.RetryAfter}
+		}
+		return err
+	}
+	return nil
+}
+
 // CheckSource rejects blocked addresses and enforces the per-IP limit. It runs
-// first (before any database lookup) so a blocked or exhausted IP cannot query
-// operator_devices, probe handles with a stolen device cookie, or lock out
-// arbitrary operator accounts.
+// before per-account buckets for callers without a valid device cookie so an
+// exhausted IP cannot lock out arbitrary operator accounts.
 func (l *LoginLimiter) CheckSource(ctx context.Context, ipKey string) error {
-	if err := l.checkBlocked(ipKey); err != nil {
+	if err := l.CheckBlocked(ipKey); err != nil {
 		return err
 	}
 	if ipKey != "" {
@@ -115,8 +129,9 @@ func (l *LoginLimiter) CheckSource(ctx context.Context, ipKey string) error {
 	return nil
 }
 
-// AllowDeviceBucket enforces the strict per-account device bucket after
-// CheckSource has already passed for a request carrying a valid device cookie.
+// AllowDeviceBucket enforces the strict per-account device bucket for a request
+// carrying a valid device cookie of the handle, independent of strangers'
+// per-IP failures behind a shared NAT or IPv6 /64.
 func (l *LoginLimiter) AllowDeviceBucket(ctx context.Context, accountKey string) error {
 	if accountKey == "" {
 		return nil
@@ -131,7 +146,7 @@ func (l *LoginLimiter) AllowDeviceBucket(ctx context.Context, accountKey string)
 }
 
 // AllowAccountLogin enforces the per-(account, source) and per-account login
-// buckets after CheckSource has already passed.
+// buckets without consulting login:ip.
 func (l *LoginLimiter) AllowAccountLogin(ctx context.Context, accountKey, ipKey string) error {
 	if accountKey != "" {
 		if prefix, ok := sourcePrefix(ipKey); ok {
@@ -152,11 +167,12 @@ func (l *LoginLimiter) AllowAccountLogin(ctx context.Context, accountKey, ipKey 
 	return nil
 }
 
-// AllowDeviceLogin enforces blocked addresses, the per-IP limit, and the
-// strict per-account device bucket for a request presenting a valid device
-// cookie of the handle.
+// AllowDeviceLogin enforces blocked addresses and the strict per-account device
+// bucket for a request presenting a valid device cookie of the handle. Strangers
+// exhausting login:ip behind the same NAT or IPv6 /64 cannot lock out a known
+// browser.
 func (l *LoginLimiter) AllowDeviceLogin(ctx context.Context, accountKey, ipKey string) error {
-	if err := l.CheckSource(ctx, ipKey); err != nil {
+	if err := l.CheckBlocked(ipKey); err != nil {
 		return err
 	}
 	return l.AllowDeviceBucket(ctx, accountKey)

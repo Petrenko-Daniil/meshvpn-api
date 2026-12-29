@@ -354,31 +354,37 @@ func TestDisableOperatorSessionsStayRevokedAfterReEnable(t *testing.T) {
 
 func TestLoginBlockedOrIPLimitedSkipsDeviceDBLookup(t *testing.T) {
 	f := newDeviceFixture(t)
+	first, err := f.login("owner", "correct-horse-battery", "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	f.limiter.blockedIPs["203.0.113.9"] = true
 	f.limiter.maxIP = 2
 
 	f.store.deviceLookupCalls = 0
 	f.store.operatorLookupCalls = 0
 
-	// Blocked IP sending arbitrary device cookie must fail before any DB lookup.
+	// Blocked IP sending either an arbitrary or valid device cookie must fail before any DB lookup.
 	var rl *domain.RateLimitedError
-	if _, err := f.svc.Login(context.Background(), auth.LoginInput{
-		NetworkID: "net-eu-01", Handle: "owner", Credential: "guess-guess-guess",
-		RemoteIP: "203.0.113.9", DeviceToken: "arbitrary-random-cookie-value",
-	}); !errors.As(err, &rl) {
-		t.Fatalf("blocked IP: got %v, want RateLimitedError", err)
+	for _, tok := range []string{"arbitrary-random-cookie-value", first.DeviceToken} {
+		if _, err := f.svc.Login(context.Background(), auth.LoginInput{
+			NetworkID: "net-eu-01", Handle: "owner", Credential: "correct-horse-battery",
+			RemoteIP: "203.0.113.9", DeviceToken: tok,
+		}); !errors.As(err, &rl) {
+			t.Fatalf("blocked IP: got %v, want RateLimitedError", err)
+		}
 	}
 	if f.store.deviceLookupCalls != 0 || f.store.operatorLookupCalls != 0 {
 		t.Fatalf("blocked IP performed DB lookups: device=%d operator=%d", f.store.deviceLookupCalls, f.store.operatorLookupCalls)
 	}
 
-	// Exhaust per-IP limit (2) from 198.51.100.20, then send arbitrary cookie.
-	for i := range 2 {
+	// Exhaust per-IP limit (2) from 198.51.100.20, then send arbitrary forged cookie:
+	// must fail with RateLimitedError and ZERO DB lookups.
+	for range 2 {
 		_, _ = f.svc.Login(context.Background(), auth.LoginInput{
 			NetworkID: "net-eu-01", Handle: "other", Credential: "wrong-password-xx",
 			RemoteIP: "198.51.100.20",
 		})
-		_ = i
 	}
 	f.store.deviceLookupCalls = 0
 	f.store.operatorLookupCalls = 0
@@ -386,9 +392,18 @@ func TestLoginBlockedOrIPLimitedSkipsDeviceDBLookup(t *testing.T) {
 		NetworkID: "net-eu-01", Handle: "owner", Credential: "correct-horse-battery",
 		RemoteIP: "198.51.100.20", DeviceToken: "arbitrary-random-cookie-value",
 	}); !errors.As(err, &rl) {
-		t.Fatalf("IP-limited caller: got %v, want RateLimitedError", err)
+		t.Fatalf("IP-limited caller with forged cookie: got %v, want RateLimitedError", err)
 	}
 	if f.store.deviceLookupCalls != 0 || f.store.operatorLookupCalls != 0 {
-		t.Fatalf("IP-limited caller performed DB lookups: device=%d operator=%d", f.store.deviceLookupCalls, f.store.operatorLookupCalls)
+		t.Fatalf("IP-limited caller with forged cookie performed DB lookups: device=%d operator=%d", f.store.deviceLookupCalls, f.store.operatorLookupCalls)
+	}
+
+	// From the EXACT SAME exhausted IP (shared NAT), the owner's valid device
+	// cookie still succeeds and is never locked out by strangers' failures.
+	if _, err := f.svc.Login(context.Background(), auth.LoginInput{
+		NetworkID: "net-eu-01", Handle: "owner", Credential: "correct-horse-battery",
+		RemoteIP: "198.51.100.20", DeviceToken: first.DeviceToken,
+	}); err != nil {
+		t.Fatalf("valid device cookie locked out by strangers' IP exhaustion: %v", err)
 	}
 }

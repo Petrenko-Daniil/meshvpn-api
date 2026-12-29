@@ -251,6 +251,54 @@ func TestSecretPrefixDisablesDebugEndpointsOutsideIt(t *testing.T) {
 	}
 }
 
+func TestDeviceCookieSurvivesSharedNATAndIPv6Exhaustion(t *testing.T) {
+	client := newDeviceClient(t, map[string]string{
+		"LOGIN_RATE_LIMIT_IP_PER_MINUTE": "3",
+	})
+	first := client.NewBrowser().WithIP("192.0.2.40").
+		PostJSON("/api/v1/auth/login", loginBody(devPassword)).AssertStatus(http.StatusOK)
+	c := setCookie(first.Header, authhandler.DeviceCookieName)
+	if c == nil {
+		t.Fatal("expected device cookie on login")
+	}
+
+	// Strangers behind the same shared IPv4 NAT and IPv6 /64 exhaust login:ip
+	// using arbitrary handles and forged pref cookies.
+	for i := range 3 {
+		client.NewBrowser().WithIP("198.51.100.44").
+			WithCookie(c.Name, fmt.Sprintf("forged-cookie-%d", i)).
+			PostJSON("/api/v1/auth/login", map[string]string{
+				"networkId":  devNetwork,
+				"handle":     fmt.Sprintf("stranger-v4-%d", i),
+				"credential": "wrong-password-xx",
+			}).AssertStatus(http.StatusUnauthorized)
+		client.NewBrowser().WithIP(fmt.Sprintf("2001:db8:cafe:7::%x", i+1)).
+			WithCookie(c.Name, fmt.Sprintf("forged-v6-%d", i)).
+			PostJSON("/api/v1/auth/login", map[string]string{
+				"networkId":  devNetwork,
+				"handle":     fmt.Sprintf("stranger-v6-%d", i),
+				"credential": "wrong-password-xx",
+			}).AssertStatus(http.StatusUnauthorized)
+	}
+
+	// Strangers without the real cookie are now rate-limited (429).
+	client.NewBrowser().WithIP("198.51.100.44").
+		PostJSON("/api/v1/auth/login", loginBody(devPassword)).
+		AssertStatus(http.StatusTooManyRequests)
+	client.NewBrowser().WithIP("2001:db8:cafe:7::99").
+		PostJSON("/api/v1/auth/login", loginBody(devPassword)).
+		AssertStatus(http.StatusTooManyRequests)
+
+	// The owner's trusted browser with the valid pref cookie still logs in
+	// cleanly from both the flooded IPv4 NAT and the flooded IPv6 /64.
+	client.NewBrowser().WithIP("198.51.100.44").WithCookie(c.Name, c.Value).
+		PostJSON("/api/v1/auth/login", loginBody(devPassword)).
+		AssertStatus(http.StatusOK)
+	client.NewBrowser().WithIP("2001:db8:cafe:7::99").WithCookie(c.Name, c.Value).
+		PostJSON("/api/v1/auth/login", loginBody(devPassword)).
+		AssertStatus(http.StatusOK)
+}
+
 func TestLoginStolenDeviceCookieCannotEnumerateHandleAfterIPLimit(t *testing.T) {
 	client := newDeviceClient(t, map[string]string{
 		"LOGIN_RATE_LIMIT_IP_PER_MINUTE": "3",
@@ -272,16 +320,42 @@ func TestLoginStolenDeviceCookieCannotEnumerateHandleAfterIPLimit(t *testing.T) 
 			}).AssertStatus(http.StatusUnauthorized)
 	}
 
-	// With the stolen pref cookie, probing both a wrong handle and the real
-	// cookie owner's handle must return 429 identically (no 401 vs 429 oracle).
-	client.NewBrowser().WithIP("198.51.100.77").WithCookie(c.Name, c.Value).
+	// With the stolen pref cookie, probing a wrong handle and probing the real
+	// cookie owner's handle produce identical 401 responses (no 401 vs 429 oracle),
+	// and the cookie is capped at 5 attempts total across all handles and IPs.
+	wrongRes := client.NewBrowser().WithIP("198.51.100.77").WithCookie(c.Name, c.Value).
 		PostJSON("/api/v1/auth/login", map[string]string{
 			"networkId":  devNetwork,
 			"handle":     "not-the-owner",
 			"credential": "wrong-password-xx",
-		}).AssertStatus(http.StatusTooManyRequests)
+		}).AssertStatus(http.StatusUnauthorized)
 
-	client.NewBrowser().WithIP("198.51.100.77").WithCookie(c.Name, c.Value).
+	ownerRes := client.NewBrowser().WithIP("198.51.100.77").WithCookie(c.Name, c.Value).
+		PostJSON("/api/v1/auth/login", loginBody("wrong-password-xx")).
+		AssertStatus(http.StatusUnauthorized)
+
+	if wrongRes.Body != ownerRes.Body {
+		t.Fatalf("handle enumeration mismatch:\nwrong=%s\nowner=%s", wrongRes.Body, ownerRes.Body)
+	}
+
+	for i := range 3 {
+		client.NewBrowser().WithIP(fmt.Sprintf("198.51.100.%d", 80+i)).WithCookie(c.Name, c.Value).
+			PostJSON("/api/v1/auth/login", map[string]string{
+				"networkId":  devNetwork,
+				"handle":     fmt.Sprintf("enum-%d", i),
+				"credential": "wrong-password-xx",
+			}).AssertStatus(http.StatusUnauthorized)
+	}
+
+	// 6th attempt with the stolen cookie is rejected with 429 for BOTH wrong
+	// and real handles.
+	client.NewBrowser().WithIP("198.51.100.90").WithCookie(c.Name, c.Value).
+		PostJSON("/api/v1/auth/login", map[string]string{
+			"networkId":  devNetwork,
+			"handle":     "another-guess",
+			"credential": "wrong-password-xx",
+		}).AssertStatus(http.StatusTooManyRequests)
+	client.NewBrowser().WithIP("198.51.100.91").WithCookie(c.Name, c.Value).
 		PostJSON("/api/v1/auth/login", loginBody("wrong-password-xx")).
 		AssertStatus(http.StatusTooManyRequests)
 }

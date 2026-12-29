@@ -23,9 +23,10 @@ example uses the documentation host `db.example.invalid`. Never commit `.env`.
 
 **Known browsers.** A successful login sets a long-lived, HttpOnly cookie; only
 its hash is stored, at most 10 per operator. A browser that presents it has its
-own login rate limit, so strangers guessing a handle cannot lock the operator
-out. It never replaces the password, and the block list and per-address limit
-still apply. Changing an operator's password or running
+own login rate limit, so strangers guessing a handle — even behind the same NAT
+or IPv6 `/64` — cannot lock the operator out. It never replaces the password,
+the block list still applies, and each cookie carries a server MAC with its own
+strict per-cookie rate limit. Changing an operator's password or running
 `operator:disable --handle=<handle>` revokes all of that operator's known
 browsers and sessions. `operator:password --handle=<handle>` changes the
 password; it reads the current and new passwords from a prompt or from standard
