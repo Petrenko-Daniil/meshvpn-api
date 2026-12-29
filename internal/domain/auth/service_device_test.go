@@ -423,3 +423,20 @@ func TestLiveDeviceDoesNotRevealOwnerThroughExhaustedAccounts(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPasswordChangeRechecksLockedHash(t *testing.T) {
+	f := newDeviceFixture(t)
+	op, err := f.store.FindOperatorByHandle(t.Context(), "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := &fakeTx{before: func() {
+		op.PasswordHash = "hashed:other-change"
+		f.store.operators[op.ID] = op
+	}}
+	svc := auth.NewService(tx, f.store, &fakeHasher{}, f.limiter, authz.NewDefaultPolicy(), f.clk, time.Hour)
+	err = svc.ChangePassword(t.Context(), auth.ChangePasswordInput{OperatorID: op.ID, Current: "correct-horse-battery", New: "another-fake-password"})
+	if !errors.Is(err, domain.ErrInvalidCredentials) || f.store.operators[op.ID].PasswordHash != op.PasswordHash || len(f.store.audits) != 0 {
+		t.Fatalf("stale password change committed: %v", err)
+	}
+}

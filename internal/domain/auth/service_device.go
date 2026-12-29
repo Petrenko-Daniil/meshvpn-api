@@ -77,8 +77,14 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 	_, _, retainTTL := s.realtimeConfig()
 	var memberIDs []string
 	err = s.tx.InTx(ctx, func(txCtx context.Context) error {
-		if _, err := s.store.LockOperator(txCtx, op.ID); err != nil {
+		current, err := s.store.LockOperator(txCtx, op.ID)
+		if err != nil {
 			return err
+		}
+		// The password check ran before the lock. A concurrent change
+		// invalidates the proof of the previous password.
+		if current.PasswordHash != op.PasswordHash {
+			return domain.ErrInvalidCredentials
 		}
 		if err := s.store.UpdateOperatorPasswordHash(txCtx, op.ID, hash, now); err != nil {
 			return err
@@ -89,7 +95,6 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 		if err := s.store.RevokeOperatorSessions(txCtx, op.ID, now); err != nil {
 			return err
 		}
-		var err error
 		memberIDs, err = s.store.RevokeRealtimeLeasesForOperator(txCtx, op.ID, now, now.Add(retainTTL))
 		if err != nil {
 			return err
