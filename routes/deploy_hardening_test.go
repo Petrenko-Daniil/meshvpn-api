@@ -258,3 +258,42 @@ func TestDeployEnvTemplatesConfigureReverbLimitsAndOrigins(t *testing.T) {
 		}
 	}
 }
+
+func TestDeployReadmeAvoidsSecretsInArgv(t *testing.T) {
+	raw, err := os.ReadFile("../deploy/README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, "--peers-file") {
+		t.Error("deploy/README.md must use --peers-file for signer:import")
+	}
+	for _, forbidden := range []string{
+		"--peers '[{",
+		`psql "${DATABASE_URL}"`,
+		`--dbname="${DATABASE_URL}"`,
+		`--dbname="postgres://`,
+		`DATABASE_URL="postgres://`,
+	} {
+		if strings.Contains(text, forbidden) {
+			t.Errorf("deploy/README.md must not pass secrets in argv: found %q", forbidden)
+		}
+	}
+	inCodeBlock := false
+	for _, line := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			inCodeBlock = !inCodeBlock
+			continue
+		}
+		if !inCodeBlock {
+			continue
+		}
+		if strings.Contains(trimmed, "pg_dump") && strings.Contains(trimmed, "DATABASE_URL") {
+			t.Errorf("deploy/README.md passes DATABASE_URL to pg_dump: %s", trimmed)
+		}
+		if strings.Contains(trimmed, "--file=") && strings.Contains(trimmed, "DATABASE_URL") {
+			t.Errorf("deploy/README.md passes DATABASE_URL to pg_dump --file line: %s", trimmed)
+		}
+	}
+}

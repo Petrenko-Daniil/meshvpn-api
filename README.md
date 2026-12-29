@@ -77,10 +77,12 @@ invalid, mutations fail closed with HTTP 503.
    delegated non-root `admin` keys may also hold `users:write`):
 
 ```sh
+install -m 0600 /dev/null peers.json
+# Write [{"url":"https://auth.example.invalid:8443/<secret-path>","sign_key":"<64-hex-ed25519-pub>","enabled":true,"priority":0}] to peers.json
 printf '%s\n' "$DELEGATED_KEY_SEED_HEX" | go run . signer:import \
   --network 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
   --role service \
-  --peers '[{"url":"https://auth.example.invalid:8443","sign_key":"<64-hex-ed25519-pub>","enabled":true,"priority":0}]' \
+  --peers-file peers.json \
   --key-stdin
 ```
 

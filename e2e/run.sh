@@ -313,11 +313,14 @@ PY
     --network "${NETWORK_ID}" \
     --password-stdin > "${LOGS_DIR}/api-operator-create.log" 2>&1
 
+  PEERS_FILE="${RUN_DIR}/peers.json"
+  (umask 077 && printf '%s\n' "${PEERS_JSON}" > "${PEERS_FILE}")
   printf '%s\n' "${DELEGATED_SEED_HEX}" | "${BIN_DIR}/admin-api" signer:import \
     --network "${NETWORK_ID}" \
     --role admin \
-    --peers "${PEERS_JSON}" \
+    --peers-file "${PEERS_FILE}" \
     --key-stdin > "${LOGS_DIR}/api-signer-import.log" 2>&1
+  rm -f "${PEERS_FILE}"
 )
 
 unset DELEGATED_SEED_HEX PEERS_JSON SIGNER_MASTER_KEY_VAL

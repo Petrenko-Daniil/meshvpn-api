@@ -39,6 +39,7 @@ type ImportSigner struct {
 	networkID   string
 	role        string
 	peersJSON   string
+	peersFile   string
 	incarnation uint64
 	lastSeq     uint64
 	prevOpHash  string
@@ -61,7 +62,8 @@ func (*ImportSigner) Description() string {
 func (cmd *ImportSigner) Flags(flags *flag.FlagSet) {
 	flags.StringVar(&cmd.networkID, "network", "", "Network ID (64 lowercase hex chars)")
 	flags.StringVar(&cmd.role, "role", "", "Delegated key role ('admin' or 'service'; never 'root' or 'recovery')")
-	flags.StringVar(&cmd.peersJSON, "peers", "", "JSON array of pinned authority peers")
+	flags.StringVar(&cmd.peersJSON, "peers", "", "JSON array of pinned authority peers (prefer --peers-file to avoid exposing secret base paths in argv/sudo logs)")
+	flags.StringVar(&cmd.peersFile, "peers-file", "", "Path to a mode-0600 JSON file containing pinned authority peers")
 	flags.Uint64Var(&cmd.incarnation, "incarnation", 1, "Author incarnation (>= 1)")
 	flags.Uint64Var(&cmd.lastSeq, "last-seq", 0, "Last committed author sequence number (default 0)")
 	flags.StringVar(&cmd.prevOpHash, "prev-op-hash", "", "64 lowercase hex hash of last-seq op (required iff --last-seq > 0)")
@@ -97,13 +99,13 @@ func (cmd *ImportSigner) Run(ctx context.Context, c *console.Console) error {
 		}
 	}
 
-	rawPeers := strings.TrimSpace(cmd.peersJSON)
-	if rawPeers == "" {
-		return console.Usagef("--peers is required")
+	rawPeers, err := cmd.readPeersJSON()
+	if err != nil {
+		return err
 	}
 	var peers []controlplane.AuthorityPeer
 	if err := json.Unmarshal([]byte(rawPeers), &peers); err != nil {
-		return console.Usagef("--peers must be a valid JSON array")
+		return console.Usagef("authority peers must be a valid JSON array")
 	}
 	clientPeers, err := signerresolver.ToClientPeers(peers)
 	if err != nil {
@@ -229,4 +231,48 @@ func (cmd *ImportSigner) readKeySeedHex(ctx context.Context, c *console.Console)
 		return "", err
 	}
 	return seedHex, nil
+}
+
+const maxPeersFileBytes = 64 << 10
+
+func (cmd *ImportSigner) readPeersJSON() (string, error) {
+	inline := strings.TrimSpace(cmd.peersJSON)
+	filePath := strings.TrimSpace(cmd.peersFile)
+	if inline != "" && filePath != "" {
+		return "", console.Usagef("--peers and --peers-file are mutually exclusive")
+	}
+	if inline != "" {
+		return inline, nil
+	}
+	if filePath == "" {
+		return "", console.Usagef("--peers-file (or --peers) is required")
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return "", fmt.Errorf("open --peers-file: %w", err)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("stat --peers-file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("--peers-file must be a regular file")
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return "", fmt.Errorf("--peers-file permissions %04o are too open; require 0600 or stricter", info.Mode().Perm())
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxPeersFileBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read --peers-file: %w", err)
+	}
+	if len(data) > maxPeersFileBytes {
+		return "", fmt.Errorf("--peers-file exceeds maximum size of %d bytes", maxPeersFileBytes)
+	}
+	raw := strings.TrimSpace(string(data))
+	if raw == "" {
+		return "", console.Usagef("--peers-file is empty")
+	}
+	return raw, nil
 }
