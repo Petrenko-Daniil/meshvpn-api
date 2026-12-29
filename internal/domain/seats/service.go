@@ -689,7 +689,7 @@ func mapSubmitError(err error) error {
 	if errors.Is(err, controlplane.ErrPendingOpExists) || errors.Is(err, controlplane.ErrChainConflict) {
 		return fmt.Errorf("%w: %w", domain.ErrConflict, err)
 	}
-	if errors.Is(err, controlplane.ErrAmbiguousSubmit) {
+	if errors.Is(err, controlplane.ErrAmbiguousSubmit) || errors.Is(err, controlplane.ErrOplogSyncFailed) {
 		return fmt.Errorf("%w: %w", domain.ErrUnavailable, err)
 	}
 	return err

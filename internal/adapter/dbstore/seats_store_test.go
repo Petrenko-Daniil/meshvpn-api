@@ -345,6 +345,8 @@ type flakyAuthorityClient struct {
 	mu       gosync.Mutex
 	dropNext bool
 	calls    [][]byte
+	auth     *sync.Authority
+	caller   sync.Caller
 }
 
 func (c *flakyAuthorityClient) SubmitOp(_ context.Context, req *sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
@@ -353,26 +355,22 @@ func (c *flakyAuthorityClient) SubmitOp(_ context.Context, req *sync.SubmitOpReq
 	drop := c.dropNext
 	c.dropNext = false
 	c.mu.Unlock()
-	op, err := oplog.Decode(req.Op)
-	if err != nil {
-		return nil, err
-	}
-	h, err := op.Hash()
+	resp, err := c.auth.SubmitOp(c.caller, req)
 	if err != nil {
 		return nil, err
 	}
 	if drop {
 		return nil, fmt.Errorf("%w: connection reset", controlplane.ErrAmbiguousSubmit)
 	}
-	return &sync.SubmitOpResponse{Version: sync.ProtocolVersion, Status: sync.SubmitAccepted, OpHash: h[:]}, nil
+	return resp, nil
 }
 
-func (c *flakyAuthorityClient) SyncDigest(context.Context, *sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) {
-	return nil, errors.New("unexpected SyncDigest")
+func (c *flakyAuthorityClient) SyncDigest(_ context.Context, req *sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) {
+	return c.auth.SyncDigest(c.caller, req)
 }
 
-func (c *flakyAuthorityClient) SyncOps(context.Context, *sync.SyncOpsRequest) (*sync.SyncOpsResponse, error) {
-	return nil, errors.New("unexpected SyncOps")
+func (c *flakyAuthorityClient) SyncOps(_ context.Context, req *sync.SyncOpsRequest) (*sync.SyncOpsResponse, error) {
+	return c.auth.SyncOps(c.caller, req)
 }
 
 func TestSeatReservationDoesNotBreakPendingOpRetry(t *testing.T) {
@@ -448,7 +446,21 @@ func TestSeatReservationDoesNotBreakPendingOpRetry(t *testing.T) {
 			},
 		},
 	}
-	authClient := &flakyAuthorityClient{dropNext: true}
+	authStore := sync.NewMemStore()
+	if _, err := authStore.AddAUMsAtomic([][]byte{gRaw, aRaw}); err != nil {
+		t.Fatal(err)
+	}
+	authority := sync.NewAuthority(sync.AuthorityConfig{
+		NetworkID:   netID,
+		AuthorityID: [32]byte{0x01},
+		Store:       authStore,
+		HLC:         hlc.NewClock(func() int64 { return now.UnixMilli() }),
+	})
+	authClient := &flakyAuthorityClient{
+		dropNext: true,
+		auth:     authority,
+		caller:   sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(svcKID[:])},
+	}
 	submitter, err := controlplane.NewSubmitter(signer, signerStore, authClient, fixedDomainClock(now))
 	if err != nil {
 		t.Fatal(err)
@@ -690,8 +702,15 @@ func (c *raceSyncMissingClient) SubmitOp(_ context.Context, req *sync.SubmitOpRe
 	return &sync.SubmitOpResponse{Version: sync.ProtocolVersion, Status: sync.SubmitAccepted, OpHash: h[:]}, nil
 }
 
-func (c *raceSyncMissingClient) SyncDigest(context.Context, *sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) {
-	return nil, errors.New("unexpected SyncDigest")
+func (c *raceSyncMissingClient) SyncDigest(_ context.Context, req *sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) {
+	dig, _ := sync.OpsDigest(nil)
+	return &sync.SyncDigestResponse{
+		Version:   sync.ProtocolVersion,
+		NetworkID: bytes.Clone(req.NetworkID),
+		ChainHead: bytes.Repeat([]byte{0x01}, 32),
+		OpsDigest: bytes.Clone(dig[:]),
+		OpCount:   0,
+	}, nil
 }
 
 func (c *raceSyncMissingClient) SyncOps(_ context.Context, req *sync.SyncOpsRequest) (*sync.SyncOpsResponse, error) {

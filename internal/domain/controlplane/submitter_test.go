@@ -194,6 +194,17 @@ func (c *fakeAuthorityClient) SyncOps(_ context.Context, req *sync.SyncOpsReques
 	return nil, errors.New("unexpected SyncOps")
 }
 
+func emptyDigestSummary(netID, head [32]byte) *sync.SyncDigestResponse {
+	dig, _ := sync.OpsDigest(nil)
+	return &sync.SyncDigestResponse{
+		Version:   sync.ProtocolVersion,
+		NetworkID: bytes.Clone(netID[:]),
+		ChainHead: bytes.Clone(head[:]),
+		OpsDigest: bytes.Clone(dig[:]),
+		OpCount:   0,
+	}
+}
+
 func TestSubmitterReservesBeforeSubmitAndRetriesIdenticalBytes(t *testing.T) {
 	f := newFixture(t)
 	del, err := signing.NewDelegatedSigner(f.state, f.netID, f.head, f.service, 1)
@@ -254,6 +265,12 @@ func TestSubmitterReservesBeforeSubmitAndRetriesIdenticalBytes(t *testing.T) {
 				return nil, fmt.Errorf("%w: connection reset after commit", controlplane.ErrAmbiguousSubmit)
 			}
 			return resp, nil
+		},
+		digestFn: func(req *sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) {
+			return auth.SyncDigest(caller, req)
+		},
+		opsFn: func(req *sync.SyncOpsRequest) (*sync.SyncOpsResponse, error) {
+			return auth.SyncOps(caller, req)
 		},
 	}
 
@@ -453,13 +470,20 @@ func newH1Harness(t *testing.T) *h1Harness {
 		Store:       authStore,
 		Clock:       fixedClock(f.now.Physical()),
 	})
+	caller := sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(kid[:])}
 	failing := false
 	client := &fakeAuthorityClient{}
 	client.submitFn = func(req *sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
 		if failing {
 			return nil, errors.New("dial tcp: connection refused")
 		}
-		return auth.SubmitOp(sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(kid[:])}, req)
+		return auth.SubmitOp(caller, req)
+	}
+	client.digestFn = func(req *sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) {
+		return auth.SyncDigest(caller, req)
+	}
+	client.opsFn = func(req *sync.SyncOpsRequest) (*sync.SyncOpsResponse, error) {
+		return auth.SyncOps(caller, req)
 	}
 	return &h1Harness{
 		f:       f,
@@ -617,6 +641,9 @@ func TestSubmitterRejectsNilResponseAndOpHashMismatchAsAmbiguous(t *testing.T) {
 			client := &fakeAuthorityClient{
 				submitFn: func(*sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
 					return tc.resp, nil
+				},
+				digestFn: func(*sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) {
+					return emptyDigestSummary(f.netID, f.head), nil
 				},
 			}
 			signer, err := controlplane.NewSigner(del, 0, oplog.Hash{})
@@ -870,6 +897,9 @@ func TestSubmitterConcurrentCommitAndClearAcrossInstancesDeterministic(t *testin
 	var afterAcceptPauseA func()
 	var rejectNext bool
 	clientA := &fakeAuthorityClient{
+		digestFn: func(req *sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) {
+			return auth.SyncDigest(caller, req)
+		},
 		opsFn: func(req *sync.SyncOpsRequest) (*sync.SyncOpsResponse, error) {
 			return auth.SyncOps(caller, req)
 		},
@@ -914,6 +944,9 @@ func TestSubmitterConcurrentCommitAndClearAcrossInstancesDeterministic(t *testin
 	var muB gosync.Mutex
 	var rejectHashB oplog.Hash
 	clientB := &fakeAuthorityClient{
+		digestFn: func(req *sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) {
+			return auth.SyncDigest(caller, req)
+		},
 		opsFn: func(req *sync.SyncOpsRequest) (*sync.SyncOpsResponse, error) {
 			return auth.SyncOps(caller, req)
 		},
@@ -1162,6 +1195,9 @@ func TestSubmitterIsPendingOpCommittedLastSeqAdvance(t *testing.T) {
 				}
 				return auth.SyncOps(caller, req)
 			},
+			digestFn: func(req *sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) {
+				return auth.SyncDigest(caller, req)
+			},
 		}
 
 		signer, err := controlplane.NewSigner(del, 0, oplog.Hash{})
@@ -1239,6 +1275,9 @@ func TestSubmitterReserveRetryBackoffJitterCtxAndClearedPending(t *testing.T) {
 			submitFn: func(req *sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
 				return auth.SubmitOp(caller, req)
 			},
+			digestFn: func(req *sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) {
+				return auth.SyncDigest(caller, req)
+			},
 			opsFn: func(req *sync.SyncOpsRequest) (*sync.SyncOpsResponse, error) {
 				return auth.SyncOps(caller, req)
 			},
@@ -1283,6 +1322,9 @@ func TestSubmitterReserveRetryBackoffJitterCtxAndClearedPending(t *testing.T) {
 		client := &fakeAuthorityClient{
 			submitFn: func(*sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
 				return nil, errors.New("should not be called")
+			},
+			digestFn: func(*sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) {
+				return emptyDigestSummary(netID, head), nil
 			},
 		}
 		signer, err := controlplane.NewSigner(del, 0, oplog.Hash{})
@@ -1501,7 +1543,12 @@ func TestSubmitterAmbiguousReserveAndCommittedBeforeClear(t *testing.T) {
 	t.Run("reserve error after persist keeps the op hash", func(t *testing.T) {
 		store := newStore()
 		store.reserveErr = errors.New("connection lost")
-		_, h, err := newSub(t, store, &fakeAuthorityClient{}).SubmitUserPut(ctx, put)
+		client := &fakeAuthorityClient{
+			digestFn: func(*sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) {
+				return emptyDigestSummary(netID, head), nil
+			},
+		}
+		_, h, err := newSub(t, store, client).SubmitUserPut(ctx, put)
 		if !errors.Is(err, controlplane.ErrAmbiguousSubmit) || h == (oplog.Hash{}) {
 			t.Fatalf("got hash=%x err=%v, want non-zero hash and ErrAmbiguousSubmit", h, err)
 		}
@@ -1514,9 +1561,14 @@ func TestSubmitterAmbiguousReserveAndCommittedBeforeClear(t *testing.T) {
 				t.Error(err)
 			}
 		}
-		client := &fakeAuthorityClient{submitFn: func(*sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
-			return &sync.SubmitOpResponse{Version: sync.ProtocolVersion, Status: sync.SubmitRejected}, nil
-		}}
+		client := &fakeAuthorityClient{
+			submitFn: func(*sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
+				return &sync.SubmitOpResponse{Version: sync.ProtocolVersion, Status: sync.SubmitRejected}, nil
+			},
+			digestFn: func(*sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) {
+				return emptyDigestSummary(netID, head), nil
+			},
+		}
 		resp, _, err := newSub(t, store, client).SubmitUserPut(ctx, put)
 		if err != nil || resp == nil || resp.Status != sync.SubmitDuplicate {
 			t.Fatalf("got resp=%+v err=%v, want duplicate", resp, err)
@@ -1552,7 +1604,12 @@ func TestSubmitterReserveErrorAfterForeignCommitStaysAmbiguous(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sub, err := controlplane.NewSubmitter(signer, store, &fakeAuthorityClient{}, fixedDomainClock{t: time.Unix(1_700_000_000, 0).UTC()})
+	client := &fakeAuthorityClient{
+		digestFn: func(*sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) {
+			return emptyDigestSummary(netID, head), nil
+		},
+	}
+	sub, err := controlplane.NewSubmitter(signer, store, client, fixedDomainClock{t: time.Unix(1_700_000_000, 0).UTC()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1637,4 +1694,307 @@ func TestReconcileSeatRequiresEvaluatedOutcome(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(th, oplog.ActionTombstone, true)
+}
+
+// TestSubmitterReconcilesAuthorityBeforeSigningAndBlocksBackupRestore simulates
+// restoring the API database from an older backup after newer ops were already
+// accepted by the authority. Before signing, Submitter must reconcile its
+// (KeyID, Incarnation, LastSeq, PrevOpHash) cursor with the authority, refuse
+// to sign on any mismatch or unreachable authority, and resume cleanly after
+// rotating to a new delegated signer key.
+func TestSubmitterReconcilesAuthorityBeforeSigningAndBlocksBackupRestore(t *testing.T) {
+	f := newFixture(t)
+	del, err := signing.NewDelegatedSigner(f.state, f.netID, f.head, f.service, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netHex := hex.EncodeToString(f.netID[:])
+	kid := del.KeyID()
+	initialState := controlplane.SignerState{
+		NetworkID:   netHex,
+		KeyID:       hex.EncodeToString(kid[:]),
+		KeyRole:     "service",
+		Incarnation: 1,
+	}
+	store := newMemSignerStore(initialState)
+
+	authStore := sync.NewMemStore()
+	if _, err := authStore.AddAUMsAtomic(f.aums); err != nil {
+		t.Fatal(err)
+	}
+	auth := sync.NewAuthority(sync.AuthorityConfig{
+		NetworkID:   f.netID,
+		AuthorityID: [32]byte{0x0e},
+		Store:       authStore,
+		Clock:       fixedClock(f.now.Physical()),
+	})
+	caller := sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(kid[:])}
+
+	var digestErr, opsErr error
+	client := &fakeAuthorityClient{
+		submitFn: func(req *sync.SubmitOpRequest) (*sync.SubmitOpResponse, error) {
+			return auth.SubmitOp(caller, req)
+		},
+		digestFn: func(req *sync.SyncDigestRequest) (*sync.SyncDigestResponse, error) {
+			if digestErr != nil {
+				return nil, digestErr
+			}
+			return auth.SyncDigest(caller, req)
+		},
+		opsFn: func(req *sync.SyncOpsRequest) (*sync.SyncOpsResponse, error) {
+			if opsErr != nil {
+				return nil, opsErr
+			}
+			return auth.SyncOps(caller, req)
+		},
+	}
+
+	clk := fixedDomainClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	newSub := func(t *testing.T, d *signing.DelegatedSigner) *controlplane.Submitter {
+		t.Helper()
+		signer, err := controlplane.NewSigner(d, 0, oplog.Hash{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub, err := controlplane.NewSubmitter(signer, store, client, clk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sub
+	}
+
+	ctx := context.Background()
+	sub := newSub(t, del)
+	nodeA := bytes.Repeat([]byte{0x31}, 32)
+	nodeB := bytes.Repeat([]byte{0x32}, 32)
+	nodeC := bytes.Repeat([]byte{0x33}, 32)
+	nodeD := bytes.Repeat([]byte{0x34}, 32)
+
+	// Take backup #0 before any op is signed (LastSeq=0).
+	backupAtSeq0, err := store.GetSigner(ctx, netHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Sign and submit op 1 (Seq=1), then take backup #1 (LastSeq=1).
+	resp1, h1, err := sub.SubmitSeatLeasePut(ctx, seatPut(0, nodeA, f.now.Uint64()+1))
+	if err != nil || resp1.Status != sync.SubmitAccepted {
+		t.Fatalf("op1: resp=%+v err=%v", resp1, err)
+	}
+	backupAtSeq1, err := store.GetSigner(ctx, netHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if backupAtSeq1.LastSeq != 1 || backupAtSeq1.PrevOpHash != hex.EncodeToString(h1[:]) {
+		t.Fatalf("unexpected backupAtSeq1: %+v", backupAtSeq1)
+	}
+
+	// Sign and submit ops 2 and 3 after the backup was taken.
+	resp2, _, err := sub.SubmitSeatLeasePut(ctx, seatPut(1, nodeB, f.now.Uint64()+2))
+	if err != nil || resp2.Status != sync.SubmitAccepted {
+		t.Fatalf("op2: resp=%+v err=%v", resp2, err)
+	}
+	resp3, h3, err := sub.SubmitSeatLeasePut(ctx, seatPut(2, nodeC, f.now.Uint64()+3))
+	if err != nil || resp3.Status != sync.SubmitAccepted {
+		t.Fatalf("op3: resp=%+v err=%v", resp3, err)
+	}
+	stateAtSeq3, err := store.GetSigner(ctx, netHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if authStore.OpCount() != 3 {
+		t.Fatalf("authority op count = %d, want 3", authStore.OpCount())
+	}
+
+	// 1. Simulate restoring DB to backupAtSeq1 (authority is ahead at Seq=3).
+	if err := store.SaveSigner(ctx, backupAtSeq1); err != nil {
+		t.Fatal(err)
+	}
+	callsBefore := len(client.calls)
+	_, h, err := newSub(t, del).SubmitSeatLeasePut(ctx, seatPut(3, nodeD, f.now.Uint64()+4))
+	if !errors.Is(err, controlplane.ErrChainConflict) {
+		t.Fatalf("restore to seq 1: err=%v, want ErrChainConflict", err)
+	}
+	if h != (oplog.Hash{}) {
+		t.Fatalf("restore to seq 1: expected zero op hash, got %x", h)
+	}
+	if len(client.calls) != callsBefore {
+		t.Fatalf("restore to seq 1: SubmitOp must not be called, got %d new calls", len(client.calls)-callsBefore)
+	}
+	if authStore.OpCount() != 3 {
+		t.Fatalf("restore to seq 1: authority must not accept a duplicate seq op, got %d ops", authStore.OpCount())
+	}
+	if st, _ := store.GetSigner(ctx, netHex); st.PendingOp != nil || st.LastSeq != 1 {
+		t.Fatalf("restore to seq 1: store must stay clean, got seq=%d pending=%v", st.LastSeq, st.PendingOp)
+	}
+
+	// 2. Simulate restoring DB to backupAtSeq0 (authority is ahead at Seq=3, local cursor is 0).
+	if err := store.SaveSigner(ctx, backupAtSeq0); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = newSub(t, del).SubmitSeatLeasePut(ctx, seatPut(3, nodeD, f.now.Uint64()+5))
+	if !errors.Is(err, controlplane.ErrChainConflict) {
+		t.Fatalf("restore to seq 0: err=%v, want ErrChainConflict", err)
+	}
+	if len(client.calls) != callsBefore || authStore.OpCount() != 3 {
+		t.Fatalf("restore to seq 0: SubmitOp must not be called")
+	}
+
+	// 3. Same sequence number (Seq=3) but wrong PrevOpHash in local DB must be rejected.
+	wrongPrev := stateAtSeq3
+	wrongPrev.PrevOpHash = hex.EncodeToString(bytes.Repeat([]byte{0xab}, 32))
+	if err := store.SaveSigner(ctx, wrongPrev); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = newSub(t, del).SubmitSeatLeasePut(ctx, seatPut(3, nodeD, f.now.Uint64()+6))
+	if !errors.Is(err, controlplane.ErrChainConflict) {
+		t.Fatalf("prev_op_hash mismatch: err=%v, want ErrChainConflict", err)
+	}
+	if len(client.calls) != callsBefore {
+		t.Fatalf("prev_op_hash mismatch: SubmitOp must not be called")
+	}
+
+	// 4. Local DB ahead of authority (Seq=4 local vs Seq=3 authority) must be rejected.
+	localAhead := stateAtSeq3
+	localAhead.LastSeq = 4
+	localAhead.PrevOpHash = hex.EncodeToString(bytes.Repeat([]byte{0xcd}, 32))
+	if err := store.SaveSigner(ctx, localAhead); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = newSub(t, del).SubmitSeatLeasePut(ctx, seatPut(3, nodeD, f.now.Uint64()+7))
+	if !errors.Is(err, controlplane.ErrChainConflict) {
+		t.Fatalf("local ahead of authority: err=%v, want ErrChainConflict", err)
+	}
+	if len(client.calls) != callsBefore {
+		t.Fatalf("local ahead of authority: SubmitOp must not be called")
+	}
+
+	// 5. No authority reachable (SyncDigest fails, or SyncOps fails when LastSeq > 0)
+	// must fail closed without signing or reserving.
+	if err := store.SaveSigner(ctx, stateAtSeq3); err != nil {
+		t.Fatal(err)
+	}
+	digestErr = errors.New("dial tcp: connection refused")
+	_, _, err = newSub(t, del).SubmitSeatLeasePut(ctx, seatPut(3, nodeD, f.now.Uint64()+8))
+	if !errors.Is(err, controlplane.ErrOplogSyncFailed) {
+		t.Fatalf("unreachable authority (SyncDigest): err=%v, want ErrOplogSyncFailed", err)
+	}
+	digestErr = nil
+	opsErr = errors.New("dial tcp: connection reset")
+	_, _, err = newSub(t, del).SubmitSeatLeasePut(ctx, seatPut(3, nodeD, f.now.Uint64()+9))
+	if !errors.Is(err, controlplane.ErrOplogSyncFailed) {
+		t.Fatalf("unreachable authority (SyncOps): err=%v, want ErrOplogSyncFailed", err)
+	}
+	opsErr = nil
+	if len(client.calls) != callsBefore {
+		t.Fatalf("unreachable authority: SubmitOp must not be called")
+	}
+	if st, _ := store.GetSigner(ctx, netHex); st.PendingOp != nil || st.LastSeq != 3 || st.PrevOpHash != hex.EncodeToString(h3[:]) {
+		t.Fatalf("unreachable authority: store must remain unchanged, got %+v", st)
+	}
+
+	// 6. Existing equivocation at Seq=3 on authority must also block signing.
+	forkSigner, err := controlplane.NewSigner(del, 0, oplog.Hash{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opsAfter1 := authStore.OpsByAuthorAfter(kid, 1, 1, nil)
+	if len(opsAfter1) == 0 || opsAfter1[0].Seq != 2 {
+		t.Fatalf("expected seq=2 op in authority store, got %+v", opsAfter1)
+	}
+	_, _, forkRaw, err := forkSigner.SignSeatLeasePutAt(seatPut(99, nodeD, f.now.Uint64()+10), 2, opsAfter1[0].Hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.SubmitOp(caller, &sync.SubmitOpRequest{
+		Version:   sync.ProtocolVersion,
+		NetworkID: bytes.Clone(f.netID[:]),
+		Op:        forkRaw,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = newSub(t, del).SubmitSeatLeasePut(ctx, seatPut(4, nodeD, f.now.Uint64()+11))
+	if !errors.Is(err, controlplane.ErrChainConflict) {
+		t.Fatalf("existing fork at tip: err=%v, want ErrChainConflict", err)
+	}
+	if len(client.calls) != callsBefore {
+		t.Fatalf("existing fork at tip: SubmitOp must not be called")
+	}
+
+	// 7. Recovery via delegated signer key rotation (new key admitted, old key
+	// forward-removed) resets cursor cleanly at Seq=0 and resumes signing.
+	newSvcKey := testKey(t, 9)
+	newPub := newSvcKey.Public()
+	addNewKey := &chain.AUM{
+		Version: 1,
+		Kind:    chain.KindAddKey,
+		Prev:    f.head[:],
+		Key: &chain.KeyDef{
+			Type:   chain.KeyTypeEd25519,
+			Public: newPub[:],
+			Role:   chain.RoleService,
+			Weight: 0,
+			Scopes: []string{"res:lease"},
+		},
+		Created: f.now.Uint64() + 12,
+	}
+	if err := addNewKey.Sign(f.root); err != nil {
+		t.Fatal(err)
+	}
+	addNewRaw, err := addNewKey.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	addNewHead, err := addNewKey.Hash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	remOldKey := &chain.AUM{
+		Version: 1,
+		Kind:    chain.KindRemoveKey,
+		Prev:    addNewHead[:],
+		KeyID:   kid[:],
+		Revoke:  &chain.RevokeSpec{Mode: chain.RevokeForward},
+		Created: f.now.Uint64() + 13,
+	}
+	if err := remOldKey.Sign(f.root); err != nil {
+		t.Fatal(err)
+	}
+	remOldRaw, err := remOldKey.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	newHead, err := remOldKey.Hash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authStore.AddAUMsAtomic([][]byte{addNewRaw, remOldRaw}); err != nil {
+		t.Fatal(err)
+	}
+	newChainState, ok := authStore.ChainState(newHead)
+	if !ok {
+		t.Fatal("missing rotated chain state")
+	}
+	delRotated, err := signing.NewDelegatedSigner(newChainState, f.netID, newHead, newSvcKey, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newKID := delRotated.KeyID()
+	caller = sync.Caller{Role: sync.CallerAdmin, ID: hex.EncodeToString(newKID[:])}
+	if err := store.SaveSigner(ctx, controlplane.SignerState{
+		NetworkID:   netHex,
+		KeyID:       hex.EncodeToString(newKID[:]),
+		KeyRole:     "service",
+		Incarnation: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	respRotated, hRot, err := newSub(t, delRotated).SubmitSeatLeasePut(ctx, seatPut(4, nodeD, f.now.Uint64()+14))
+	if err != nil || respRotated.Status != sync.SubmitAccepted {
+		t.Fatalf("submit after key rotation: resp=%+v err=%v", respRotated, err)
+	}
+	if st, _ := store.GetSigner(ctx, netHex); st.LastSeq != 1 || st.PrevOpHash != hex.EncodeToString(hRot[:]) {
+		t.Fatalf("state after rotated submit: %+v", st)
+	}
 }

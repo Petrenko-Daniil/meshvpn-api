@@ -286,6 +286,9 @@ func (s *Submitter) signReserveAndSubmit(
 		if err != nil {
 			return nil, oplog.Hash{}, err
 		}
+		if err := s.reconcileAuthorCursorLocked(ctx, netID, st.Incarnation, st.LastSeq, prev); err != nil {
+			return nil, oplog.Hash{}, err
+		}
 
 		op, h, raw, err := signFn(st.LastSeq, prev)
 		if err != nil {
@@ -392,6 +395,129 @@ func (s *Submitter) retryMatchingPending(ctx context.Context, netID [32]byte, ne
 		return nil
 	}
 	return s.resolvePendingLocked(ctx, netID, netHex, *st.PendingOp)
+}
+
+// reconcileAuthorCursorLocked verifies that the authority's view of this
+// signer's (KeyID, Incarnation) author chain agrees with (lastSeq, prev)
+// before signing a new op. It fails closed if no authority can be queried, if
+// the authority reports a different sequence head or a gap/fork, or if the tip
+// op hash at lastSeq disagrees with prev. Caller must hold s.mu.
+func (s *Submitter) reconcileAuthorCursorLocked(
+	ctx context.Context,
+	netID [32]byte,
+	incarnation, lastSeq uint64,
+	prev oplog.Hash,
+) error {
+	_, _, opCount, frontiers, err := collectDigestSummary(ctx, s.client, netID)
+	if err != nil {
+		return err
+	}
+	if (opCount == 0) != (len(frontiers) == 0) {
+		return fmt.Errorf("%w: summary op_count %d inconsistent with %d author frontiers", ErrOplogSyncFailed, opCount, len(frontiers))
+	}
+
+	kid := s.signer.KeyID()
+	var matched *sync.AuthorFrontier
+	for i := range frontiers {
+		if bytes.Equal(frontiers[i].Key, kid[:]) && frontiers[i].Incarnation == incarnation {
+			matched = &frontiers[i]
+			break
+		}
+	}
+
+	if matched == nil {
+		if lastSeq != 0 {
+			return fmt.Errorf("%w: authority has no ops for signer %x incarnation %d, local cursor is seq %d", ErrChainConflict, kid[:8], incarnation, lastSeq)
+		}
+		return nil
+	}
+
+	if lastSeq == 0 {
+		return fmt.Errorf("%w: authority already has seq %d for signer %x incarnation %d, local cursor is 0", ErrChainConflict, matched.MaxSeq, kid[:8], incarnation)
+	}
+	if matched.MaxSeq != lastSeq || matched.ContiguousSeq != lastSeq {
+		return fmt.Errorf("%w: authority cursor for signer %x incarnation %d is contiguous=%d max=%d, local cursor is %d", ErrChainConflict, kid[:8], incarnation, matched.ContiguousSeq, matched.MaxSeq, lastSeq)
+	}
+
+	// Same sequence number on both sides: fetch this author's ops at
+	// Seq >= lastSeq to verify PrevOpHash matches and no equivocation or newer
+	// op exists at or beyond lastSeq.
+	var opsCursor []byte
+	seenOpsCur := make(map[string]struct{})
+	seenAtTip := make(map[oplog.Hash]struct{})
+	for page := 0; page < maxSyncPages; page++ {
+		req := &sync.SyncOpsRequest{
+			Version:   sync.ProtocolVersion,
+			NetworkID: bytes.Clone(netID[:]),
+			Cursor:    opsCursor,
+		}
+		if len(opsCursor) == 0 {
+			req.Ranges = []sync.AuthorRange{{
+				Key:         bytes.Clone(kid[:]),
+				Incarnation: incarnation,
+				AfterSeq:    lastSeq - 1,
+			}}
+		}
+		resp, err := s.client.SyncOps(ctx, req)
+		if err != nil {
+			return fmt.Errorf("%w: sync ops: %w", ErrOplogSyncFailed, err)
+		}
+		if resp == nil {
+			return fmt.Errorf("%w: empty sync ops response", ErrOplogSyncFailed)
+		}
+		if len(resp.MissingIDs) > 0 {
+			return fmt.Errorf("%w: authority missing %d requested ops", ErrOplogSyncFailed, len(resp.MissingIDs))
+		}
+		for _, raw := range resp.Ops {
+			op, err := oplog.Decode(raw)
+			if err != nil {
+				return fmt.Errorf("%w: decode op: %w", ErrOplogSyncFailed, err)
+			}
+			if !bytes.Equal(op.Network, netID[:]) {
+				return fmt.Errorf("%w: authority returned op for wrong network", ErrOplogSyncFailed)
+			}
+			if !bytes.Equal(op.Author.Key, kid[:]) || op.Author.Incarnation != incarnation {
+				return fmt.Errorf("%w: authority returned op for unexpected author", ErrOplogSyncFailed)
+			}
+			h, err := op.Hash()
+			if err != nil {
+				return fmt.Errorf("%w: hash op: %w", ErrOplogSyncFailed, err)
+			}
+			if op.Seq < lastSeq {
+				return fmt.Errorf("%w: authority returned out-of-range seq %d (expected >= %d)", ErrOplogSyncFailed, op.Seq, lastSeq)
+			}
+			if op.Seq > lastSeq {
+				return fmt.Errorf("%w: authority already has seq %d for signer %x incarnation %d, local cursor is %d", ErrChainConflict, op.Seq, kid[:8], incarnation, lastSeq)
+			}
+			seenAtTip[h] = struct{}{}
+		}
+		if len(resp.NextCursor) == 0 {
+			break
+		}
+		if bytes.Equal(opsCursor, resp.NextCursor) {
+			return fmt.Errorf("%w: stalled sync ops cursor", ErrOplogSyncFailed)
+		}
+		key := string(resp.NextCursor)
+		if _, dup := seenOpsCur[key]; dup {
+			return fmt.Errorf("%w: cyclic sync ops cursor", ErrOplogSyncFailed)
+		}
+		seenOpsCur[key] = struct{}{}
+		opsCursor = bytes.Clone(resp.NextCursor)
+		if page == maxSyncPages-1 {
+			return fmt.Errorf("%w: sync ops exceeded page limit", ErrOplogSyncFailed)
+		}
+	}
+
+	if len(seenAtTip) == 0 {
+		return fmt.Errorf("%w: authority missing op at seq %d for signer %x incarnation %d", ErrChainConflict, lastSeq, kid[:8], incarnation)
+	}
+	if len(seenAtTip) > 1 {
+		return fmt.Errorf("%w: authority has %d conflicting ops at seq %d for signer %x incarnation %d", ErrChainConflict, len(seenAtTip), lastSeq, kid[:8], incarnation)
+	}
+	if _, ok := seenAtTip[prev]; !ok {
+		return fmt.Errorf("%w: authority op hash at seq %d disagrees with local prev_op_hash", ErrChainConflict, lastSeq)
+	}
+	return nil
 }
 
 // resolvePendingLocked resends pending bytes and reconciles the reservation.
