@@ -30,7 +30,7 @@ func createIdempotencyKeysTable(ctx context.Context) error {
 		table.TimestampTZ("updated_at")
 
 		table.Foreign("actor_operator_id").References("operators", "id").CascadeOnDelete()
-		table.Unique("actor_operator_id", "method", "path", "idempotency_key")
+		table.Unique("actor_operator_id", "method", "path", "idempotency_key").Name("idempotency_actor_request_unique")
 		table.Index("expires_at")
 		table.Check("idempotency_keys_state_check", "state IN ('unresolved', 'completed')")
 		table.Check("idempotency_keys_hash_len_check", "length(request_hash) = 64")

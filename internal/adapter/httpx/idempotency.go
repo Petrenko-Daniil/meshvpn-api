@@ -63,6 +63,7 @@ type StoredIdempotentResponse struct {
 type IdempotencyClaimResult struct {
 	// Acquired is true when the caller owns execution and may record a completed response.
 	Acquired bool
+	ClaimID  int64
 	// Replay is non-nil when a completed response is already stored for the key.
 	Replay *StoredIdempotentResponse
 }
@@ -71,6 +72,7 @@ type IdempotencyClaimResult struct {
 // mutating POST endpoints using Idempotency-Key.
 type IdempotencyStore interface {
 	Claim(ctx context.Context, key IdempotencyKey) (IdempotencyClaimResult, error)
+	Release(ctx context.Context, key IdempotencyKey, claimID int64) error
 	Complete(ctx context.Context, key IdempotencyKey, resp StoredIdempotentResponse) error
 }
 
@@ -79,7 +81,8 @@ type IdempotencyStore interface {
 //   - missing header: request proceeds normally without persistence
 //   - same key + same actor + same body: replays stored 2xx response
 //   - same key + same actor + different body: rejects with 409 conflict
-//   - non-2xx outcome, crash or panic: retains an unresolved claim
+//   - confirmed pre-mutation failure: releases this execution's claim
+//   - unknown outcome, crash or panic: retains an unresolved claim
 type Idempotency struct {
 	resolveStore func(r *web.Request) IdempotencyStore
 	now          func() time.Time
@@ -94,6 +97,9 @@ func NewIdempotency(resolveStore func(r *web.Request) IdempotencyStore) Idempote
 		ttl:          defaultIdempotencyTTL,
 	}
 }
+
+type releaseMarkerKey struct{}
+type releaseMarker struct{ response *web.Response }
 
 // Handle enforces Idempotency-Key handling for the current request.
 func (m Idempotency) Handle(r *web.Request, next web.Next) *web.Response {
@@ -162,9 +168,17 @@ func (m Idempotency) Handle(r *web.Request, next web.Next) *web.Response {
 
 	// A timeout, failed projection, audit error or panic can follow a
 	// successful mutation. HTTP status cannot prove that a retry is safe.
-	res := next(r)
+	var marker releaseMarker
+	res := next(r.WithContext(context.WithValue(r.Context(), releaseMarkerKey{}, &marker)))
 	if res == nil {
 		return nil
+	}
+	if marker.response == res {
+		if err := store.Release(context.WithoutCancel(r), key, claim.ClaimID); err != nil {
+			slog.ErrorContext(r, "Idempotency claim release failed", "operator_id", key.ActorOperatorID)
+			res.WithHeader("Idempotency-Status", "unresolved")
+		}
+		return res
 	}
 	status := res.Status
 	if status == 0 {

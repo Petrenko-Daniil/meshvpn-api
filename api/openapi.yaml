@@ -742,12 +742,14 @@ components:
         Optional client-supplied idempotency key (1..128 printable ASCII
         characters without spaces). Replaying the same key with the same actor
         and JSON body returns the stored 2xx response with
-        `Idempotent-Replayed: true`; reusing the key with a different body
-        returns 409 `conflict`. Completed replies expire 24 hours after the
-        claim. Once execution begins, failures and interruptions retain the
-        key indefinitely. An unresolved retry returns 409. Verify the original
-        outcome before using a new key. A successful response with
-        `Idempotency-Status: unresolved` could not be saved for replay.
+        `Idempotent-Replayed: true`. Reusing a claimed key with a different
+        body returns 409 `conflict`. Completed replies expire 24 hours after
+        the claim. Validation and confirmed pre-submit failures release the
+        key after reservation cleanup. Interruptions and uncertain outcomes
+        retain the key indefinitely. An unresolved retry returns 409. Verify
+        the original outcome before using a new key. The response header
+        `Idempotency-Status: unresolved` indicates that claim cleanup or
+        replay persistence failed.
         Duplicate or case-ambiguous JSON member names are rejected.
       schema:
         type: string

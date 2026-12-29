@@ -12,12 +12,14 @@ import (
 	"go.laravel.com/web"
 
 	"meshvpn.local/admin-api/internal/adapter/httpx"
+	"meshvpn.local/admin-api/internal/domain"
 	domainauth "meshvpn.local/admin-api/internal/domain/auth"
 )
 
 type memIdempStore struct {
 	entries     map[string]idempEntry
 	completeErr error
+	releaseErr  error
 }
 
 type idempEntry struct {
@@ -46,6 +48,14 @@ func (m *memIdempStore) Claim(_ context.Context, key httpx.IdempotencyKey) (http
 	}
 	m.entries[k] = idempEntry{hash: key.RequestHash}
 	return httpx.IdempotencyClaimResult{Acquired: true}, nil
+}
+
+func (m *memIdempStore) Release(_ context.Context, key httpx.IdempotencyKey, _ int64) error {
+	if m.releaseErr != nil {
+		return m.releaseErr
+	}
+	delete(m.entries, m.k(key))
+	return nil
 }
 
 func (m *memIdempStore) Complete(_ context.Context, key httpx.IdempotencyKey, resp httpx.StoredIdempotentResponse) error {
@@ -194,5 +204,35 @@ func TestIdempotencyCanonicalReplay(t *testing.T) {
 		if res.Status != 201 || (i == 1 && res.Header.Get("Idempotent-Replayed") != "true") {
 			t.Fatalf("response: %+v", res)
 		}
+	}
+}
+
+func TestIdempotencyRetainsFailedCleanup(t *testing.T) {
+	for _, test := range []string{"release failed", "reservation cleanup failed", "unrelated error response"} {
+		t.Run(test, func(t *testing.T) {
+			store := newMemIdempStore()
+			mw := httpx.NewIdempotency(func(*web.Request) httpx.IdempotencyStore { return store })
+			req := func() *web.Request { return makeIdempReq(t, `{}`, "same-key") }
+			res := runWithActor(t, mw, 1, req(), func(r *web.Request) *web.Response {
+				err := domain.BeforeMutation(domain.ErrUnavailable)
+				switch test {
+				case "release failed":
+					store.releaseErr = errors.New("connection failed")
+				case "reservation cleanup failed":
+					err = errors.Join(err, errors.New("unknown cleanup result"))
+				default:
+					_ = httpx.Error(r, err)
+					err = domain.ErrUnavailable
+				}
+				return httpx.Error(r, err)
+			})
+			if res.Status != 503 || (test == "release failed" && res.Header.Get("Idempotency-Status") != "unresolved") {
+				t.Fatalf("status: %+v", res)
+			}
+			res = runWithActor(t, mw, 1, req(), func(*web.Request) *web.Response { t.Fatal("reran handler"); return nil })
+			if res.Status != 409 {
+				t.Fatalf("retry status: %d", res.Status)
+			}
+		})
 	}
 }

@@ -1998,3 +1998,33 @@ func TestSubmitterReconcilesAuthorityBeforeSigningAndBlocksBackupRestore(t *test
 		t.Fatalf("state after rotated submit: %+v", st)
 	}
 }
+
+func TestSeatReserveFailureAfterPublicationKeepsHash(t *testing.T) {
+	for _, scenario := range []string{"persisted", "concurrent commit", "unsettled write"} {
+		t.Run(scenario, func(t *testing.T) {
+			h := newH1Harness(t)
+			var store controlplane.SignerStore
+			switch scenario {
+			case "persisted":
+				store = &faultySignerStore{memSignerStore: h.store, reserveErr: errors.New("lost commit reply")}
+			case "concurrent commit":
+				store = committingSignerStore{h.store}
+			default:
+				h.store.reserveErr = controlplane.ErrAmbiguousSubmit
+				store = h.store
+			}
+			signer, err := controlplane.NewSigner(h.del, 0, oplog.Hash{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sub, err := controlplane.NewSubmitter(signer, store, h.client, h.clock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, hash, err := sub.SubmitSeatLeasePut(t.Context(), seatPut(0, bytes.Repeat([]byte{1}, 32), h.f.now.Uint64()+1))
+			if !errors.Is(err, controlplane.ErrAmbiguousSubmit) || hash.IsZero() || len(h.client.calls) != 0 || controlplane.FailedBeforeSubmit(resp, hash, err) {
+				t.Fatalf("hash=%x err=%v submit calls=%d", hash, err, len(h.client.calls))
+			}
+		})
+	}
+}

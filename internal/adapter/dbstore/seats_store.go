@@ -303,6 +303,10 @@ func (s SeatsStore) ReserveSeat(ctx context.Context, networkID, resourceID strin
 		return nil
 	})
 	if err != nil {
+		// If the callback never completed, no COMMIT was attempted.
+		if out.ReservationID == 0 {
+			return seats.SeatReservation{}, domain.BeforeMutation(err)
+		}
 		return seats.SeatReservation{}, err
 	}
 	return out, nil

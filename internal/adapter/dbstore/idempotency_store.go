@@ -94,7 +94,7 @@ func (IdempotencyStore) Claim(ctx context.Context, key httpx.IdempotencyKey) (ht
 			}
 		}
 
-		if _, err := db.Table("idempotency_keys").InsertGetID(txCtx, db.Values{
+		id, err := db.Table("idempotency_keys").InsertGetID(txCtx, db.Values{
 			"actor_operator_id": key.ActorOperatorID,
 			"method":            key.Method,
 			"path":              key.Path,
@@ -106,7 +106,8 @@ func (IdempotencyStore) Claim(ctx context.Context, key httpx.IdempotencyKey) (ht
 			"expires_at":        expiresAt,
 			"created_at":        now,
 			"updated_at":        now,
-		}); err != nil {
+		})
+		if err != nil {
 			if db.IsUniqueViolation(err) {
 				// A concurrent claimant owns execution. Leave the failed
 				// transaction before any further lookup on PostgreSQL.
@@ -114,13 +115,22 @@ func (IdempotencyStore) Claim(ctx context.Context, key httpx.IdempotencyKey) (ht
 			}
 			return mapDBError(err)
 		}
-		out = httpx.IdempotencyClaimResult{Acquired: true}
+		out = httpx.IdempotencyClaimResult{Acquired: true, ClaimID: id}
 		return nil
 	})
 	if err != nil {
 		return httpx.IdempotencyClaimResult{}, err
 	}
 	return out, nil
+}
+
+// Release deletes only this execution's unresolved claim. A stale release
+// must never delete a later request with the same key and payload.
+func (IdempotencyStore) Release(ctx context.Context, key httpx.IdempotencyKey, claimID int64) error {
+	return requireOneRow(db.Exec(ctx, `
+		delete from idempotency_keys where id = ? and actor_operator_id = ? and method = ?
+		and path = ? and idempotency_key = ? and request_hash = ? and state = ?`,
+		claimID, key.ActorOperatorID, key.Method, key.Path, key.Key, key.RequestHash, idempotencyStateUnresolved))
 }
 
 // Complete stores the 2xx response for key and transitions it to completed.

@@ -208,25 +208,25 @@ func (s *Service) ListSeats(ctx context.Context, sub *authz.Subject, networkID, 
 // audit entry.
 func (s *Service) IssueSeat(ctx context.Context, sub *authz.Subject, networkID, resourceID string, in CreateSeatLeaseInput, remoteIP string) (SeatLease, error) {
 	if err := s.policy.AuthorizeNetwork(sub, networkID, authz.PermSeatsCreate); err != nil {
-		return SeatLease{}, err
+		return SeatLease{}, domain.BeforeMutation(err)
 	}
 	resBytes, err := decodeLowerHex(resourceID, resourceIDLen, resourceIDLen, "resourceId")
 	if err != nil {
-		return SeatLease{}, err
+		return SeatLease{}, domain.BeforeMutation(err)
 	}
 	holderKind, holderBytes, beneficiaryBytes, err := validateCreateInput(in)
 	if err != nil {
-		return SeatLease{}, err
+		return SeatLease{}, domain.BeforeMutation(err)
 	}
 	// Unknown resources are 404 regardless of signer availability, so the
 	// lookup runs before the submitter is resolved.
 	if _, err := s.store.GetResource(ctx, networkID, resourceID); err != nil {
-		return SeatLease{}, err
+		return SeatLease{}, domain.BeforeMutation(err)
 	}
 
 	submitter, err := s.resolveSubmitter(ctx, networkID)
 	if err != nil {
-		return SeatLease{}, err
+		return SeatLease{}, domain.BeforeMutation(err)
 	}
 
 	now := s.clock.NowUTC(ctx)
@@ -246,6 +246,9 @@ func (s *Service) IssueSeat(ctx context.Context, sub *authz.Subject, networkID, 
 		}
 	}
 	if err != nil {
+		if errors.Is(err, domain.ErrConflict) || errors.Is(err, domain.ErrNotFound) || errors.Is(err, domain.ErrInvalidInput) {
+			return SeatLease{}, domain.BeforeMutation(err)
+		}
 		return SeatLease{}, err
 	}
 	res := reservation.Resource
@@ -306,7 +309,7 @@ func (s *Service) IssueSeat(ctx context.Context, sub *authz.Subject, networkID, 
 		err = s.store.CommitSeatReservation(wctx, networkID, lease, reservation.ReservationID)
 	}
 	if err != nil {
-		failure := s.recordFailure(wctx, networkID, reservation.ReservationID, lease, SeatReservationActionIssue, opHash, err, submitErr != nil && resp == nil)
+		failure := s.recordFailure(wctx, networkID, reservation.ReservationID, lease, SeatReservationActionIssue, opHash, err, controlplane.FailedBeforeSubmit(resp, opHash, submitErr))
 		_ = s.appendAudit(ctx, sub, networkID, "seat.issued", audit.OutcomeFailure, resourceID, remoteIP, map[string]any{
 			"resource_id": resourceID, "seat_idx": in.SeatIdx, "lease_epoch": epoch,
 			"holder_kind": in.HolderKind, "holder_id": in.HolderID,
@@ -377,7 +380,7 @@ func (s *Service) RevokeSeat(ctx context.Context, sub *authz.Subject, networkID,
 	}
 	if err != nil {
 		seat.UpdatedAt = now.UnixMilli()
-		failure := s.recordFailure(wctx, networkID, reservationID, seat, SeatReservationActionRevoke, opHash, err, submitErr != nil && resp == nil)
+		failure := s.recordFailure(wctx, networkID, reservationID, seat, SeatReservationActionRevoke, opHash, err, controlplane.FailedBeforeSubmit(resp, opHash, submitErr))
 		_ = s.appendAudit(ctx, sub, networkID, "seat.revoked", audit.OutcomeFailure, seatID, remoteIP, map[string]any{
 			"resource_id": resourceID, "seat_idx": seat.SeatIdx, "lease_epoch": seat.LeaseEpoch,
 		})
@@ -417,13 +420,15 @@ func confirmSubmit(ctx context.Context, sub Submitter, resp *sync.SubmitOpRespon
 // The submitter returns a zero hash on errors only before a potentially
 // durable submission. Once signed and reserved, even a rejection from one
 // peer cannot disprove delivery by another API instance.
-func (s *Service) recordFailure(ctx context.Context, networkID string, id int64, lease SeatLease, action string, hash oplog.Hash, cause error, submitFailed bool) error {
+func (s *Service) recordFailure(ctx context.Context, networkID string, id int64, lease SeatLease, action string, hash oplog.Hash, cause error, beforeSubmit bool) error {
 	if hash.IsZero() {
-		// An empty or malformed success does not prove a pre-submit failure.
-		if !submitFailed || (errors.Is(cause, controlplane.ErrAmbiguousSubmit) && !errors.Is(cause, controlplane.ErrPendingOpExists)) {
+		if !beforeSubmit {
 			return cause
 		}
-		return errors.Join(cause, s.store.ReleaseSeatReservation(ctx, networkID, lease.ResourceID, lease.ID, id))
+		if err := s.store.ReleaseSeatReservation(ctx, networkID, lease.ResourceID, lease.ID, id); err != nil {
+			return errors.Join(cause, err)
+		}
+		return domain.BeforeMutation(cause)
 	}
 	item := PendingSeatReservation{
 		ReservationID:      id,

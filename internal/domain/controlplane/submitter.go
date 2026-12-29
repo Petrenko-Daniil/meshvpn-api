@@ -677,3 +677,9 @@ func parseHash32(s string) (oplog.Hash, error) {
 	copy(out[:], b)
 	return out, nil
 }
+
+// FailedBeforeSubmit distinguishes failure of this request from an ambiguous
+// delivery of a previous operation that blocked it.
+func FailedBeforeSubmit(resp *sync.SubmitOpResponse, hash oplog.Hash, err error) bool {
+	return resp == nil && hash.IsZero() && err != nil && (!errors.Is(err, ErrAmbiguousSubmit) || errors.Is(err, ErrPendingOpExists))
+}

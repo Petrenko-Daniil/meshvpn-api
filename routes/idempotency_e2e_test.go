@@ -151,17 +151,13 @@ func TestIdempotencyKeyAcrossMutatingPostEndpoints(t *testing.T) {
 		t.Fatalf("invalid Idempotency-Key reached submitter")
 	}
 
-	// A failed handler has an unresolved outcome.
+	// A pre-submit error releases both the seat and the claim.
 	seatAvail.Store(false)
 	client.WithHeader("Authorization", tokA).
-		WithHeader(httpx.IdempotencyKeyHeader, "seat-key-retry").
+		WithHeader(httpx.IdempotencyKeyHeader, "seat-key-success").
 		PostBody(seatsPath, jsonCType, []byte(body1)).
 		AssertStatus(http.StatusServiceUnavailable)
 	seatAvail.Store(true)
-	client.WithHeader("Authorization", tokA).
-		WithHeader(httpx.IdempotencyKeyHeader, "seat-key-retry").
-		PostBody(seatsPath, jsonCType, []byte(body1)).AssertStatus(http.StatusConflict)
-
 	first := client.WithHeader("Authorization", tokA).
 		WithHeader(httpx.IdempotencyKeyHeader, "seat-key-success").
 		PostBody(seatsPath, jsonCType, []byte(body1)).
@@ -309,5 +305,38 @@ func TestIdempotencyAfterSeatCommittedAndAuditFailed(t *testing.T) {
 	}
 	if reply := post(http.StatusConflict); !strings.Contains(reply, "unknown") || sub.puts.Load() != 1 {
 		t.Fatalf("unexpected retry: %s", reply)
+	}
+}
+
+func TestIdempotencyReleasesBeforeMutation(t *testing.T) {
+	f := newNegFixture(t, negOptions{signerDown: true})
+	base := "/api/v1/networks/" + f.netA
+	seatsPath := base + "/resources/" + f.resA + "/seats"
+	body := `{"seatIdx":1,"holderKind":"node","holderId":"` + strings.Repeat("12", 32) + `"}`
+	post := func(path, payload string, want int) {
+		t.Helper()
+		f.client.WithHeader("Authorization", f.tokenA).WithHeader(httpx.IdempotencyKeyHeader, "preflight").
+			PostBody(path, jsonCType, []byte(payload)).AssertStatus(want)
+	}
+	for _, tc := range []struct{ path, body string }{
+		{base + "/users", `{"displayName":"alice"}`},
+		{base + "/users/" + f.userA + "/devices", `{"kind":"linux","label":"laptop","manual":true}`},
+		{seatsPath, body},
+	} {
+		post(tc.path, `{"unknown":1}`, 422)
+		post(tc.path, `{}`, 422)
+		post(tc.path, tc.body, 503)
+		post(tc.path, tc.body, 503)
+	}
+	svcs := services.From(f.client.Context())
+	sub := countingSeatsSubmitter{puts: new(atomic.Int64), available: new(atomic.Bool)}
+	svcs.Seats = seats.NewService(dbstore.SeatsStore{}, dbstore.AuthStore{}, func(context.Context, string) (seats.Submitter, error) { return sub, nil }, svcs.Policy, nil)
+	// This time the signer is resolved and fails after a local reservation.
+	post(seatsPath, body, 503)
+	sub.available.Store(true)
+	post(seatsPath, body, 201)
+	post(seatsPath, body, 201)
+	if sub.puts.Load() != 1 {
+		t.Fatalf("submitted %d times", sub.puts.Load())
 	}
 }

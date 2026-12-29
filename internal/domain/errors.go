@@ -49,3 +49,19 @@ type RateLimitedError struct {
 func (e *RateLimitedError) Error() string {
 	return "too many attempts"
 }
+
+// BeforeMutation marks a create failure for which the requested operation
+// cannot take effect, including via another worker. Only mark an error after
+// any temporary reservation has been successfully released.
+func BeforeMutation(err error) error { return beforeMutationError{err} }
+
+type beforeMutationError struct{ error }
+
+func (e beforeMutationError) Unwrap() error { return e.error }
+
+// IsBeforeMutation requires an explicit guarantee for the entire failure.
+// A joined error can include a separate, unknown outcome.
+func IsBeforeMutation(err error) bool {
+	_, ok := err.(beforeMutationError)
+	return ok
+}

@@ -825,7 +825,7 @@ func TestRevokeRequiresIssuanceHash(t *testing.T) {
 	store := newMemSeatsStore()
 	netID, resourceID, seatID := "network", strings.Repeat("ab", 16), strings.Repeat("cd", 32)
 	store.resources[store.key(netID, resourceID)] = seats.Resource{ID: resourceID}
-	owner := &authz.Subject{GlobalRole: authz.RoleOwner, NetworkRoles: map[string]authz.Role{netID: authz.RoleOwner}}
+	owner := &authz.Subject{OperatorID: 1, GlobalRole: authz.RoleOwner, NetworkRoles: map[string]authz.Role{netID: authz.RoleOwner}}
 	sub := &reconcilingSubmitter{tombstoneFn: func(controlplane.SeatLeaseTombstone) (*sync.SubmitOpResponse, oplog.Hash, error) {
 		t.Fatal("submitted an unverifiable revoke")
 		return nil, oplog.Hash{}, nil

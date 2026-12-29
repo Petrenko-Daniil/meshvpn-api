@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"go.laravel.com/db"
+
 	"meshvpn.local/admin-api/internal/adapter/dbstore"
 	"meshvpn.local/admin-api/internal/domain"
 	"meshvpn.local/admin-api/internal/domain/controlplane"
@@ -95,6 +97,19 @@ func TestSignerStoreLifecycle(t *testing.T) {
 	}
 	if !bytes.Equal(got.EncryptedPrivateKey, sealed) || len(got.AuthorityPeers) != 1 || got.AuthorityPeers[0].URL != peers[0].URL {
 		t.Fatalf("round-trip mismatch: %+v", got)
+	}
+
+	if db.From(ctx).Dialect() == db.SQLite {
+		if _, err := db.Exec(ctx, "create trigger fail_pending before insert on network_signer_pending_ops begin select raise(abort, 'write failed'); end"); err != nil {
+			t.Fatal(err)
+		}
+		err := store.ReservePendingOp(ctx, netID, 1, 0, controlplane.PendingOp{Incarnation: 1, Seq: 1, OpHash: opHash1, Op: []byte{1}})
+		if !errors.Is(err, controlplane.ErrReservationRolledBack) {
+			t.Fatalf("expected confirmed rollback: %v", err)
+		}
+		if _, err := db.Exec(ctx, "drop trigger fail_pending"); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// ReservePendingOp persists exact bytes and blocks concurrent reservation and SaveSigner overwrite.

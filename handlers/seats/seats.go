@@ -45,11 +45,11 @@ func Index(r *web.Request) *web.Response {
 func Create(r *web.Request) *web.Response {
 	principal := httpx.Principal(r)
 	if principal == nil {
-		return httpx.Error(r, domain.ErrUnauthorized)
+		return httpx.Error(r, domain.BeforeMutation(domain.ErrUnauthorized))
 	}
 	var in domainseats.CreateSeatLeaseInput
 	if err := httpx.DecodeJSON(r, &in); err != nil {
-		return httpx.Error(r, err)
+		return httpx.Error(r, domain.BeforeMutation(err))
 	}
 	networkID := httpx.PathParam(r, "networkId")
 	resourceID := httpx.PathParam(r, "resourceId")

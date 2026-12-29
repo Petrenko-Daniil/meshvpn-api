@@ -839,6 +839,10 @@ func (UsersStore) ReserveDeviceSlot(ctx context.Context, networkID, userID, devi
 		return nil
 	})
 	if err != nil {
+		// If the callback never completed, no COMMIT was attempted.
+		if out.DeviceID == "" {
+			return users.DeviceSlotReservation{}, domain.BeforeMutation(err)
+		}
 		return users.DeviceSlotReservation{}, err
 	}
 	return out, nil

@@ -140,13 +140,17 @@ bytes and preserves reservations and unresolved HTTP claims. The affected
 seat stays blocked unless reconciliation verifies the original outcome.
 Never free it based on age, missing peer responses or an empty signer slot.
 
+### Retrying a POST
+
 User, device and seat creation support `Idempotency-Key`. A completed reply
-can be replayed for 24 hours from the claim. An interrupted or unsuccessful
-handler leaves an unresolved claim. Reuse returns HTTP 409 even after 24
-hours. Verify the original effect before submitting a fresh key. A successful
-response carrying `Idempotency-Status: unresolved` means replay persistence
-failed. Preserve the returned entity ID. Only use this middleware on endpoints
-whose response bodies can safely be stored in the database.
+can be replayed for 24 hours from the claim. Validation errors and confirmed
+pre-submit failures release the key after any reservation is released. An
+interruption or uncertain outcome leaves an unresolved claim. Reuse then
+returns HTTP 409 even after 24 hours. Verify the original effect before
+submitting a fresh key. An `Idempotency-Status: unresolved` response means
+claim cleanup or replay persistence failed. Preserve any returned entity ID.
+Only use this middleware on endpoints whose response bodies can safely be
+stored in the database.
 
 ## Fleet monitoring
 
