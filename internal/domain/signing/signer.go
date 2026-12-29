@@ -86,11 +86,23 @@ var requiredScopes = map[[2]uint8]string{
 	{oplog.EntityQuotaPool, oplog.ActionTombstone}:        "res:policy",
 }
 
-// createScopeActions mirrors core/oplog's createScopeActions table (ADR-0041 addendum):
-// users:create authorizes only (User, Put) and (Device, Put).
-var createScopeActions = map[[2]uint8]bool{
-	{oplog.EntityUser, oplog.ActionPut}:   true,
-	{oplog.EntityDevice, oplog.ActionPut}: true,
+// allowsCreateScope mirrors core/oplog's scope exception (spec/oplog README §5,
+// §5.2, §6 step 3, ADR-0041 addendum): users:create authorizes only (User, Put)
+// without User.groups or User.tags, and (Device, Put).
+func allowsCreateScope(body oplog.OpBody) bool {
+	if body.Action != oplog.ActionPut {
+		return false
+	}
+	switch body.Entity.Type {
+	case oplog.EntityUser:
+		_, groups := body.Fields[oplog.UserGroups]
+		_, tags := body.Fields[oplog.UserTags]
+		return !groups && !tags
+	case oplog.EntityDevice:
+		return true
+	default:
+		return false
+	}
 }
 
 // RequiredScope returns the oplog scope required for (entityType, action).
@@ -206,12 +218,11 @@ func (s *DelegatedSigner) SignOp(op *oplog.Op) error {
 		return ErrKeyExpired
 	}
 
-	action := [2]uint8{op.Body.Entity.Type, op.Body.Action}
 	scope, ok := RequiredScope(op.Body.Entity.Type, op.Body.Action)
 	if !ok {
 		return fmt.Errorf("%w: entity=%d action=%d", ErrUnsupportedOp, op.Body.Entity.Type, op.Body.Action)
 	}
-	if !hasScopeForAction(&s.keyDef, action, scope) {
+	if !hasScopeForAction(&s.keyDef, op.Body, scope) {
 		return fmt.Errorf("%w: need %q", ErrMissingScope, scope)
 	}
 
@@ -237,14 +248,14 @@ func (s *DelegatedSigner) SignOp(op *oplog.Op) error {
 	return nil
 }
 
-func hasScopeForAction(kd *chain.KeyDef, action [2]uint8, scope string) bool {
+func hasScopeForAction(kd *chain.KeyDef, body oplog.OpBody, scope string) bool {
 	if kd.HasScope(scope) {
 		return true
 	}
 	if strings.HasPrefix(scope, "res:") && kd.HasScope(scope+ownSuffix) {
 		return true
 	}
-	return createScopeActions[action] && kd.HasScope(usersCreateScope)
+	return allowsCreateScope(body) && kd.HasScope(usersCreateScope)
 }
 
 func cloneKeyDef(kd chain.KeyDef) chain.KeyDef {

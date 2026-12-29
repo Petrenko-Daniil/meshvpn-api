@@ -31,11 +31,11 @@ func Index(r *web.Request) *web.Response {
 func Create(r *web.Request) *web.Response {
 	principal := httpx.Principal(r)
 	if principal == nil {
-		return httpx.Error(r, domain.ErrUnauthorized)
+		return httpx.Error(r, domain.BeforeMutation(domain.ErrUnauthorized))
 	}
 	var in domainusers.CreateUserInput
 	if err := httpx.DecodeJSON(r, &in); err != nil {
-		return httpx.Error(r, err)
+		return httpx.Error(r, domain.BeforeMutation(err))
 	}
 	networkID := httpx.PathParam(r, "networkId")
 	user, err := services.From(r).Users.CreateUser(r, &principal.Subject, networkID, in, httpx.ClientIP(r))
@@ -112,11 +112,11 @@ func DevicesIndex(r *web.Request) *web.Response {
 func DevicesCreate(r *web.Request) *web.Response {
 	principal := httpx.Principal(r)
 	if principal == nil {
-		return httpx.Error(r, domain.ErrUnauthorized)
+		return httpx.Error(r, domain.BeforeMutation(domain.ErrUnauthorized))
 	}
 	var in domainusers.CreateDeviceInput
 	if err := httpx.DecodeJSON(r, &in); err != nil {
-		return httpx.Error(r, err)
+		return httpx.Error(r, domain.BeforeMutation(err))
 	}
 	networkID := httpx.PathParam(r, "networkId")
 	userID := httpx.PathParam(r, "userId")

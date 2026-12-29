@@ -75,4 +75,11 @@ const (
 	SeatStateCooldown = "cooldown"
 	SeatStateReleased = "released"
 	SeatStateDraining = "draining"
+
+	SeatReservationActionIssue  = "issue"
+	SeatReservationActionRevoke = "revoke"
+
+	SeatReservationStateLegacy    = "legacy"
+	SeatReservationStatePending   = "pending"
+	SeatReservationStateAmbiguous = "ambiguous"
 )

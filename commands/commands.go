@@ -9,4 +9,5 @@ var All = []laravel.Command{
 	&CreateOperator{},
 	&DisableOperator{},
 	&ImportSigner{},
+	&RecoverSigner{},
 }

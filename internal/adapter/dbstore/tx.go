@@ -2,6 +2,7 @@ package dbstore
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 
 	"go.laravel.com/db"
@@ -29,4 +30,18 @@ func mapDBError(err error) error {
 		return domain.ErrConflict
 	}
 	return err
+}
+
+func requireOneRow(result sql.Result, err error) error {
+	if err != nil {
+		return mapDBError(err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return domain.ErrConflict
+	}
+	return nil
 }

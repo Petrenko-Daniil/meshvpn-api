@@ -26,13 +26,14 @@ import (
 
 // Services holds the application's wired domain services and adapters.
 type Services struct {
-	Policy   *authz.Policy
-	Auth     *domainauth.Service
-	Fleet    *fleet.Service
-	Seats    *seats.Service
-	Users    *users.Service
-	Signers  *signerresolver.Resolver
-	Realtime realtime.Publisher
+	Policy      *authz.Policy
+	Auth        *domainauth.Service
+	Fleet       *fleet.Service
+	Seats       *seats.Service
+	Users       *users.Service
+	Signers     *signerresolver.Resolver
+	Realtime    realtime.Publisher
+	Idempotency httpx.IdempotencyStore
 }
 
 // New constructs Services from the environment and application container.
@@ -67,6 +68,7 @@ func New(env *config.Env, app *laravel.App) Services {
 
 	signerResolver := signerresolver.New(env.String(signerresolver.EnvMasterKey, ""), dbstore.SignerStore{}, clk)
 	seatsSvc := seats.NewService(dbstore.SeatsStore{}, authStore, signerResolver.Resolve, policy, clk)
+	seatsSvc.SetNetworkLister(dbstore.SeatsStore{}.ListReservationNetworks)
 	usersSvc := users.NewService(dbstore.UsersStore{}, authStore, signerResolver.ResolveUsers, policy, clk, nil)
 	usersSvc.SetNetworkLister(dbstore.SignerStore{}.ListNetworkIDs)
 
@@ -113,13 +115,14 @@ func New(env *config.Env, app *laravel.App) Services {
 	})
 
 	return Services{
-		Policy:   policy,
-		Auth:     authSvc,
-		Fleet:    fleetSvc,
-		Seats:    seatsSvc,
-		Users:    usersSvc,
-		Signers:  signerResolver,
-		Realtime: publisher,
+		Policy:      policy,
+		Auth:        authSvc,
+		Fleet:       fleetSvc,
+		Seats:       seatsSvc,
+		Users:       usersSvc,
+		Signers:     signerResolver,
+		Realtime:    publisher,
+		Idempotency: dbstore.IdempotencyStore{},
 	}
 }
 

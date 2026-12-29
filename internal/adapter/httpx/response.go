@@ -101,7 +101,17 @@ func decodeStrictJSON(raw []byte, dst any) error {
 // Error translates domain errors into ApiError JSON responses with stable HTTP
 // status codes and headers. Unexpected errors are delegated to web.Fail so
 // Laravel logs and hides internal details outside debug mode.
-func Error(_ *web.Request, err error) *web.Response {
+func Error(r *web.Request, err error) *web.Response {
+	res := errorResponse(err)
+	if r != nil && domain.IsBeforeMutation(err) {
+		if marker, ok := r.Value(releaseMarkerKey{}).(*releaseMarker); ok {
+			marker.response = res
+		}
+	}
+	return res
+}
+
+func errorResponse(err error) *web.Response {
 	if err == nil {
 		return NoContent()
 	}

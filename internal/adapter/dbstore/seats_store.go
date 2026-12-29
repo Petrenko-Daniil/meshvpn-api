@@ -229,6 +229,7 @@ func (s SeatsStore) ReserveSeat(ctx context.Context, networkID, resourceID strin
 	}
 	seatIdxDB := int64(in.SeatIdx)
 	var out seats.SeatReservation
+	callbackDone := false
 	err := db.Transaction(ctx, func(txCtx context.Context) error {
 		res, err := getResourceForUpdate(txCtx, networkID, resourceID)
 		if err != nil {
@@ -277,35 +278,44 @@ func (s SeatsStore) ReserveSeat(ctx context.Context, networkID, resourceID strin
 
 		seatID := in.SeatID(epoch)
 		now := time.UnixMilli(in.ReservedAt).UTC()
-		if _, err := db.Table("seat_lease_reservations").InsertGetID(txCtx, db.Values{
+		id, err := db.Table("seat_lease_reservations").InsertGetID(txCtx, db.Values{
 			"network_id":  networkID,
 			"resource_id": resourceID,
 			"seat_idx":    seatIdxDB,
 			"lease_epoch": int64(epoch),
 			"seat_id":     seatID,
+			"action":      seats.SeatReservationActionIssue,
+			"state":       seats.SeatReservationStatePending,
 			"created_at":  now,
 			"updated_at":  now,
-		}); err != nil {
+		})
+		if err != nil {
 			return mapDBError(err)
 		}
 
 		out = seats.SeatReservation{
-			SeatID:     seatID,
-			Resource:   res,
-			SeatIdx:    in.SeatIdx,
-			LeaseEpoch: epoch,
-			ReservedAt: in.ReservedAt,
+			ReservationID: id,
+			SeatID:        seatID,
+			Resource:      res,
+			SeatIdx:       in.SeatIdx,
+			LeaseEpoch:    epoch,
+			ReservedAt:    in.ReservedAt,
 		}
+		callbackDone = true
 		return nil
 	})
 	if err != nil {
+		// If the callback never completed, no COMMIT was attempted.
+		if !callbackDone {
+			return seats.SeatReservation{}, domain.BeforeMutation(err)
+		}
 		return seats.SeatReservation{}, err
 	}
 	return out, nil
 }
 
 // CommitSeatReservation removes the reservation row and persists seat atomically.
-func (s SeatsStore) CommitSeatReservation(ctx context.Context, networkID string, seat seats.SeatLease) error {
+func (s SeatsStore) CommitSeatReservation(ctx context.Context, networkID string, seat seats.SeatLease, reservationID int64) error {
 	if seat.SeatIdx > math.MaxInt64 || seat.LeaseEpoch > math.MaxInt64 {
 		return &domain.ValidationError{Field: "seat", Message: "seat index or lease epoch exceeds int64 range"}
 	}
@@ -319,25 +329,19 @@ func (s SeatsStore) CommitSeatReservation(ctx context.Context, networkID string,
 			return err
 		}
 		res, err := db.Exec(txCtx,
-			"delete from seat_lease_reservations where network_id = ? and resource_id = ? and seat_id = ? and seat_idx = ? and lease_epoch = ?",
-			networkID, seat.ResourceID, seat.ID, seatIdxDB, leaseEpochDB,
+			"delete from seat_lease_reservations where network_id = ? and resource_id = ? and seat_id = ? and seat_idx = ? and lease_epoch = ? and id = ? and action = ?",
+			networkID, seat.ResourceID, seat.ID, seatIdxDB, leaseEpochDB, reservationID, seats.SeatReservationActionIssue,
 		)
-		if err != nil {
-			return mapDBError(err)
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
+		if err := requireOneRow(res, err); err != nil {
 			return err
-		}
-		if n != 1 {
-			return domain.ErrConflict
 		}
 		return s.SaveSeat(txCtx, networkID, seat)
 	})
 }
 
 // ReserveSeatRevoke atomically creates a reservation row for revoking seatID.
-func (s SeatsStore) ReserveSeatRevoke(ctx context.Context, networkID, resourceID, seatID string, reservedAt int64) (seats.SeatLease, error) {
+func (s SeatsStore) ReserveSeatRevoke(ctx context.Context, networkID, resourceID, seatID string, reservedAt int64) (seats.SeatLease, int64, error) {
+	var reservationID int64
 	var out seats.SeatLease
 	err := db.Transaction(ctx, func(txCtx context.Context) error {
 		if _, err := getResourceForUpdate(txCtx, networkID, resourceID); err != nil {
@@ -359,57 +363,146 @@ func (s SeatsStore) ReserveSeatRevoke(ctx context.Context, networkID, resourceID
 			return &domain.ValidationError{Field: "seat", Message: "seat index or lease epoch exceeds int64 range"}
 		}
 		now := time.UnixMilli(reservedAt).UTC()
-		if _, err := db.Table("seat_lease_reservations").InsertGetID(txCtx, db.Values{
+		id, err := db.Table("seat_lease_reservations").InsertGetID(txCtx, db.Values{
 			"network_id":  networkID,
 			"resource_id": resourceID,
 			"seat_idx":    int64(seat.SeatIdx),
 			"lease_epoch": int64(resvEpoch),
 			"seat_id":     seat.ID,
+			"action":      seats.SeatReservationActionRevoke,
+			"state":       seats.SeatReservationStatePending,
 			"created_at":  now,
 			"updated_at":  now,
-		}); err != nil {
+		})
+		if err != nil {
 			return mapDBError(err)
 		}
 		out = seat
+		reservationID = id
 		return nil
 	})
 	if err != nil {
-		return seats.SeatLease{}, err
+		return seats.SeatLease{}, 0, err
 	}
-	return out, nil
+	return out, reservationID, nil
 }
 
 // CommitSeatRevoke deletes the revoke reservation and marks seatID released atomically.
-func (s SeatsStore) CommitSeatRevoke(ctx context.Context, networkID, resourceID, seatID string, updatedAt int64) error {
+func (s SeatsStore) CommitSeatRevoke(ctx context.Context, networkID, resourceID, seatID string, updatedAt, reservationID int64) error {
 	return db.Transaction(ctx, func(txCtx context.Context) error {
 		if _, err := getResourceForUpdate(txCtx, networkID, resourceID); err != nil {
 			return err
 		}
 		res, err := db.Exec(txCtx,
-			"delete from seat_lease_reservations where network_id = ? and resource_id = ? and seat_id = ?",
-			networkID, resourceID, seatID,
+			"delete from seat_lease_reservations where network_id = ? and resource_id = ? and seat_id = ? and id = ? and action = ?",
+			networkID, resourceID, seatID, reservationID, seats.SeatReservationActionRevoke,
 		)
-		if err != nil {
-			return mapDBError(err)
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
+		if err := requireOneRow(res, err); err != nil {
 			return err
-		}
-		if n != 1 {
-			return domain.ErrConflict
 		}
 		return s.MarkSeatReleased(txCtx, networkID, resourceID, seatID, updatedAt)
 	})
 }
 
-// ReleaseSeatReservation deletes a pending seat reservation row.
-func (SeatsStore) ReleaseSeatReservation(ctx context.Context, networkID, resourceID, seatID string) error {
-	_, err := db.Exec(ctx,
-		"delete from seat_lease_reservations where network_id = ? and resource_id = ? and seat_id = ?",
-		networkID, resourceID, seatID,
+// MarkSeatReservationAmbiguous records the submitted op metadata on a pending
+// seat reservation so it can be safely reconciled later without releasing it.
+func (SeatsStore) MarkSeatReservationAmbiguous(ctx context.Context, networkID, resourceID, seatID string, pending seats.PendingSeatReservation) error {
+	if pending.PendingUpdatedAtMs < 0 {
+		return &domain.ValidationError{Field: "reservation", Message: "reservation metadata out of range"}
+	}
+	now := time.Now().UTC()
+	if pending.PendingUpdatedAtMs > 0 {
+		now = time.UnixMilli(pending.PendingUpdatedAtMs).UTC()
+	}
+	result, err := db.Exec(ctx, `
+		update seat_lease_reservations
+		set state = ?,
+		    pending_op_hash = ?,
+		    pending_updated_at_ms = ?,
+		    pending_state_json = ?,
+		    updated_at = ?
+		where network_id = ? and resource_id = ? and seat_id = ? and state = ? and id = ? and action = ?
+	`,
+		seats.SeatReservationStateAmbiguous,
+		pending.PendingOpHash,
+		pending.PendingUpdatedAtMs,
+		pending.PendingStateJSON,
+		now,
+		networkID,
+		resourceID,
+		seatID,
+		seats.SeatReservationStatePending, pending.ReservationID, pending.Action,
 	)
-	return mapDBError(err)
+	return requireOneRow(result, err)
+}
+
+type seatReservationRow struct {
+	ReservationID      int64     `db:"id"`
+	CreatedAt          time.Time `db:"created_at"`
+	ResourceID         string    `db:"resource_id"`
+	SeatID             string    `db:"seat_id"`
+	SeatIdx            int64     `db:"seat_idx"`
+	LeaseEpoch         int64     `db:"lease_epoch"`
+	Action             string    `db:"action"`
+	State              string    `db:"state"`
+	PendingOpHash      string    `db:"pending_op_hash"`
+	PendingUpdatedAtMs int64     `db:"pending_updated_at_ms"`
+	PendingStateJSON   string    `db:"pending_state_json"`
+}
+
+// ListReservationNetworks includes orphaned rows even when no signer is configured.
+func (SeatsStore) ListReservationNetworks(ctx context.Context) ([]string, error) {
+	type row struct {
+		NetworkID string `db:"network_id"`
+	}
+	rows, err := db.Select[row](ctx, "select distinct network_id from seat_lease_reservations order by network_id")
+	if err != nil {
+		return nil, mapDBError(err)
+	}
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.NetworkID)
+	}
+	return out, nil
+}
+
+// ListSeatReservations includes pending and legacy rows for operator visibility.
+func (SeatsStore) ListSeatReservations(ctx context.Context, networkID string) ([]seats.PendingSeatReservation, error) {
+	rows, err := db.Select[seatReservationRow](ctx, `
+		select id, created_at, resource_id, seat_id, seat_idx, lease_epoch, action, state, pending_op_hash,
+		       pending_updated_at_ms, pending_state_json
+		from seat_lease_reservations
+		where network_id = ?
+		order by id asc
+	`, networkID)
+	if err != nil {
+		return nil, mapDBError(err)
+	}
+	out := make([]seats.PendingSeatReservation, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, seats.PendingSeatReservation{
+			ReservationID:      r.ReservationID,
+			CreatedAt:          r.CreatedAt,
+			ResourceID:         r.ResourceID,
+			SeatID:             r.SeatID,
+			SeatIdx:            uint64(max(r.SeatIdx, 0)),
+			LeaseEpoch:         uint64(max(r.LeaseEpoch, 0)),
+			Action:             r.Action,
+			State:              r.State,
+			PendingOpHash:      r.PendingOpHash,
+			PendingUpdatedAtMs: r.PendingUpdatedAtMs,
+			PendingStateJSON:   r.PendingStateJSON,
+		})
+	}
+	return out, nil
+}
+
+// ReleaseSeatReservation deletes a pending seat reservation row.
+func (SeatsStore) ReleaseSeatReservation(ctx context.Context, networkID, resourceID, seatID string, reservationID int64) error {
+	return requireOneRow(db.Exec(ctx,
+		"delete from seat_lease_reservations where network_id = ? and resource_id = ? and seat_id = ? and id = ? and state = ?",
+		networkID, resourceID, seatID, reservationID, seats.SeatReservationStatePending,
+	))
 }
 
 // SaveSeat inserts a committed seat lease row.

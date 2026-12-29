@@ -88,6 +88,70 @@ printf '%s\n' "$DELEGATED_KEY_SEED_HEX" | go run . signer:import \
 before sealing it with AES-256-GCM (bound to `network_id` and `key_id`) and
 storing it in `network_signers`.
 
+## Seat reservations and POST retries
+
+The server checks outstanding seat reservations every 15 seconds. The tick
+reports retained rows by numeric reservation ID. Inspect only the operational
+fields when investigating a report.
+
+```sql
+SELECT id, action, state, created_at, updated_at
+FROM seat_lease_reservations
+ORDER BY id
+```
+
+- `pending` may be a live request. After one minute the tick reports missing
+  metadata, including interruptions before the submit result was saved.
+- `legacy` marks rows created before migration 18. Their action is unknown.
+- `ambiguous` holds a signed operation hash. The service can resend matching
+  pending bytes and checks the evaluated oplog before committing locally.
+  A revoke must hide the original issuance in the verified state.
+
+### Recover a stuck signer
+
+A single peer rejection cannot rule out delivery to another peer. Inspect the
+local pending operation without changing state or contacting any peer.
+
+```sh
+go run . signer:recover --network "$NETWORK_ID"
+```
+
+Check the displayed operation ID, author, sequence and entity against the
+authorities. Prefer normal retries of identical bytes. If delivery cannot
+resume, pause writers and reconciliation on all API instances, check that
+the next incarnation is unused for this key, and repeat inspection. To stop
+retries permanently, supply the full displayed hash and your active network
+owner handle. Console access is privileged. The handle attributes the audit
+entry and does not authenticate the shell user.
+
+```sh
+go run . signer:recover --network "$NETWORK_ID" --retire \
+  --expect-op "$OP_HASH" --operator "$OPERATOR_HANDLE"
+```
+
+The command checks the pending bytes, signer cursor and matching seat
+reservation, then atomically logs `signer.incarnation_retired` and starts
+the next incarnation at sequence zero. Resume writers after success. The
+first write checks the authority cursor as usual. If the key is expired,
+rotate it with `signer:import --rotate` before resuming.
+
+The old operation can still take effect. Retirement discards the local retry
+bytes and preserves reservations and unresolved HTTP claims. The affected
+seat stays blocked unless reconciliation verifies the original outcome.
+Never free it based on age, missing peer responses or an empty signer slot.
+
+### Retrying a POST
+
+User, device and seat creation support `Idempotency-Key`. A completed reply
+can be replayed for 24 hours from the claim. Validation errors and confirmed
+pre-submit failures release the key after any reservation is released. An
+interruption or uncertain outcome leaves an unresolved claim. Reuse then
+returns HTTP 409 even after 24 hours. Verify the original effect before
+submitting a fresh key. An `Idempotency-Status: unresolved` response means
+claim cleanup or replay persistence failed. Preserve any returned entity ID.
+Only use this middleware on endpoints whose response bodies can safely be
+stored in the database.
+
 ## Fleet monitoring
 
 The fleet service polls configured network authorities via `GET /v1/health` over

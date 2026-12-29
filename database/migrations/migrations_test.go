@@ -390,6 +390,14 @@ func TestMigrationsFromScratchAndRerun(t *testing.T) {
 	}
 
 	dbCtx := conn.Context(ctx)
+	if ok, err := schema.HasUnique(dbCtx, "idempotency_keys", "actor_operator_id", "method", "path", "idempotency_key"); err != nil || !ok {
+		t.Fatalf("missing idempotency uniqueness: %v", err)
+	}
+	if conn.Dialect() == db.Postgres {
+		if ok, err := schema.HasUnique(dbCtx, "idempotency_keys", "idempotency_actor_request_unique"); err != nil || !ok {
+			t.Fatalf("unexpected idempotency constraint name: %v", err)
+		}
+	}
 	for _, tbl := range []string{
 		"operators",
 		"networks",

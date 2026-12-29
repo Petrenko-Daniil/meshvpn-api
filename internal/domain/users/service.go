@@ -327,29 +327,35 @@ func (s *Service) GetUser(ctx context.Context, sub *authz.Subject, networkID, us
 // op took effect, and records an audit row.
 func (s *Service) CreateUser(ctx context.Context, sub *authz.Subject, networkID string, in CreateUserInput, remoteIP string) (User, error) {
 	if err := s.policy.AuthorizeNetwork(sub, networkID, authz.PermUsersCreate); err != nil {
-		return User{}, err
+		return User{}, domain.BeforeMutation(err)
 	}
 	displayName, statusStr, statusCode, groupBytes, _, tags, err := validateCreateUserInput(in)
 	if err != nil {
-		return User{}, err
+		return User{}, domain.BeforeMutation(err)
 	}
 	submitter, err := s.resolveSubmitter(ctx, networkID)
 	if err != nil {
-		return User{}, err
+		return User{}, domain.BeforeMutation(err)
 	}
 	kd := submitter.KeyDef()
-	if !kd.HasScope(usersWriteScope) && !kd.HasScope(usersCreateScope) {
-		return User{}, fmt.Errorf("%w: %w", domain.ErrUnavailable, signing.ErrMissingScope)
+	hasWrite := kd.HasScope(usersWriteScope)
+	if !hasWrite && !kd.HasScope(usersCreateScope) {
+		return User{}, domain.BeforeMutation(fmt.Errorf("%w: %w", domain.ErrUnavailable, signing.ErrMissingScope))
+	}
+	if !hasWrite {
+		if err := rejectCreateOnlyUserFields(in.Groups != nil, in.Tags != nil); err != nil {
+			return User{}, domain.BeforeMutation(err)
+		}
 	}
 
 	preProj, err := s.projectForPrep(ctx, networkID, submitter)
 	if err != nil {
-		return User{}, err
+		return User{}, domain.BeforeMutation(err)
 	}
 
 	nonce := make([]byte, idNonceLen)
 	if _, err := io.ReadFull(s.rng, nonce); err != nil {
-		return User{}, err
+		return User{}, domain.BeforeMutation(err)
 	}
 	kid := submitter.KeyID()
 	userIDBytes := oplog.CreatorID(oplog.LabelUserID, kid[:], nonce)
@@ -367,11 +373,11 @@ func (s *Service) CreateUser(ctx context.Context, sub *authz.Subject, networkID 
 		IDNonce:     nonce,
 		Time:        opTime,
 	}
-	if len(groupBytes) > 0 {
+	if hasWrite && len(groupBytes) > 0 {
 		put.SetGroups = true
 		put.Groups = groupBytes
 	}
-	if len(tags) > 0 {
+	if hasWrite && len(tags) > 0 {
 		put.SetTags = true
 		put.Tags = tags
 	}
@@ -382,7 +388,11 @@ func (s *Service) CreateUser(ctx context.Context, sub *authz.Subject, networkID 
 			"user_id": userIDHex,
 			"status":  statusStr,
 		})
-		return User{}, mapSubmitError(err)
+		failure := mapSubmitError(err)
+		if controlplane.FailedBeforeSubmit(resp, opHash, err) {
+			return User{}, domain.BeforeMutation(failure)
+		}
+		return User{}, failure
 	}
 	if resp == nil {
 		return User{}, fmt.Errorf("%w: empty submit response", domain.ErrUnavailable)
@@ -457,6 +467,9 @@ func (s *Service) UpdateUser(ctx context.Context, sub *authz.Subject, networkID,
 	var creatorKeyBytes, nonceBytes []byte
 	var deps []oplog.Hash
 	if !hasWrite {
+		if err := rejectCreateOnlyUserFields(parsed.setGroups, parsed.setTags); err != nil {
+			return User{}, domain.BeforeMutation(err)
+		}
 		creatorKeyBytes, nonceBytes, deps, err = resolveCreateScopedUserMeta(existing, kid, kidHex)
 		if err != nil {
 			return User{}, err
@@ -658,23 +671,23 @@ func (s *Service) ListDevices(ctx context.Context, sub *authz.Subject, networkID
 // authoritative oplog, verifies the op took effect, and records an audit entry.
 func (s *Service) CreateDevice(ctx context.Context, sub *authz.Subject, networkID, userID string, in CreateDeviceInput, remoteIP string) (Device, error) {
 	if err := s.policy.AuthorizeNetwork(sub, networkID, authz.PermDevicesCreate); err != nil {
-		return Device{}, err
+		return Device{}, domain.BeforeMutation(err)
 	}
 	userIDBytes, err := decodeLowerHex(userID, 1, maxEntityIDLen, "userId")
 	if err != nil {
-		return Device{}, err
+		return Device{}, domain.BeforeMutation(err)
 	}
 	kindCode, label, boxKeyBytes, _, err := validateCreateDeviceInput(in)
 	if err != nil {
-		return Device{}, err
+		return Device{}, domain.BeforeMutation(err)
 	}
 
 	submitter, existingUser, preProj, err := s.syncAndGetUser(ctx, networkID, userID)
 	if err != nil {
-		return Device{}, err
+		return Device{}, domain.BeforeMutation(err)
 	}
 	if existingUser.Revoked {
-		return Device{}, domain.ErrConflict
+		return Device{}, domain.BeforeMutation(domain.ErrConflict)
 	}
 
 	kd := submitter.KeyDef()
@@ -684,7 +697,7 @@ func (s *Service) CreateDevice(ctx context.Context, sub *authz.Subject, networkI
 	hasWrite := kd.HasScope(usersWriteScope)
 	hasCreate := kd.HasScope(usersCreateScope)
 	if !hasWrite && !hasCreate {
-		return Device{}, fmt.Errorf("%w: %w", domain.ErrUnavailable, signing.ErrMissingScope)
+		return Device{}, domain.BeforeMutation(fmt.Errorf("%w: %w", domain.ErrUnavailable, signing.ErrMissingScope))
 	}
 
 	var deps []oplog.Hash
@@ -697,13 +710,13 @@ func (s *Service) CreateDevice(ctx context.Context, sub *authz.Subject, networkI
 		// Under users:create (ADR-0041 addendum), Device Put MUST depend on a
 		// User creation Put signed by this exact key.
 		if existingUser.CreatorKey != kidHex || len(deps) == 0 {
-			return Device{}, fmt.Errorf("%w: %w: users:create key cannot add device to user created by another key", domain.ErrUnavailable, signing.ErrMissingScope)
+			return Device{}, domain.BeforeMutation(fmt.Errorf("%w: %w: users:create key cannot add device to user created by another key", domain.ErrUnavailable, signing.ErrMissingScope))
 		}
 	}
 
 	nonce := make([]byte, idNonceLen)
 	if _, err := io.ReadFull(s.rng, nonce); err != nil {
-		return Device{}, err
+		return Device{}, domain.BeforeMutation(err)
 	}
 	deviceIDBytes := oplog.CreatorID(oplog.LabelDeviceID, kid[:], nonce)
 	deviceIDHex := hex.EncodeToString(deviceIDBytes)
@@ -711,6 +724,9 @@ func (s *Service) CreateDevice(ctx context.Context, sub *authz.Subject, networkI
 	now := s.clock.NowUTC(ctx)
 	resv, err := s.store.ReserveDeviceSlot(ctx, networkID, userID, deviceIDHex, now.UnixMilli())
 	if err != nil {
+		if errors.Is(err, domain.ErrConflict) || errors.Is(err, domain.ErrNotFound) || errors.Is(err, domain.ErrInvalidInput) {
+			return Device{}, domain.BeforeMutation(err)
+		}
 		return Device{}, err
 	}
 
@@ -735,8 +751,13 @@ func (s *Service) CreateDevice(ctx context.Context, sub *authz.Subject, networkI
 
 	resp, opHash, err := submitter.SubmitDevicePut(ctx, put)
 	if err != nil {
-		if shouldReleaseSlotReservation(opHash) {
-			_ = s.store.ReleaseDeviceSlotReservation(context.WithoutCancel(ctx), networkID, deviceIDHex)
+		failure := mapSubmitError(err)
+		if controlplane.FailedBeforeSubmit(resp, opHash, err) {
+			if releaseErr := s.store.ReleaseDeviceSlotReservation(context.WithoutCancel(ctx), networkID, deviceIDHex); releaseErr != nil {
+				failure = errors.Join(failure, releaseErr)
+			} else {
+				failure = domain.BeforeMutation(failure)
+			}
 		}
 		_ = s.appendAudit(ctx, sub, networkID, "device.created", audit.OutcomeFailure, "device", deviceIDHex, remoteIP, map[string]any{
 			"user_id":   userID,
@@ -745,7 +766,7 @@ func (s *Service) CreateDevice(ctx context.Context, sub *authz.Subject, networkI
 			"slot":      slot,
 			"manual":    in.Manual,
 		})
-		return Device{}, mapSubmitError(err)
+		return Device{}, failure
 	}
 	if resp == nil {
 		return Device{}, fmt.Errorf("%w: empty submit response", domain.ErrUnavailable)
@@ -1138,6 +1159,16 @@ func (s *Service) appendAudit(
 	})
 }
 
+func rejectCreateOnlyUserFields(hasGroups, hasTags bool) error {
+	if hasGroups {
+		return &domain.ValidationError{Field: "groups", Message: "setting user groups requires the users:write scope"}
+	}
+	if hasTags {
+		return &domain.ValidationError{Field: "tags", Message: "setting user tags requires the users:write scope"}
+	}
+	return nil
+}
+
 func validateCreateUserInput(in CreateUserInput) (displayName, statusStr string, statusCode uint64, groupBytes [][]byte, groupHexes, tags []string, err error) {
 	displayName = strings.TrimSpace(in.DisplayName)
 	if len(displayName) == 0 || len(displayName) > maxNameBytes {
@@ -1358,12 +1389,6 @@ func decodeLowerHex(s string, minBytes, maxBytes int, field string) ([]byte, err
 		return nil, &domain.ValidationError{Field: field, Message: fmt.Sprintf("%s has invalid byte length", field)}
 	}
 	return b, nil
-}
-
-// shouldReleaseSlotReservation: a zero hash means our op was never reserved for
-// delivery, even when the error is about another instance's ambiguous op.
-func shouldReleaseSlotReservation(opHash oplog.Hash) bool {
-	return opHash == (oplog.Hash{})
 }
 
 func mapSubmitError(err error) error {
