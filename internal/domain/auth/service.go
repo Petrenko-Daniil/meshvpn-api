@@ -988,23 +988,26 @@ func (s *Service) ListOperatorSessions(ctx context.Context, principal *Principal
 		if len(allowedNets) == 0 {
 			return nil, domain.ErrNotFound
 		}
-		targetGrants, err := s.store.ListOperatorNetworkGrants(ctx, targetOperatorID)
+		sort.Strings(allowedNets)
+		sessions, err = s.store.ListActiveOperatorSessionsForNetworks(ctx, targetOperatorID, allowedNets, now, limit)
 		if err != nil {
 			return nil, err
 		}
-		sharedNets := make([]string, 0, len(allowedNets))
-		for _, netID := range allowedNets {
-			if _, ok := targetGrants[netID]; ok {
-				sharedNets = append(sharedNets, netID)
+		if len(sessions) == 0 {
+			targetGrants, err := s.store.ListOperatorNetworkGrants(ctx, targetOperatorID)
+			if err != nil {
+				return nil, err
 			}
-		}
-		if len(sharedNets) == 0 {
-			return nil, domain.ErrNotFound
-		}
-		sort.Strings(sharedNets)
-		sessions, err = s.store.ListActiveOperatorSessionsForNetworks(ctx, targetOperatorID, sharedNets, now, limit)
-		if err != nil {
-			return nil, err
+			shared := false
+			for _, netID := range allowedNets {
+				if _, ok := targetGrants[netID]; ok {
+					shared = true
+					break
+				}
+			}
+			if !shared {
+				return nil, domain.ErrNotFound
+			}
 		}
 	} else {
 		sessions, err = s.store.ListActiveOperatorSessions(ctx, target, now, limit)

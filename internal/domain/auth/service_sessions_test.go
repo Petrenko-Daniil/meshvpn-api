@@ -265,4 +265,25 @@ func TestListForeignSessionsEnforcesNetworkIsolation(t *testing.T) {
 	if len(items) != 1 || items[0].NetworkID != "net-eu-01" {
 		t.Fatalf("expected only net-eu-01 session, got %+v", items)
 	}
+
+	// If opB's grant on net-eu-01 is deleted without revoking its session,
+	// opA still sees that dangling net-eu-01 session (matching DELETE /sessions/{id})
+	// while still never seeing opB's net-us-02 session.
+	delete(f.store.grants[f.opB], "net-eu-01")
+	itemsAfterGrantRemoval, err := f.svc.ListOperatorSessions(ctx, f.principal(t, f.tokA1), f.opB, auth.DefaultSessionListLimit)
+	if err != nil {
+		t.Fatalf("listing after target grant removal: %v", err)
+	}
+	if len(itemsAfterGrantRemoval) != 1 || itemsAfterGrantRemoval[0].NetworkID != "net-eu-01" {
+		t.Fatalf("expected dangling net-eu-01 session after grant removal, got %+v", itemsAfterGrantRemoval)
+	}
+
+	// Once that dangling session is revoked, opB has neither grants nor active
+	// sessions on net-eu-01, so opA receives ErrNotFound again.
+	if err := f.svc.RevokeOperatorSession(ctx, f.principal(t, f.tokA1), itemsAfterGrantRemoval[0].ID, "192.0.2.10"); err != nil {
+		t.Fatalf("revoke dangling session: %v", err)
+	}
+	if _, err := f.svc.ListOperatorSessions(ctx, f.principal(t, f.tokA1), f.opB, auth.DefaultSessionListLimit); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("listing after dangling session revoked: got %v, want ErrNotFound", err)
+	}
 }
