@@ -670,6 +670,7 @@ func TestUsersOplogProjectionTickMeshctlAndEmergencyRevokeEndToEnd(t *testing.T)
 		UserID:      cliUserID,
 		DisplayName: &cliName,
 		Status:      controlplane.UserStatusActive,
+		CredGen:     new(uint64), // meshctl always writes it
 		Time:        hlc.New(h.nowMs+1000, 0).Uint64(),
 	})
 	if err != nil {
