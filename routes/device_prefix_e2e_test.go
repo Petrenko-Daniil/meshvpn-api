@@ -250,3 +250,52 @@ func TestSecretPrefixDisablesDebugEndpointsOutsideIt(t *testing.T) {
 		t.Fatalf("debug endpoint visible outside the prefix: %d %q", res.Status, res.Body)
 	}
 }
+
+func TestLoginStolenDeviceCookieCannotEnumerateHandleAfterIPLimit(t *testing.T) {
+	client := newDeviceClient(t, map[string]string{
+		"LOGIN_RATE_LIMIT_IP_PER_MINUTE": "3",
+	})
+	first := client.NewBrowser().WithIP("192.0.2.40").
+		PostJSON("/api/v1/auth/login", loginBody(devPassword)).AssertStatus(http.StatusOK)
+	c := setCookie(first.Header, authhandler.DeviceCookieName)
+	if c == nil {
+		t.Fatal("expected device cookie on login")
+	}
+
+	// Attacker from 198.51.100.77 exhausts the per-IP limit (3).
+	for i := range 3 {
+		client.NewBrowser().WithIP("198.51.100.77").
+			PostJSON("/api/v1/auth/login", map[string]string{
+				"networkId":  devNetwork,
+				"handle":     fmt.Sprintf("probe-%d", i),
+				"credential": "wrong-password-xx",
+			}).AssertStatus(http.StatusUnauthorized)
+	}
+
+	// With the stolen pref cookie, probing both a wrong handle and the real
+	// cookie owner's handle must return 429 identically (no 401 vs 429 oracle).
+	client.NewBrowser().WithIP("198.51.100.77").WithCookie(c.Name, c.Value).
+		PostJSON("/api/v1/auth/login", map[string]string{
+			"networkId":  devNetwork,
+			"handle":     "not-the-owner",
+			"credential": "wrong-password-xx",
+		}).AssertStatus(http.StatusTooManyRequests)
+
+	client.NewBrowser().WithIP("198.51.100.77").WithCookie(c.Name, c.Value).
+		PostJSON("/api/v1/auth/login", loginBody("wrong-password-xx")).
+		AssertStatus(http.StatusTooManyRequests)
+}
+
+func TestLoginDefaultAccountRateLimitMatchesOpenAPI(t *testing.T) {
+	// Default LOGIN_RATE_LIMIT_ACCOUNT_PER_MINUTE must be 5/min (not 60/min),
+	// matching api/openapi.yaml even across distinct source IPs.
+	client := newDeviceClient(t, nil)
+	for i := range 5 {
+		client.NewBrowser().WithIP(fmt.Sprintf("198.51.100.%d", 10+i)).
+			PostJSON("/api/v1/auth/login", loginBody("wrong-password-xx")).
+			AssertStatus(http.StatusUnauthorized)
+	}
+	client.NewBrowser().WithIP("198.51.100.99").
+		PostJSON("/api/v1/auth/login", loginBody("wrong-password-xx")).
+		AssertStatus(http.StatusTooManyRequests)
+}

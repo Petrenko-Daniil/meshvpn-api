@@ -44,14 +44,18 @@ type PasswordHasher interface {
 
 // LoginRateLimiter enforces independent account and IP rate limits on login.
 type LoginRateLimiter interface {
-	AllowLogin(ctx context.Context, accountKey, ipKey string) error
+	// CheckSource enforces the blocked-address list and per-IP ceiling before
+	// any database lookup (including device-cookie lookup).
+	CheckSource(ctx context.Context, ipKey string) error
+	// AllowAccountLogin enforces the per-(account, source) and per-account
+	// buckets after CheckSource has already passed.
+	AllowAccountLogin(ctx context.Context, accountKey, ipKey string) error
 	ClearAccount(ctx context.Context, accountKey string) error
-	// AllowDeviceLogin is used instead of AllowLogin when the request carries a
-	// valid device cookie of the handle. Blocked addresses still apply, but the
-	// per-IP and shared per-handle buckets do not, so strangers (even behind
-	// the same address) cannot lock the operator out of a known browser; a
-	// strict bucket of its own applies instead.
-	AllowDeviceLogin(ctx context.Context, accountKey, ipKey string) error
+	// AllowDeviceBucket enforces the strict per-account device bucket after
+	// CheckSource has passed and the request presented a valid device cookie of
+	// the handle. Blocked addresses and per-IP ceilings still apply via
+	// CheckSource, while strangers on other addresses cannot exhaust this bucket.
+	AllowDeviceBucket(ctx context.Context, accountKey string) error
 }
 
 // Store persists operators, sessions, grants, and audit log rows.
@@ -350,6 +354,15 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 	now := s.clock.NowUTC(ctx)
 	accountKey := strings.ToLower(handle)
 
+	if s.limiter != nil {
+		// Enforce blocked addresses and per-IP rate ceiling before any database
+		// lookup (including operator_devices) so blocked or rate-limited peers
+		// cannot trigger DB load or probe handles with a stolen pref cookie.
+		if err := s.limiter.CheckSource(ctx, remoteIP); err != nil {
+			return LoginResult{}, err
+		}
+	}
+
 	known, err := s.knownDevice(ctx, handle, in.DeviceToken, now)
 	if err != nil {
 		return LoginResult{}, err
@@ -361,9 +374,9 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 		// sending requests. The limiter itself still enforces the ceiling.
 		var limitErr error
 		if known != nil {
-			limitErr = s.limiter.AllowDeviceLogin(ctx, accountKey, remoteIP)
+			limitErr = s.limiter.AllowDeviceBucket(ctx, accountKey)
 		} else {
-			limitErr = s.limiter.AllowLogin(ctx, accountKey, remoteIP)
+			limitErr = s.limiter.AllowAccountLogin(ctx, accountKey, remoteIP)
 		}
 		if limitErr != nil {
 			return LoginResult{}, limitErr

@@ -22,6 +22,7 @@ func (m *memStore) CreateDevice(_ context.Context, dev *auth.Device) error {
 }
 
 func (m *memStore) FindDeviceByTokenHash(_ context.Context, tokenHash string) (auth.Device, error) {
+	m.deviceLookupCalls++
 	dev, ok := m.devices[tokenHash]
 	if !ok {
 		return auth.Device{}, domain.ErrNotFound
@@ -348,5 +349,46 @@ func TestDisableOperatorSessionsStayRevokedAfterReEnable(t *testing.T) {
 	f.store.operators[op.ID] = op
 	if _, err := f.svc.AuthenticateToken(context.Background(), owner.Token); !errors.Is(err, domain.ErrUnauthorized) {
 		t.Fatalf("re-enabled operator revived an old session: %v", err)
+	}
+}
+
+func TestLoginBlockedOrIPLimitedSkipsDeviceDBLookup(t *testing.T) {
+	f := newDeviceFixture(t)
+	f.limiter.blockedIPs["203.0.113.9"] = true
+	f.limiter.maxIP = 2
+
+	f.store.deviceLookupCalls = 0
+	f.store.operatorLookupCalls = 0
+
+	// Blocked IP sending arbitrary device cookie must fail before any DB lookup.
+	var rl *domain.RateLimitedError
+	if _, err := f.svc.Login(context.Background(), auth.LoginInput{
+		NetworkID: "net-eu-01", Handle: "owner", Credential: "guess-guess-guess",
+		RemoteIP: "203.0.113.9", DeviceToken: "arbitrary-random-cookie-value",
+	}); !errors.As(err, &rl) {
+		t.Fatalf("blocked IP: got %v, want RateLimitedError", err)
+	}
+	if f.store.deviceLookupCalls != 0 || f.store.operatorLookupCalls != 0 {
+		t.Fatalf("blocked IP performed DB lookups: device=%d operator=%d", f.store.deviceLookupCalls, f.store.operatorLookupCalls)
+	}
+
+	// Exhaust per-IP limit (2) from 198.51.100.20, then send arbitrary cookie.
+	for i := range 2 {
+		_, _ = f.svc.Login(context.Background(), auth.LoginInput{
+			NetworkID: "net-eu-01", Handle: "other", Credential: "wrong-password-xx",
+			RemoteIP: "198.51.100.20",
+		})
+		_ = i
+	}
+	f.store.deviceLookupCalls = 0
+	f.store.operatorLookupCalls = 0
+	if _, err := f.svc.Login(context.Background(), auth.LoginInput{
+		NetworkID: "net-eu-01", Handle: "owner", Credential: "correct-horse-battery",
+		RemoteIP: "198.51.100.20", DeviceToken: "arbitrary-random-cookie-value",
+	}); !errors.As(err, &rl) {
+		t.Fatalf("IP-limited caller: got %v, want RateLimitedError", err)
+	}
+	if f.store.deviceLookupCalls != 0 || f.store.operatorLookupCalls != 0 {
+		t.Fatalf("IP-limited caller performed DB lookups: device=%d operator=%d", f.store.deviceLookupCalls, f.store.operatorLookupCalls)
 	}
 }

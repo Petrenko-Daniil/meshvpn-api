@@ -92,10 +92,11 @@ func (l *LoginLimiter) checkBlocked(ipKey string) error {
 	return nil
 }
 
-// checkSource rejects blocked addresses and enforces the per-IP limit. It runs
-// first so a single exhausted IP cannot probe or lock out arbitrary operator
-// accounts without consuming its own quota.
-func (l *LoginLimiter) checkSource(ctx context.Context, ipKey string) error {
+// CheckSource rejects blocked addresses and enforces the per-IP limit. It runs
+// first (before any database lookup) so a blocked or exhausted IP cannot query
+// operator_devices, probe handles with a stolen device cookie, or lock out
+// arbitrary operator accounts.
+func (l *LoginLimiter) CheckSource(ctx context.Context, ipKey string) error {
 	if err := l.checkBlocked(ipKey); err != nil {
 		return err
 	}
@@ -114,16 +115,9 @@ func (l *LoginLimiter) checkSource(ctx context.Context, ipKey string) error {
 	return nil
 }
 
-// AllowDeviceLogin is the limit for a login that presents a valid device
-// cookie of the handle. Blocked addresses still apply, but the per-IP and
-// shared handle buckets do not: strangers, including ones behind the same
-// address, cannot lock the operator out of a known browser. The handle's device
-// bucket is strict and independent of the address, which bounds the guesses a
-// stolen cookie allows.
-func (l *LoginLimiter) AllowDeviceLogin(ctx context.Context, accountKey, ipKey string) error {
-	if err := l.checkBlocked(ipKey); err != nil {
-		return err
-	}
+// AllowDeviceBucket enforces the strict per-account device bucket after
+// CheckSource has already passed for a request carrying a valid device cookie.
+func (l *LoginLimiter) AllowDeviceBucket(ctx context.Context, accountKey string) error {
 	if accountKey == "" {
 		return nil
 	}
@@ -136,11 +130,9 @@ func (l *LoginLimiter) AllowDeviceLogin(ctx context.Context, accountKey, ipKey s
 	return nil
 }
 
-// AllowLogin enforces the per-IP and per-account login rate limits.
-func (l *LoginLimiter) AllowLogin(ctx context.Context, accountKey, ipKey string) error {
-	if err := l.checkSource(ctx, ipKey); err != nil {
-		return err
-	}
+// AllowAccountLogin enforces the per-(account, source) and per-account login
+// buckets after CheckSource has already passed.
+func (l *LoginLimiter) AllowAccountLogin(ctx context.Context, accountKey, ipKey string) error {
 	if accountKey != "" {
 		if prefix, ok := sourcePrefix(ipKey); ok {
 			if _, err := rate.Attempt(ctx, "login:pair:"+accountKey+":"+prefix.String(), l.pairLimit); err != nil {
@@ -158,6 +150,24 @@ func (l *LoginLimiter) AllowLogin(ctx context.Context, accountKey, ipKey string)
 		}
 	}
 	return nil
+}
+
+// AllowDeviceLogin enforces blocked addresses, the per-IP limit, and the
+// strict per-account device bucket for a request presenting a valid device
+// cookie of the handle.
+func (l *LoginLimiter) AllowDeviceLogin(ctx context.Context, accountKey, ipKey string) error {
+	if err := l.CheckSource(ctx, ipKey); err != nil {
+		return err
+	}
+	return l.AllowDeviceBucket(ctx, accountKey)
+}
+
+// AllowLogin enforces the per-IP and per-account login rate limits.
+func (l *LoginLimiter) AllowLogin(ctx context.Context, accountKey, ipKey string) error {
+	if err := l.CheckSource(ctx, ipKey); err != nil {
+		return err
+	}
+	return l.AllowAccountLogin(ctx, accountKey, ipKey)
 }
 
 // ClearAccount resets the login rate limit counter for accountKey.

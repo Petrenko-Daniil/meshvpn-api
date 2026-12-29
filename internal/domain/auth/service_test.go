@@ -56,6 +56,7 @@ func (h *fakeHasher) NeedsRehash(_ context.Context, _ string) bool {
 type fakeLimiter struct {
 	accountCounts map[string]int
 	ipCounts      map[string]int
+	blockedIPs    map[string]bool
 	maxAccount    int
 	maxIP         int
 	deviceCounts  map[string]int
@@ -66,6 +67,7 @@ func newFakeLimiter(maxAccount, maxIP int) *fakeLimiter {
 	return &fakeLimiter{
 		accountCounts: map[string]int{},
 		ipCounts:      map[string]int{},
+		blockedIPs:    map[string]bool{},
 		maxAccount:    maxAccount,
 		maxIP:         maxIP,
 		deviceCounts:  map[string]int{},
@@ -73,13 +75,20 @@ func newFakeLimiter(maxAccount, maxIP int) *fakeLimiter {
 	}
 }
 
-// AllowDeviceLogin models the strict bucket of a handle presenting a valid
-// device: it never touches the shared account counters.
-func (l *fakeLimiter) AllowDeviceLogin(_ context.Context, accountKey, ipKey string) error {
+func (l *fakeLimiter) CheckSource(_ context.Context, ipKey string) error {
+	if l.blockedIPs[ipKey] {
+		return &domain.RateLimitedError{}
+	}
 	l.ipCounts[ipKey]++
 	if l.ipCounts[ipKey] > l.maxIP {
 		return &domain.RateLimitedError{RetryAfter: 30 * time.Second}
 	}
+	return nil
+}
+
+// AllowDeviceBucket models the strict bucket of a handle presenting a valid
+// device: it never touches the shared account counters.
+func (l *fakeLimiter) AllowDeviceBucket(_ context.Context, accountKey string) error {
 	l.deviceCounts[accountKey]++
 	if l.deviceCounts[accountKey] > l.maxDevice {
 		return &domain.RateLimitedError{RetryAfter: 30 * time.Second}
@@ -87,13 +96,9 @@ func (l *fakeLimiter) AllowDeviceLogin(_ context.Context, accountKey, ipKey stri
 	return nil
 }
 
-func (l *fakeLimiter) AllowLogin(_ context.Context, accountKey, ipKey string) error {
+func (l *fakeLimiter) AllowAccountLogin(_ context.Context, accountKey, _ string) error {
 	l.accountCounts[accountKey]++
 	if l.accountCounts[accountKey] > l.maxAccount {
-		return &domain.RateLimitedError{RetryAfter: 30 * time.Second}
-	}
-	l.ipCounts[ipKey]++
-	if l.ipCounts[ipKey] > l.maxIP {
 		return &domain.RateLimitedError{RetryAfter: 30 * time.Second}
 	}
 	return nil
@@ -105,14 +110,16 @@ func (l *fakeLimiter) ClearAccount(_ context.Context, accountKey string) error {
 }
 
 type memStore struct {
-	nextOpID   int64
-	nextSessID int64
-	operators  map[int64]auth.Operator
-	networks   map[string]fleet.Network
-	grants     map[int64]map[string]authz.Role
-	sessions   map[string]auth.Session
-	devices    map[string]auth.Device
-	audits     []audit.Entry
+	nextOpID            int64
+	nextSessID          int64
+	operators           map[int64]auth.Operator
+	networks            map[string]fleet.Network
+	grants              map[int64]map[string]authz.Role
+	sessions            map[string]auth.Session
+	devices             map[string]auth.Device
+	audits              []audit.Entry
+	deviceLookupCalls   int
+	operatorLookupCalls int
 }
 
 func newMemStore() *memStore {
@@ -129,6 +136,7 @@ func newMemStore() *memStore {
 }
 
 func (m *memStore) FindOperatorByHandle(_ context.Context, handle string) (auth.Operator, error) {
+	m.operatorLookupCalls++
 	for _, op := range m.operators {
 		if op.Handle == handle {
 			return op, nil

@@ -51,7 +51,7 @@ func New(env *config.Env, app *laravel.App) Services {
 		}
 	}
 
-	accountPerMin := env.Int("LOGIN_RATE_LIMIT_ACCOUNT_PER_MINUTE", 60)
+	accountPerMin := env.Int("LOGIN_RATE_LIMIT_ACCOUNT_PER_MINUTE", 5)
 	ipPerMin := env.Int("LOGIN_RATE_LIMIT_IP_PER_MINUTE", 20)
 	loginLimiter := ratelimit.NewLoginLimiter(accountPerMin, ipPerMin)
 	if raw := env.String("LOGIN_BLOCKED_ADDRESSES", ""); raw != "" {

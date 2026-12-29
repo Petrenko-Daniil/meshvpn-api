@@ -109,25 +109,32 @@ func TestDeviceLoginStaysBlockedForBlockedAddresses(t *testing.T) {
 	}
 }
 
-func TestDeviceLoginIgnoresStrangersPerIPLimit(t *testing.T) {
+func TestDeviceLoginEnforcesPerIPLimitAndBoundsAcrossAddresses(t *testing.T) {
 	client := laraveltest.New(t, laravel.Options{}, laraveltest.Env(testenv.CacheOnlyEnv(nil)))
-	limiter := ratelimit.NewLoginLimiter(60, 3)
+	limiter := ratelimit.NewLoginLimiter(5, 3)
 	ctx := client.Context()
 	for i := range 3 {
 		if err := limiter.AllowLogin(ctx, "u"+string(rune('a'+i)), "192.0.2.50"); err != nil {
 			t.Fatalf("stranger attempt %d: %v", i, err)
 		}
 	}
+	// An exhausted IP is rejected even when presenting a valid device cookie,
+	// preventing handle enumeration via a stolen cookie and matching README.md.
 	if err := limiter.AllowLogin(ctx, "alice", "192.0.2.50"); err == nil {
 		t.Fatal("source should be exhausted for strangers")
 	}
+	if err := limiter.AllowDeviceLogin(ctx, "alice", "192.0.2.50"); err == nil {
+		t.Fatal("exhausted IP bypassed per-IP limit with device cookie")
+	}
+	// From a clean IP, a known browser still has its own 5/min device bucket,
+	// and a stolen cookie gains nothing by rotating addresses.
 	for i := range 5 {
-		if err := limiter.AllowDeviceLogin(ctx, "alice", "192.0.2.50"); err != nil {
+		ip := fmt.Sprintf("198.51.100.%d", 10+i)
+		if err := limiter.AllowDeviceLogin(ctx, "alice", ip); err != nil {
 			t.Fatalf("device attempt %d: %v", i, err)
 		}
 	}
-	// A stolen cookie gains nothing by changing address.
-	if err := limiter.AllowDeviceLogin(ctx, "alice", "198.51.100.1"); err == nil {
+	if err := limiter.AllowDeviceLogin(ctx, "alice", "198.51.100.99"); err == nil {
 		t.Fatal("device bucket must bound guesses across addresses")
 	}
 }
