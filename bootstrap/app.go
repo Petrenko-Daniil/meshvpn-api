@@ -4,6 +4,8 @@ package bootstrap
 import (
 	"context"
 	"errors"
+	"net/url"
+	"strings"
 	"time"
 
 	laravel "go.laravel.com"
@@ -198,13 +200,18 @@ const (
 )
 
 func applySafeReverbDefaults(cfg *config.Config, env *config.Env) {
+	_, hasAllowedOrigins := env.Lookup("REVERB_APP_ALLOWED_ORIGINS")
 	_, hasMaxConns := env.Lookup("REVERB_APP_MAX_CONNECTIONS")
 	_, hasMaxChannels := env.Lookup("REVERB_APP_MAX_CHANNELS_PER_CONNECTION")
 	_, hasRateLimit := env.Lookup("REVERB_APP_RATE_LIMITING_ENABLED")
 	_, hasClientEvents := env.Lookup("REVERB_APP_ACCEPT_CLIENT_EVENTS_FROM")
+	defaultOrigins := defaultReverbAllowedOrigins(env)
 
 	for i := range cfg.Reverb.Apps {
 		app := &cfg.Reverb.Apps[i]
+		if !hasAllowedOrigins {
+			app.AllowedOrigins = append([]string(nil), defaultOrigins...)
+		}
 		if !hasMaxConns && app.MaxConnections == 0 {
 			app.MaxConnections = defaultReverbMaxConnections
 		}
@@ -222,4 +229,15 @@ func applySafeReverbDefaults(cfg *config.Config, env *config.Env) {
 			app.ClientEvents = config.ClientEventsFromNone
 		}
 	}
+}
+
+func defaultReverbAllowedOrigins(env *config.Env) []string {
+	if raw := strings.TrimSpace(env.String("APP_URL", "")); raw != "" {
+		if u, err := url.Parse(raw); err == nil {
+			if host := strings.TrimSpace(u.Hostname()); host != "" && host != "*" {
+				return []string{host}
+			}
+		}
+	}
+	return []string{"127.0.0.1", "localhost"}
 }

@@ -101,6 +101,7 @@ func upgradeStatus(t *testing.T, addr, path string) *http.Response {
 	req.Header.Set("Upgrade", "websocket")
 	req.Header.Set("Sec-WebSocket-Version", "13")
 	req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	req.Header.Set("Origin", "http://127.0.0.1")
 	if err := req.Write(conn); err != nil {
 		t.Fatal(err)
 	}

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -164,13 +165,17 @@ func TestDeployReverbUnitAndEnvIsolation(t *testing.T) {
 }
 
 func TestReverbAppliesConservativeDefaultLimitsAndEnforcesQuotas(t *testing.T) {
-	// 1. Verify bootstrap applies conservative limits even when env vars are omitted.
-	app, _ := startReverb(t, nil)
+	// 1. Verify bootstrap applies conservative limits and non-wildcard origins
+	//    even when env vars are omitted.
+	app, defaultAddr := startReverb(t, nil)
 	apps := app.Config().Reverb.Apps
 	if len(apps) != 1 {
 		t.Fatalf("expected 1 Reverb app, got %d", len(apps))
 	}
 	a := apps[0]
+	if len(a.AllowedOrigins) == 0 || slices.Contains(a.AllowedOrigins, "*") {
+		t.Fatalf("expected non-wildcard default AllowedOrigins, got %v", a.AllowedOrigins)
+	}
 	if a.MaxConnections <= 0 || a.MaxChannelsPerConnection != 16 {
 		t.Fatalf("unexpected default Reverb quotas: maxConns=%d maxChannels=%d", a.MaxConnections, a.MaxChannelsPerConnection)
 	}
@@ -179,6 +184,21 @@ func TestReverbAppliesConservativeDefaultLimitsAndEnforcesQuotas(t *testing.T) {
 	}
 	if a.ClientEvents != config.ClientEventsFromNone {
 		t.Fatalf("expected ClientEventsFromNone by default, got %v", a.ClientEvents)
+	}
+
+	// Untrusted or missing Origin is rejected by default when REVERB_APP_ALLOWED_ORIGINS is unset.
+	for _, badOrigin := range []string{"", "https://evil.example"} {
+		wsBad := dialReverbWSWithOrigin(t, defaultAddr, "/app/testkey?protocol=7", badOrigin)
+		errMsg := wsBad.readTextJSON(t, 3*time.Second)
+		if errMsg["event"] != "pusher:error" {
+			t.Fatalf("origin %q: expected pusher:error, got %+v", badOrigin, errMsg)
+		}
+		wsBad.assertClosed(t, 3*time.Second)
+	}
+	// Loopback Origin succeeds by default.
+	wsOK := dialReverbWSWithOrigin(t, defaultAddr, "/app/testkey?protocol=7", "http://127.0.0.1")
+	if msg := wsOK.readTextJSON(t, 3*time.Second); msg["event"] != "pusher:connection_established" {
+		t.Fatalf("loopback origin: got %+v", msg)
 	}
 
 	// 2. Verify live Reverb server enforces connection cap and terminating message rate limit.
@@ -228,8 +248,7 @@ func TestReverbAppliesConservativeDefaultLimitsAndEnforcesQuotas(t *testing.T) {
 }
 
 func TestDeployEnvTemplatesConfigureReverbLimitsAndOrigins(t *testing.T) {
-	files := []string{
-		"../deploy/env.example",
+	reverbServerTemplates := []string{
 		"../deploy/reverb.env.example",
 		"../.env.example",
 	}
@@ -242,7 +261,7 @@ func TestDeployEnvTemplatesConfigureReverbLimitsAndOrigins(t *testing.T) {
 		"REVERB_APP_RATE_LIMIT_MAX_ATTEMPTS=",
 		"REVERB_APP_RATE_LIMIT_TERMINATE=true",
 	}
-	for _, path := range files {
+	for _, path := range reverbServerTemplates {
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatalf("read %s: %v", path, err)
@@ -255,6 +274,46 @@ func TestDeployEnvTemplatesConfigureReverbLimitsAndOrigins(t *testing.T) {
 		}
 		if strings.Contains(text, "REVERB_APP_ALLOWED_ORIGINS=*") {
 			t.Errorf("%s must not set wildcard REVERB_APP_ALLOWED_ORIGINS=*", path)
+		}
+	}
+
+	// deploy/env.example is read only by meshvpn-admin-api.service, so it must
+	// keep API-side client keys and point operators to reverb.env without
+	// duplicating Reverb-server-only settings that API ignores.
+	apiEnvRaw, err := os.ReadFile("../deploy/env.example")
+	if err != nil {
+		t.Fatalf("read ../deploy/env.example: %v", err)
+	}
+	apiEnv := string(apiEnvRaw)
+	for _, want := range []string{
+		"reverb.env",
+		"REVERB_APP_ID=",
+		"REVERB_APP_KEY=",
+		"REVERB_APP_SECRET=",
+		"REVERB_HOST=",
+		"REVERB_PORT=",
+		"REVERB_SCHEME=",
+		"REVERB_SERVER_PATH=",
+		"REVERB_MAX_CONNECTION_TTL=",
+	} {
+		if !strings.Contains(apiEnv, want) {
+			t.Errorf("../deploy/env.example missing %q", want)
+		}
+	}
+	for _, serverOnly := range []string{
+		"REVERB_SERVER_HOST=",
+		"REVERB_SERVER_PORT=",
+		"REVERB_APP_ALLOWED_ORIGINS=",
+		"REVERB_APP_ACCEPT_CLIENT_EVENTS_FROM=",
+		"REVERB_APP_MAX_CONNECTIONS=",
+		"REVERB_APP_MAX_CHANNELS_PER_CONNECTION=",
+		"REVERB_APP_RATE_LIMITING_ENABLED=",
+		"REVERB_APP_RATE_LIMIT_MAX_ATTEMPTS=",
+		"REVERB_APP_RATE_LIMIT_DECAY_SECONDS=",
+		"REVERB_APP_RATE_LIMIT_TERMINATE=",
+	} {
+		if strings.Contains(apiEnv, serverOnly) {
+			t.Errorf("../deploy/env.example must not duplicate Reverb server-only setting %q", serverOnly)
 		}
 	}
 }

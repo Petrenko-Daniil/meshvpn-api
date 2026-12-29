@@ -35,6 +35,11 @@ type wsTestConn struct {
 
 func dialReverbWS(t *testing.T, addr, path string) *wsTestConn {
 	t.Helper()
+	return dialReverbWSWithOrigin(t, addr, path, "http://127.0.0.1")
+}
+
+func dialReverbWSWithOrigin(t *testing.T, addr, path, origin string) *wsTestConn {
+	t.Helper()
 	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -53,6 +58,9 @@ func dialReverbWS(t *testing.T, addr, path string) *wsTestConn {
 	req.Header.Set("Upgrade", "websocket")
 	req.Header.Set("Sec-WebSocket-Version", "13")
 	req.Header.Set("Sec-WebSocket-Key", base64.StdEncoding.EncodeToString(wsKey[:]))
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
 	if err := req.Write(conn); err != nil {
 		t.Fatal(err)
 	}
