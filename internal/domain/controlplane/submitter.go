@@ -533,8 +533,8 @@ func (s *Submitter) reconcileAuthorCursorLocked(
 }
 
 // resolvePendingLocked resends pending bytes and reconciles the reservation.
-// It returns nil only when the op reached a definitive accepted, duplicate,
-// stored, or rejected outcome and the slot is free again (committed or cleared).
+// It returns nil only when the slot is free again. Rejected seat operations
+// remain pending until confirmed delivery or explicit operator recovery.
 // Caller must hold s.mu.
 func (s *Submitter) resolvePendingLocked(ctx context.Context, netID [32]byte, netHex string, pending PendingOp) error {
 	if pending.Incarnation != s.signer.Incarnation() {

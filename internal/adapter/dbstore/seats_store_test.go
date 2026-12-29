@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 	"strings"
 	gosync "sync"
@@ -12,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"go.laravel.com/console"
 	"go.laravel.com/db"
+	"meshvpn.local/admin-api/commands"
 
 	"meshvpn.local/admin-api/database/migrations"
 	"meshvpn.local/admin-api/internal/adapter/dbstore"
@@ -1233,13 +1236,130 @@ func TestClearPendingOpCannotReleaseSeatReservation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := signerStore.ClearPendingOp(ctx, netHex, 1, 1, opHashHex, now); err != nil {
+	t.Run("clear preserves reservation", func(t *testing.T) {
+		rollback := errors.New("restore pending op for recovery")
+		err := db.Transaction(ctx, func(tx context.Context) error {
+			if err := signerStore.ClearPendingOp(tx, netHex, 1, 1, opHashHex, now); err != nil {
+				return err
+			}
+			amb, err := (dbstore.SeatsStore{}).ListSeatReservations(tx, netHex)
+			if err != nil || len(amb) != 1 {
+				return fmt.Errorf("expected preserved reservation, got %v err=%v", amb, err)
+			}
+			return rollback
+		})
+		if err != rollback {
+			t.Fatal(err)
+		}
+	})
+	t.Run("operator recovery", func(t *testing.T) {
+		testSignerRecovery(t, ctx, netHex, resHex, opHashHex, seatIDHex)
+
+		// Sign a different seat from the new incarnation with the same key.
+		del, err := signing.NewDelegatedSigner(chainState, netID, head, svcKey, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fresh, err := controlplane.NewSigner(del, 0, oplog.Hash{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := &raceSyncMissingClient{entered: make(chan struct{}), release: make(chan struct{})}
+		close(client.release)
+		sub, err := controlplane.NewSubmitter(fresh, signerStore, client, fixedDomainClock(now))
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc := seats.NewService(dbstore.SeatsStore{}, nil, func(context.Context, string) (seats.Submitter, error) { return sub, nil }, authz.NewDefaultPolicy(), fixedDomainClock(now))
+		owner := &authz.Subject{OperatorID: 1, GlobalRole: authz.RoleOwner, NetworkRoles: map[string]authz.Role{netHex: authz.RoleOwner}}
+		if _, err := svc.IssueSeat(ctx, owner, netHex, resHex, seats.CreateSeatLeaseInput{SeatIdx: 1, HolderKind: seats.HolderKindNode, HolderID: hex.EncodeToString(nodeBytes)}, ""); err != nil {
+			t.Fatalf("signer still blocked: %v", err)
+		}
+	})
+}
+
+func testSignerRecovery(t *testing.T, ctx context.Context, network, resource, hash, seatID string) {
+	t.Helper()
+	now := time.Now().UTC()
+	store := dbstore.SignerStore{}
+	original, err := store.GetSigner(ctx, network)
+	if err != nil {
 		t.Fatal(err)
 	}
-	amb, err := (dbstore.SeatsStore{}).ListSeatReservations(ctx, netHex)
-	if err != nil || len(amb) != 1 {
-		t.Fatalf("expected ClearPendingOp to preserve seat reservation, got %+v err=%v", amb, err)
+	run := func(args ...string) (string, error) {
+		cmd := new(commands.RecoverSigner)
+		fs := flag.NewFlagSet(cmd.Name(), flag.ContinueOnError)
+		cmd.Flags(fs)
+		if err := fs.Parse(append([]string{"--network", network}, args...)); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		err := cmd.Run(ctx, console.New(nil, &buf, &buf))
+		return buf.String(), err
 	}
+	out, err := run()
+	if err != nil || !strings.Contains(out, hash) || !strings.Contains(out, seatID) || strings.Contains(out, hex.EncodeToString(original.PendingOp.Op)) {
+		t.Fatalf("inspection: %q %v", out, err)
+	}
+	if _, err := run("--retire"); err == nil {
+		t.Fatal("unconfirmed retirement")
+	}
+	retire := func(expected string) error {
+		_, err := run("--retire", "--expect-op", expected, "--operator", "owner")
+		return err
+	}
+	if err := retire(strings.Repeat("e", 64)); !errors.Is(err, controlplane.ErrChainConflict) {
+		t.Fatalf("stale hash: %v", err)
+	}
+	id, err := db.Table("operators").InsertGetID(ctx, db.Values{"handle": "owner", "role": "owner", "password_hash": "fake", "created_at": now, "updated_at": now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := retire(hash); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("missing grant: %v", err)
+	}
+	if err := db.Table("operator_network_grants").Insert(ctx, db.Values{"operator_id": id, "network_id": network, "role": "owner", "created_at": now}); err != nil {
+		t.Fatal(err)
+	}
+	if db.From(ctx).Dialect() == db.SQLite {
+		if _, err := db.Exec(ctx, "create trigger fail_recovery_audit before insert on audit_logs begin select raise(abort, 'audit unavailable'); end"); err != nil {
+			t.Fatal(err)
+		}
+		if err := retire(hash); err == nil {
+			t.Fatal("missing audit allowed recovery")
+		}
+		if _, err := db.Exec(ctx, "drop trigger fail_recovery_audit"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := store.GetSigner(ctx, network)
+	if err != nil || st.Incarnation != 1 || st.PendingOp == nil || st.PendingOp.OpHash != hash {
+		t.Fatalf("failed recovery changed signer: %v", err)
+	}
+	if err := retire(hash); err != nil {
+		t.Fatal(err)
+	}
+	st, err = store.GetSigner(ctx, network)
+	if err != nil || st.Incarnation != 2 || st.LastSeq != 0 || st.PendingOp != nil || st.PrevOpHash != "" {
+		t.Fatalf("retirement failed: %v", err)
+	}
+	if err := store.RetirePendingOp(ctx, original, "owner"); !errors.Is(err, controlplane.ErrNoPendingOp) {
+		t.Fatalf("stale recovery: %v", err)
+	}
+	if err := store.CommitPendingOp(ctx, network, 1, 1, hash, now); !errors.Is(err, controlplane.ErrChainConflict) {
+		t.Fatal("stale signer committed")
+	}
+	row, err := db.SelectOne[struct {
+		Count int `db:"cnt"`
+	}](ctx, "select count(*) as cnt from audit_logs where network_id=? and actor_operator_id=? and action=? and target_id=?", network, id, "signer.incarnation_retired", hash)
+	if err != nil || row.Count != 1 {
+		t.Fatalf("audit: %v %v", row, err)
+	}
+	_, err = (dbstore.SeatsStore{}).ReserveSeat(ctx, network, resource, seats.ReserveSeatInput{SeatID: func(uint64) string { return seatID }})
+	if !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("recovered seat reused: %v", err)
+	}
+
 }
 
 func TestReservationUpgradeCrashAndStaleWriters(t *testing.T) {

@@ -107,12 +107,38 @@ ORDER BY id
   pending bytes and checks the evaluated oplog before committing locally.
   A revoke must hide the original issuance in the verified state.
 
-A single peer rejection cannot rule out delivery to another peer. The signer
-slot can therefore stay occupied, blocking further mutations and signer
-rotation. Expired signing credentials can also prevent recovery. Investigate
-retained rows against authority and signer records. Never clear a reservation
-or reset the signer on the basis of age, sequence numbers or a missing peer
-response.
+### Recover a stuck signer
+
+A single peer rejection cannot rule out delivery to another peer. Inspect the
+local pending operation without changing state or contacting any peer.
+
+```sh
+go run . signer:recover --network "$NETWORK_ID"
+```
+
+Check the displayed operation ID, author, sequence and entity against the
+authorities. Prefer normal retries of identical bytes. If delivery cannot
+resume, pause writers and reconciliation on all API instances, check that
+the next incarnation is unused for this key, and repeat inspection. To stop
+retries permanently, supply the full displayed hash and your active network
+owner handle. Console access is privileged. The handle attributes the audit
+entry and does not authenticate the shell user.
+
+```sh
+go run . signer:recover --network "$NETWORK_ID" --retire \
+  --expect-op "$OP_HASH" --operator "$OPERATOR_HANDLE"
+```
+
+The command checks the pending bytes, signer cursor and matching seat
+reservation, then atomically logs `signer.incarnation_retired` and starts
+the next incarnation at sequence zero. Resume writers after success. The
+first write checks the authority cursor as usual. If the key is expired,
+rotate it with `signer:import --rotate` before resuming.
+
+The old operation can still take effect. Retirement discards the local retry
+bytes and preserves reservations and unresolved HTTP claims. The affected
+seat stays blocked unless reconciliation verifies the original outcome.
+Never free it based on age, missing peer responses or an empty signer slot.
 
 User, device and seat creation support `Idempotency-Key`. A completed reply
 can be replayed for 24 hours from the claim. An interrupted or unsuccessful
