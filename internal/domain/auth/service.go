@@ -523,6 +523,7 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 	}
 
 	var known *Device
+	var maskedLimit bool
 	if in.DeviceToken != "" && len(in.DeviceToken) <= 128 && s.VerifyDeviceTokenSignature(in.DeviceToken) {
 		// Server-signed device cookie: bound DB lookups and handle-probing
 		// strictly per cookie hash before hitting operator_devices.
@@ -554,7 +555,14 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 				limitErr = s.limiter.AllowAccountLogin(ctx, accountKey, remoteIP)
 			}
 			if limitErr != nil {
-				return LoginResult{}, limitErr
+				// For a live cookie, only the cookie-wide limit may reveal a
+				// 429. Otherwise an exhausted account identifies the cookie's
+				// owner. Spend the same password work below, using a dummy hash.
+				var limited *domain.RateLimitedError
+				if dev == nil || !errors.As(limitErr, &limited) {
+					return LoginResult{}, limitErr
+				}
+				maskedLimit = true
 			}
 		} else if dev != nil && matchesHandle {
 			known = dev
@@ -577,7 +585,7 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 	// Always run the password hasher with the active cost factor so unknown
 	// accounts and wrong passwords take comparable time.
 	hashToCheck := op.PasswordHash
-	if !operatorFound {
+	if !operatorFound || maskedLimit {
 		dummy, err := s.getOrCreateDummyHash(ctx)
 		if err != nil {
 			return LoginResult{}, err
@@ -595,6 +603,8 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 
 	var boundNetwork fleet.Network
 	switch {
+	case maskedLimit:
+		failureReason = "rate_limited"
 	case !operatorFound:
 		failureReason = "unknown_operator"
 	case op.DisabledAt != nil:

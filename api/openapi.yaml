@@ -33,7 +33,9 @@ paths:
       summary: Log in as an operator and receive a session token.
       description: >-
         Rate-limited per IP (default 20/min) before per account (default 5/min)
-        so an exhausted IP cannot lock out arbitrary accounts. Rejects request
+        so an exhausted IP cannot lock out arbitrary accounts. With a live
+        known-browser cookie, an exhausted account limit returns 401 instead of
+        429 so the response does not reveal the cookie's owner. Rejects request
         bodies larger than 64 KiB with 422.
       security: []
       requestBody:

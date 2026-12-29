@@ -189,7 +189,7 @@ func TestDeviceOfAnotherHandleOrInvalidDoesNotBypass(t *testing.T) {
 	other, _ := f.login("other", "correct-horse-battery", "")
 	_, _ = f.login("owner", "wrong-password-xx", "") // uses owner's single slot
 	var rl *domain.RateLimitedError
-	if _, err := f.login("owner", "correct-horse-battery", other.DeviceToken); !errors.As(err, &rl) {
+	if _, err := f.login("owner", "correct-horse-battery", other.DeviceToken); !errors.Is(err, domain.ErrInvalidCredentials) {
 		t.Fatalf("foreign device bypassed the bucket: %v", err)
 	}
 	if _, err := f.login("owner", "correct-horse-battery", "not-a-real-device"); !errors.As(err, &rl) {
@@ -268,8 +268,7 @@ func TestDisabledOperatorDeviceDoesNotBypass(t *testing.T) {
 	f.store.operators[op.ID] = op
 
 	_, _ = f.login("owner", "wrong-password-xx", "")
-	var rl *domain.RateLimitedError
-	if _, err := f.login("owner", "correct-horse-battery", first.DeviceToken); !errors.As(err, &rl) {
+	if _, err := f.login("owner", "correct-horse-battery", first.DeviceToken); !errors.Is(err, domain.ErrInvalidCredentials) {
 		t.Fatalf("disabled operator's device bypassed the bucket: %v", err)
 	}
 }
@@ -405,5 +404,22 @@ func TestLoginBlockedOrIPLimitedSkipsDeviceDBLookup(t *testing.T) {
 		RemoteIP: "198.51.100.20", DeviceToken: first.DeviceToken,
 	}); err != nil {
 		t.Fatalf("valid device cookie locked out by strangers' IP exhaustion: %v", err)
+	}
+}
+
+func TestLiveDeviceDoesNotRevealOwnerThroughExhaustedAccounts(t *testing.T) {
+	f := newDeviceFixture(t)
+	owner, err := f.login("owner", "correct-horse-battery", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, handle := range []string{"owner", "other"} {
+		_, _ = f.login(handle, "bad", "")
+		if _, err := f.login(handle, "bad", owner.DeviceToken); !errors.Is(err, domain.ErrInvalidCredentials) {
+			t.Fatalf("%s: expected uniform rejection, got %v", handle, err)
+		}
+	}
+	if _, err := f.login("owner", "correct-horse-battery", owner.DeviceToken); err != nil {
+		t.Fatal(err)
 	}
 }
