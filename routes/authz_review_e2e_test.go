@@ -441,6 +441,8 @@ func TestAuthzReviewUnauthenticatedBearerFloodRateLimited(t *testing.T) {
 func TestAuthzReviewReadLogoutAndHealthRateLimits(t *testing.T) {
 	f := newNegFixture(t, negOptions{})
 
+	// The 120/min token bucket replenishes every 500 ms, even during a slow race build.
+	f.client.Freeze()
 	readBuckets := []struct {
 		name string
 		path string
@@ -484,6 +486,9 @@ func TestAuthzReviewReadLogoutAndHealthRateLimits(t *testing.T) {
 		for range 120 {
 			f.client.NewBrowser().WithIP("198.51.100.77").Get("/up").AssertStatus(http.StatusOK)
 		}
+		f.client.NewBrowser().WithIP("198.51.100.77").Get("/up").AssertStatus(http.StatusTooManyRequests)
+		f.client.Travel(500 * time.Millisecond)
+		f.client.NewBrowser().WithIP("198.51.100.77").Get("/up").AssertStatus(http.StatusOK)
 		f.client.NewBrowser().WithIP("198.51.100.77").Get("/up").AssertStatus(http.StatusTooManyRequests)
 	})
 }
