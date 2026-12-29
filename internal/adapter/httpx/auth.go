@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"go.laravel.com/auth"
+	"go.laravel.com/rate"
 	"go.laravel.com/web"
 
 	"meshvpn.local/admin-api/internal/domain"
@@ -37,10 +38,19 @@ func (AuthPrincipal) AuthPassword() string { return "" }
 // AuthRememberToken returns an empty string because API sessions are stateless.
 func (AuthPrincipal) AuthRememberToken() string { return "" }
 
+// DefaultBearerAuthFailPerMinute caps failed/unauthenticated requests to
+// protected routes per source IP (or IPv6 /64) per minute before BearerAuth
+// queries operator_sessions.
+const DefaultBearerAuthFailPerMinute = 30
+
 // BearerAuth is a thin named middleware wrapping go.laravel.com/auth.Via so
-// route metadata carries an explicit, stable middleware name.
+// route metadata carries an explicit, stable middleware name while optionally
+// enforcing a per-IP rate limit on failed authentication attempts before
+// hitting the session store.
 type BearerAuth struct {
-	guard web.Middleware
+	guard        web.Middleware
+	hasFailLimit bool
+	failLimit    rate.Limit
 }
 
 // NewBearerAuth constructs a stateless Bearer token authentication middleware.
@@ -69,9 +79,40 @@ func NewBearerAuth(resolve func(r *web.Request) TokenAuthenticator) BearerAuth {
 	return BearerAuth{guard: guard}
 }
 
-// Handle delegates bearer token authentication to the wrapped guard middleware.
+// WithFailRateLimit returns a copy of m that enforces a per-IP ceiling on
+// failed authentication attempts before invoking TokenAuthenticator.
+func (m BearerAuth) WithFailRateLimit(perMinute int) BearerAuth {
+	if perMinute <= 0 {
+		perMinute = DefaultBearerAuthFailPerMinute
+	}
+	m.hasFailLimit = true
+	m.failLimit = rate.PerMinute(perMinute)
+	return m
+}
+
+// Handle checks the per-IP failed-authentication limit before delegating to
+// the wrapped guard, and records a failure whenever authentication does not
+// succeed so forged Bearer floods cannot trigger unbounded DB lookups.
 func (m BearerAuth) Handle(r *web.Request, next web.Next) *web.Response {
-	return m.guard.Handle(r, next)
+	if !m.hasFailLimit {
+		return m.guard.Handle(r, next)
+	}
+	failKey := "auth:bearer:fail:" + sourceKey(ClientIP(r))
+	if _, err := rate.Check(r, failKey, m.failLimit); err != nil {
+		if tooMany, ok := errors.AsType[*rate.TooManyAttemptsError](err); ok {
+			return Error(r, &domain.RateLimitedError{RetryAfter: tooMany.RetryAfter})
+		}
+		return Error(r, err)
+	}
+	authenticated := false
+	res := m.guard.Handle(r, func(r *web.Request) *web.Response {
+		authenticated = true
+		return next(r)
+	})
+	if !authenticated {
+		_ = rate.Hit(r, failKey, m.failLimit)
+	}
+	return res
 }
 
 // Principal retrieves the authenticated domain Principal from r, or nil.

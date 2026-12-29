@@ -111,7 +111,7 @@ func NewRouter(
 	return &Router{
 		raw:        r,
 		prefix:     strings.TrimRight(prefix, "/"),
-		bearerAuth: NewBearerAuth(resolveAuth),
+		bearerAuth: NewBearerAuth(resolveAuth).WithFailRateLimit(DefaultBearerAuthFailPerMinute),
 		policy:     resolvePolicy,
 	}
 }
