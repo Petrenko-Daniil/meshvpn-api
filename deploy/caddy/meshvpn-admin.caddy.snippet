@@ -47,6 +47,8 @@ admin.example.invalid {
 		@meshvpn_reverb path /replace-with-prefix/app/*
 		handle @meshvpn_reverb {
 			reverse_proxy 127.0.0.1:18280 {
+				# A socket must expire before revoked grants leave the 24h retry window.
+				stream_timeout 1h
 				header_up X-Forwarded-For {remote_host}
 				header_up X-Forwarded-Proto {scheme}
 			}

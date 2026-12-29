@@ -157,6 +157,13 @@ All examples below use documentation placeholders (`admin.example.invalid`, `192
      /etc/caddy/conf.d/meshvpn-admin.caddy
    ```
 2. Edit `/etc/caddy/conf.d/meshvpn-admin.caddy` and **append** `import /etc/caddy/conf.d/meshvpn-admin.caddy` to your existing `/etc/caddy/Caddyfile` (or merge only the `handle /replace-with-prefix` and `handle /replace-with-prefix/*` blocks into an existing site block). Do **not** overwrite `/etc/caddy/Caddyfile` or change existing listeners/ports.
+   Keep Reverb on loopback behind the proxy. The WebSocket proxy must close
+   streams after an absolute lifetime shorter than the 24-hour lease retention
+   period (the snippet uses `stream_timeout 1h`). A signed subscription can be
+   used later on its original socket. Idle timeouts alone cannot bound that
+   delay. The API retries revocation every 15 seconds while it retains the
+   grant. After a disconnect, reconnect and authorize the new socket.
+
 3. Keep all Admin API, optional Reverb, **and** Admin UI static assets confined under `/replace-with-prefix/`, with requests outside the prefix returning HTTP `404` (`404 page not found`). Never serve the UI from a root catch-all when `ACCESS_PATH_PREFIX` is set, or the JS bundle will reveal the secret prefix and unprefixed `/up` will return `200`. Keep `handle` (never `handle_path`) on the outer block and API/Reverb matchers so `ACCESS_PATH_PREFIX` is forwarded intact to the Go API and Reverb (only the inner UI static handler strips the prefix with `uri strip_prefix`), and ensure UI + API share the same origin so the `SameSite=Strict; Secure; HttpOnly` known-browser cookie (`pref`) works.
 4. Validate and gracefully reload Caddy:
    ```sh

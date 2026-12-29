@@ -19,6 +19,7 @@ import (
 
 	"meshvpn.local/admin-api/bootstrap"
 	"meshvpn.local/admin-api/internal/adapter/signerresolver"
+	"meshvpn.local/admin-api/internal/domain/auth"
 	"meshvpn.local/admin-api/services"
 )
 
@@ -385,5 +386,17 @@ func TestDeployCaddySnippetHardensUIHeaders(t *testing.T) {
 	}
 	if strings.Contains(text, "unsafe-eval") {
 		t.Error("caddy snippet CSP must not permit unsafe-eval")
+	}
+}
+
+func TestReverbStreamExpiresBeforeLeaseCleanup(t *testing.T) {
+	raw, err := os.ReadFile("../deploy/caddy/meshvpn-admin.caddy.snippet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, block, ok := strings.Cut(string(raw), "reverse_proxy 127.0.0.1:18280 {")
+	block, _, _ = strings.Cut(block, "}")
+	if !ok || !strings.Contains(block, "stream_timeout 1h") || time.Hour >= auth.DefaultRealtimeRetainTTL {
+		t.Fatal("Reverb proxy must close even a busy socket before delayed grants leave the sweep")
 	}
 }
