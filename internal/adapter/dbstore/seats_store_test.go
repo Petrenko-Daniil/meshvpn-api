@@ -1245,16 +1245,16 @@ func TestClearPendingOpCannotReleaseSeatReservation(t *testing.T) {
 			}
 			amb, err := (dbstore.SeatsStore{}).ListSeatReservations(tx, netHex)
 			if err != nil || len(amb) != 1 {
-				return fmt.Errorf("expected preserved reservation, got %v err=%v", amb, err)
+				return fmt.Errorf("expected preserved reservation, got %v err=%w", amb, err)
 			}
 			return rollback
 		})
-		if err != rollback {
+		if !errors.Is(err, rollback) {
 			t.Fatal(err)
 		}
 	})
 	t.Run("operator recovery", func(t *testing.T) {
-		testSignerRecovery(t, ctx, netHex, resHex, opHashHex, seatIDHex)
+		testSignerRecovery(ctx, t, netHex, resHex, opHashHex, seatIDHex)
 
 		// Sign a different seat from the new incarnation with the same key.
 		del, err := signing.NewDelegatedSigner(chainState, netID, head, svcKey, 2)
@@ -1279,7 +1279,7 @@ func TestClearPendingOpCannotReleaseSeatReservation(t *testing.T) {
 	})
 }
 
-func testSignerRecovery(t *testing.T, ctx context.Context, network, resource, hash, seatID string) {
+func testSignerRecovery(ctx context.Context, t *testing.T, network, resource, hash, seatID string) {
 	t.Helper()
 	now := time.Now().UTC()
 	store := dbstore.SignerStore{}

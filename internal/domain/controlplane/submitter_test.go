@@ -2034,7 +2034,7 @@ type cancelOnCommitStore struct {
 	cancel context.CancelFunc
 }
 
-func (c *cancelOnCommitStore) CommitPendingOp(ctx context.Context, networkID string, incarnation, seq uint64, opHash string, updatedAt time.Time) error {
+func (c *cancelOnCommitStore) CommitPendingOp(_ context.Context, networkID string, incarnation, seq uint64, opHash string, updatedAt time.Time) error {
 	// Simulate another instance committing the op just as our request context is canceled.
 	if err := c.memSignerStore.CommitPendingOp(context.Background(), networkID, incarnation, seq, opHash, updatedAt); err != nil {
 		return err

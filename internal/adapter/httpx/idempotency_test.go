@@ -32,7 +32,7 @@ func newMemIdempStore() *memIdempStore {
 }
 
 func (m *memIdempStore) k(key httpx.IdempotencyKey) string {
-	return key.Method + "|" + key.Path + "|" + key.Key + "|" + string(rune(key.ActorOperatorID+'0'))
+	return key.Method + "|" + key.Path + "|" + key.Key + "|" + string(rune(key.ActorOperatorID+'0')) //nolint:gosec // test data
 }
 
 func (m *memIdempStore) Claim(_ context.Context, key httpx.IdempotencyKey) (httpx.IdempotencyClaimResult, error) {

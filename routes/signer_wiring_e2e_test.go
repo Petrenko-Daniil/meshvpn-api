@@ -585,10 +585,10 @@ func TestSeatsRuntimeWiringEndToEnd(t *testing.T) {
 	// --peers-file avoids exposing secret authority base paths in argv/sudo logs.
 	tmpDir := t.TempDir()
 	openPeersPath := filepath.Join(tmpDir, "open-peers.json")
-	if err := os.WriteFile(openPeersPath, []byte(peersJSON), 0o644); err != nil {
+	if err := os.WriteFile(openPeersPath, []byte(peersJSON), 0o644); err != nil { //nolint:gosec // test data
 		t.Fatal(err)
 	}
-	if err := os.Chmod(openPeersPath, 0o644); err != nil {
+	if err := os.Chmod(openPeersPath, 0o644); err != nil { //nolint:gosec // test data
 		t.Fatal(err)
 	}
 	if err := runImportSigner(t, restarted, svcSeedHex,

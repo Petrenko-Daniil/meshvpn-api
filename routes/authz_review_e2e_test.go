@@ -490,7 +490,7 @@ func TestAuthzReviewReadLogoutAndHealthRateLimits(t *testing.T) {
 		f.run(t, negCase{name: "over logout limit", method: http.MethodPost, path: "/api/v1/auth/logout", auth: "Bearer " + res.Token, want: 429, code: "rate_limited"})
 	})
 
-	t.Run("health:read", func(t *testing.T) {
+	t.Run("health:read", func(_ *testing.T) {
 		for range 120 {
 			f.client.NewBrowser().WithIP("198.51.100.77").Get("/up").AssertStatus(http.StatusOK)
 		}

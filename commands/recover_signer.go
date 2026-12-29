@@ -21,11 +21,15 @@ type RecoverSigner struct {
 	retire                        bool
 }
 
+// Name returns the command name.
 func (*RecoverSigner) Name() string { return "signer:recover" }
+
+// Description describes the command.
 func (*RecoverSigner) Description() string {
 	return "Inspect a pending signer operation or retire its incarnation while retaining reservations"
 }
 
+// Flags declares the command flags.
 func (cmd *RecoverSigner) Flags(flags *flag.FlagSet) {
 	flags.StringVar(&cmd.networkID, "network", "", "Network ID (64 lowercase hex characters)")
 	flags.BoolVar(&cmd.retire, "retire", false, "Stop retries and start a fresh signer incarnation. The old operation may still take effect.")
@@ -33,6 +37,7 @@ func (cmd *RecoverSigner) Flags(flags *flag.FlagSet) {
 	flags.StringVar(&cmd.operator, "operator", "", "Active network owner handle for the console audit record, required with --retire")
 }
 
+// Run executes the recovery.
 func (cmd *RecoverSigner) Run(ctx context.Context, c *console.Console) error {
 	if _, err := signerresolver.ParseHash32Hex(cmd.networkID); err != nil {
 		return console.Usagef("--network must be 64 lowercase hex characters")

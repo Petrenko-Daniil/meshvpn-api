@@ -263,7 +263,7 @@ func TestDeployEnvTemplatesConfigureReverbLimitsAndOrigins(t *testing.T) {
 		"REVERB_APP_RATE_LIMIT_TERMINATE=true",
 	}
 	for _, path := range reverbServerTemplates {
-		raw, err := os.ReadFile(path)
+		raw, err := os.ReadFile(path) //nolint:gosec // test data
 		if err != nil {
 			t.Fatalf("read %s: %v", path, err)
 		}

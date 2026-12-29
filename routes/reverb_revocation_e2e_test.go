@@ -89,7 +89,7 @@ func (w *wsTestConn) sendText(t *testing.T, payload []byte) {
 	case n < 126:
 		hdr = append(hdr, 0x80|byte(n))
 	case n < 65536:
-		hdr = append(hdr, 0x80|126, byte(n>>8), byte(n))
+		hdr = append(hdr, 0x80|126, byte(n>>8), byte(n)) //nolint:gosec // test data
 	default:
 		hdr = append(hdr, 0x80|127)
 		var b [8]byte
@@ -162,7 +162,7 @@ func (w *wsTestConn) assertClosed(t *testing.T, timeout time.Duration) {
 		}
 		op, _, err := w.readFrame(rem)
 		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() { //nolint:errorlint // direct net.Error from Read
 				t.Fatalf("websocket remained open after revocation (timed out)")
 			}
 			// EOF / connection reset confirms server closed the connection.

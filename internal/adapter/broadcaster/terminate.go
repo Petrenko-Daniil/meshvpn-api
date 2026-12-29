@@ -5,7 +5,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/hmac"
-	"crypto/md5"
+	"crypto/md5" //nolint:gosec // the Pusher HTTP API requires body_md5
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -102,7 +102,7 @@ func (t *ReverbTerminator) TerminateMember(ctx context.Context, memberID string)
 		}
 		return fmt.Errorf("broadcaster: terminate_connections failed: %w", err)
 	}
-	defer res.Body.Close()
+	defer res.Body.Close() //nolint:errcheck // response body close
 
 	if res.StatusCode < 200 || res.StatusCode > 299 {
 		snippet, _ := io.ReadAll(io.LimitReader(res.Body, 512))

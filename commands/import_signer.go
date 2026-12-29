@@ -247,11 +247,11 @@ func (cmd *ImportSigner) readPeersJSON() (string, error) {
 	if filePath == "" {
 		return "", console.Usagef("--peers-file (or --peers) is required")
 	}
-	f, err := os.Open(filePath)
+	f, err := os.Open(filePath) //nolint:gosec // the operator names the file
 	if err != nil {
 		return "", fmt.Errorf("open --peers-file: %w", err)
 	}
-	defer f.Close()
+	defer f.Close() //nolint:errcheck // read-only file
 
 	info, err := f.Stat()
 	if err != nil {

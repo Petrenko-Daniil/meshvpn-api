@@ -62,6 +62,6 @@ func (e beforeMutationError) Unwrap() error { return e.error }
 // IsBeforeMutation requires an explicit guarantee for the entire failure.
 // A joined error can include a separate, unknown outcome.
 func IsBeforeMutation(err error) bool {
-	_, ok := err.(beforeMutationError)
+	_, ok := err.(beforeMutationError) //nolint:errorlint // only the outermost error carries the marker
 	return ok
 }

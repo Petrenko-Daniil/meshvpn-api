@@ -43,7 +43,7 @@ func (s countingSeatsSubmitter) SubmitSeatLeasePut(_ context.Context, _ controlp
 		return nil, oplog.Hash{}, domain.ErrUnavailable
 	}
 	n := s.puts.Add(1)
-	h := oplog.Hash(bytes.Repeat([]byte{byte(n)}, 32))
+	h := oplog.Hash(bytes.Repeat([]byte{byte(n)}, 32)) //nolint:gosec // test data
 	return &sync.SubmitOpResponse{Version: sync.ProtocolVersion, Status: sync.SubmitAccepted, OpHash: h[:]}, h, nil
 }
 
@@ -59,7 +59,7 @@ func TestIdempotencyKeyAcrossMutatingPostEndpoints(t *testing.T) {
 	userPuts := new(atomic.Int64)
 	devPuts := new(atomic.Int64)
 
-	netID := strings.Repeat("aa", 32)
+	var netID string
 	resID := strings.Repeat("c1", 16)
 	node1 := strings.Repeat("11", 32)
 	node2 := strings.Repeat("22", 32)

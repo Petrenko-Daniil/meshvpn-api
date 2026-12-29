@@ -125,7 +125,7 @@ func preserveReservedSeat(ctx context.Context, networkID, hash string, op *oplog
 	// StartNewIncarnation deletes network_signer_pending_ops. Promote a pending
 	// reservation to ambiguous before deleting the op bytes so reconciliation
 	// can still verify and commit the seat if the retired op lands later.
-	updatedAtMs := int64(hlc.FromUint64(op.Time).Physical())
+	updatedAtMs := hlc.FromUint64(op.Time).Physical()
 	if updatedAtMs < 0 {
 		return controlplane.ErrChainConflict
 	}
@@ -187,7 +187,7 @@ func seatLeaseFromOp(op *oplog.Op, resource []byte, resourceID, seatID string, s
 		UpdatedAt:  updatedAtMs,
 	}
 	switch holderKind {
-	case uint64(oplog.HolderDevice):
+	case oplog.HolderDevice:
 		rawSlot, ok := fields[oplog.SeatSlot]
 		if !ok {
 			return seats.SeatLease{}, controlplane.ErrChainConflict
@@ -198,7 +198,7 @@ func seatLeaseFromOp(op *oplog.Op, resource []byte, resourceID, seatID string, s
 		}
 		lease.HolderKind = seats.HolderKindDevice
 		lease.Slot = &slot
-	case uint64(oplog.HolderNode):
+	case oplog.HolderNode:
 		if len(holderID) != 32 {
 			return seats.SeatLease{}, controlplane.ErrChainConflict
 		}
