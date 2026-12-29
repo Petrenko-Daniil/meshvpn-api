@@ -574,7 +574,7 @@ func (s *Submitter) submitAndReconcile(ctx context.Context, netID [32]byte, netH
 		}
 		if err := s.store.CommitPendingOp(context.WithoutCancel(ctx), netHex, pending.Incarnation, pending.Seq, pending.OpHash, now); err != nil {
 			if errors.Is(err, ErrChainConflict) {
-				if cur, gErr := s.store.GetSigner(ctx, netHex); gErr == nil && s.pendingOpStored(ctx, netID, cur, pending, h) {
+				if cur, gErr := s.store.GetSigner(context.WithoutCancel(ctx), netHex); gErr == nil && s.pendingOpStored(ctx, netID, cur, pending, h) {
 					return resp, h, nil
 				}
 				return resp, h, fmt.Errorf("%w: %s", ErrAmbiguousSubmit, err.Error())

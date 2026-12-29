@@ -769,6 +769,7 @@ func insertWatermarkOpHashes(ctx context.Context, networkID string, opHexes []st
 // ReserveDeviceSlot atomically allocates the next free slot index for userID.
 func (UsersStore) ReserveDeviceSlot(ctx context.Context, networkID, userID, deviceID string, reservedAt int64) (users.DeviceSlotReservation, error) {
 	var out users.DeviceSlotReservation
+	callbackDone := false
 	err := db.Transaction(ctx, func(txCtx context.Context) error {
 		// Lock the parent network row in the same order as ApplyProjection so
 		// PostgreSQL READ COMMITTED cannot observe a concurrently replaced
@@ -836,11 +837,12 @@ func (UsersStore) ReserveDeviceSlot(ctx context.Context, networkID, userID, devi
 			Slot:       uint64(nextSlot),
 			ReservedAt: reservedAt,
 		}
+		callbackDone = true
 		return nil
 	})
 	if err != nil {
 		// If the callback never completed, no COMMIT was attempted.
-		if out.DeviceID == "" {
+		if !callbackDone {
 			return users.DeviceSlotReservation{}, domain.BeforeMutation(err)
 		}
 		return users.DeviceSlotReservation{}, err

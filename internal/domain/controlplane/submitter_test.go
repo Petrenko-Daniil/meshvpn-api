@@ -2028,3 +2028,43 @@ func TestSeatReserveFailureAfterPublicationKeepsHash(t *testing.T) {
 		})
 	}
 }
+
+type cancelOnCommitStore struct {
+	*memSignerStore
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnCommitStore) CommitPendingOp(ctx context.Context, networkID string, incarnation, seq uint64, opHash string, updatedAt time.Time) error {
+	// Simulate another instance committing the op just as our request context is canceled.
+	if err := c.memSignerStore.CommitPendingOp(context.Background(), networkID, incarnation, seq, opHash, updatedAt); err != nil {
+		return err
+	}
+	c.cancel()
+	return controlplane.ErrChainConflict
+}
+
+func (c *cancelOnCommitStore) GetSigner(ctx context.Context, networkID string) (controlplane.SignerState, error) {
+	if err := ctx.Err(); err != nil {
+		return controlplane.SignerState{}, err
+	}
+	return c.memSignerStore.GetSigner(ctx, networkID)
+}
+
+func TestSubmitterCommitRaceReadsCommittedSignerAfterCancel(t *testing.T) {
+	h := newH1Harness(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	store := &cancelOnCommitStore{memSignerStore: h.store, cancel: cancel}
+	signer, err := controlplane.NewSigner(h.del, 0, oplog.Hash{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := controlplane.NewSubmitter(signer, store, h.client, h.clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, hash, err := sub.SubmitSeatLeasePut(ctx, seatPut(0, bytes.Repeat([]byte{2}, 32), h.f.now.Uint64()+1))
+	if err != nil || resp == nil || hash.IsZero() {
+		t.Fatalf("expected concurrent commit recognized after cancel: resp=%+v hash=%x err=%v", resp, hash, err)
+	}
+}

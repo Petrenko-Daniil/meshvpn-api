@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -1456,4 +1457,269 @@ func TestReservationUpgradeCrashAndStaleWriters(t *testing.T) {
 	if got, err := store.GetSeat(ctx, netID, resID, seatID); err != nil || got.State != seats.SeatStateActive {
 		t.Fatalf("stale revoke changed seat: %+v %v", got, err)
 	}
+}
+
+func TestRetirePendingSeatPreservesMetadataAndHandlesEpochZeroRevoke(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+	nowHLC := hlc.New(now.UnixMilli(), 0)
+	rootKey, err := meshcrypto.NewKeyFromSeed(bytes.Repeat([]byte{91}, meshcrypto.SeedSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcKey, err := meshcrypto.NewKeyFromSeed(bytes.Repeat([]byte{92}, meshcrypto.SeedSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDef := func(k meshcrypto.PrivateKey, role uint8, weight uint16, scopes ...string) *chain.KeyDef {
+		pub := k.Public()
+		return &chain.KeyDef{Type: chain.KeyTypeEd25519, Public: pub[:], Role: role, Weight: weight, Scopes: scopes}
+	}
+	c := chain.New()
+	genesis := &chain.AUM{
+		Version: 1, Kind: chain.KindGenesis,
+		Key:     keyDef(rootKey, chain.RoleRoot, 100, chain.ScopeChain),
+		Params:  &chain.Params{NetworkName: "retire-meta-net", ChainThreshold: 100},
+		Created: nowHLC.Uint64(),
+	}
+	if err := genesis.Sign(rootKey); err != nil {
+		t.Fatal(err)
+	}
+	gRaw, err := genesis.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Add(gRaw); err != nil {
+		t.Fatal(err)
+	}
+	netID, err := genesis.Hash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	addKey := &chain.AUM{
+		Version: 1, Kind: chain.KindAddKey, Prev: netID[:],
+		Key:     keyDef(svcKey, chain.RoleService, 0, "res:lease"),
+		Created: nowHLC.Uint64() + 1,
+	}
+	if err := addKey.Sign(rootKey); err != nil {
+		t.Fatal(err)
+	}
+	aRaw, err := addKey.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Add(aRaw); err != nil {
+		t.Fatal(err)
+	}
+	head, err := addKey.Hash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	chainState, ok := c.State(head)
+	if !ok {
+		t.Fatal("missing chain state")
+	}
+	del, err := signing.NewDelegatedSigner(chainState, netID, head, svcKey, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := controlplane.NewSigner(del, 0, oplog.Hash{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resBytes := bytes.Repeat([]byte{0x44}, 16)
+	nodeBytes := bytes.Repeat([]byte{0x55}, 32)
+	benBytes := bytes.Repeat([]byte{0x66}, 16)
+	netHex := hex.EncodeToString(netID[:])
+	resHex := hex.EncodeToString(resBytes)
+	nodeHex := hex.EncodeToString(nodeBytes)
+	benHex := hex.EncodeToString(benBytes)
+	svcKID := del.KeyID()
+
+	setupDB := func(t *testing.T, name string) (context.Context, int64) {
+		t.Helper()
+		url, _ := testenv.NewIsolatedDB(t, name)
+		ctx, _ := openSharedDBInstance(t, url, true)
+		if err := db.Table("networks").Insert(ctx, db.Values{
+			"id": netHex, "name": name, "authority_node": "192.0.2.10:8443",
+			"peers_count": 1, "region": "eu-central", "created_at": now, "updated_at": now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Table("resources").InsertGetID(ctx, db.Values{
+			"network_id": netHex, "resource_id": resHex, "label": "pool", "kind": "ext_sub",
+			"delivery": "gateway", "capacity_mode": "unlimited", "source_gen": 2,
+			"status": "active", "tags_json": "[]", "updated_at_ms": now.UnixMilli(),
+			"created_at": now, "updated_at": now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		opID, err := db.Table("operators").InsertGetID(ctx, db.Values{
+			"handle": "owner", "role": "owner", "password_hash": "fake", "created_at": now, "updated_at": now,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Table("operator_network_grants").Insert(ctx, db.Values{
+			"operator_id": opID, "network_id": netHex, "role": "owner", "created_at": now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := (dbstore.SignerStore{}).SaveSigner(ctx, controlplane.SignerState{
+			NetworkID:           netHex,
+			KeyID:               hex.EncodeToString(svcKID[:]),
+			KeyRole:             "service",
+			Incarnation:         1,
+			EncryptedPrivateKey: bytes.Repeat([]byte{1}, 64),
+			AuthorityPeers:      []controlplane.AuthorityPeer{},
+			CreatedAt:           now,
+			UpdatedAt:           now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return ctx, opID
+	}
+
+	t.Run("pending seat put promoted to ambiguous on retire", func(t *testing.T) {
+		ctx, _ := setupDB(t, "retire_pending_put")
+		sg := uint64(2)
+		op, h, raw, err := signer.SignSeatLeasePutAt(controlplane.SeatLeasePut{
+			ResourceID: resBytes, SeatIdx: 0, Epoch: 1,
+			HolderKind: oplog.HolderNode, HolderID: nodeBytes,
+			State: oplog.SeatActive, Beneficiary: benBytes, SourceGen: &sg,
+			Time: hlc.New(now.UnixMilli(), 0).Uint64(),
+		}, 0, oplog.Hash{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		seatIDHex := hex.EncodeToString(op.Body.Entity.ID)
+		opHashHex := hex.EncodeToString(h[:])
+
+		signerStore := dbstore.SignerStore{}
+		if err := signerStore.ReservePendingOp(ctx, netHex, 1, 0, controlplane.PendingOp{
+			Incarnation: 1, Seq: 1, OpHash: opHashHex, Op: raw, CreatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Leave reservation in pending state with empty pending_op_hash (crash before MarkSeatReservationAmbiguous).
+		if _, err := (dbstore.SeatsStore{}).ReserveSeat(ctx, netHex, resHex, seats.ReserveSeatInput{
+			SeatIdx: 0, ReservedAt: now.UnixMilli(),
+			SeatID: func(uint64) string { return seatIDHex },
+		}); err != nil {
+			t.Fatal(err)
+		}
+		st, err := signerStore.GetSigner(ctx, netHex)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := signerStore.RetirePendingOp(ctx, st, "owner"); err != nil {
+			t.Fatalf("RetirePendingOp: %v", err)
+		}
+
+		items, err := (dbstore.SeatsStore{}).ListSeatReservations(ctx, netHex)
+		if err != nil || len(items) != 1 {
+			t.Fatalf("expected 1 preserved reservation, got %+v err=%v", items, err)
+		}
+		item := items[0]
+		if item.State != seats.SeatReservationStateAmbiguous || item.PendingOpHash != opHashHex || item.PendingStateJSON == "" {
+			t.Fatalf("expected promoted ambiguous reservation with hash and lease json, got %+v", item)
+		}
+		var lease seats.SeatLease
+		if err := json.Unmarshal([]byte(item.PendingStateJSON), &lease); err != nil {
+			t.Fatalf("unmarshal pending_state_json: %v", err)
+		}
+		if lease.ID != seatIDHex || lease.ResourceID != resHex || lease.HolderKind != seats.HolderKindNode ||
+			lease.HolderID != nodeHex || lease.BeneficiaryUserID == nil || *lease.BeneficiaryUserID != benHex ||
+			lease.SourceGen != 2 || lease.State != seats.SeatStateActive || lease.LeaseEpoch != 1 {
+			t.Fatalf("unexpected reconstructed lease: %+v", lease)
+		}
+
+		// ReconcileReservations commits the seat once the retired op is confirmed on an authority.
+		svc := seats.NewService(dbstore.SeatsStore{}, nil, func(context.Context, string) (seats.Submitter, error) {
+			return &appliedReconcilerSubmitter{applied: true, wantHash: h, wantSeat: seatIDHex, wantAction: oplog.ActionPut}, nil
+		}, authz.NewDefaultPolicy(), fixedDomainClock(now.Add(2*time.Minute)))
+		rep, err := svc.ReconcileReservations(ctx, netHex)
+		if err != nil || rep.Committed != 1 || rep.Pending != 0 {
+			t.Fatalf("expected retired op reconciled and committed, got %+v err=%v", rep, err)
+		}
+		got, err := (dbstore.SeatsStore{}).GetSeat(ctx, netHex, resHex, seatIDHex)
+		if err != nil || got.HolderID != nodeHex || got.State != seats.SeatStateActive {
+			t.Fatalf("unexpected committed seat: %+v err=%v", got, err)
+		}
+	})
+
+	t.Run("epoch 0 revoke reservation retires cleanly", func(t *testing.T) {
+		ctx, _ := setupDB(t, "retire_epoch0_revoke")
+		seat0Bytes := oplog.SeatLeaseID(resBytes, 0, 0)
+		seat0Hex := hex.EncodeToString(seat0Bytes[:])
+		issuanceHash := strings.Repeat("aa", 32)
+		if err := (dbstore.SeatsStore{}).SaveSeat(ctx, netHex, seats.SeatLease{
+			ID: seat0Hex, ResourceID: resHex, SeatIdx: 0, LeaseEpoch: 0,
+			HolderKind: seats.HolderKindNode, HolderID: nodeHex,
+			State: seats.SeatStateActive, SourceGen: 2, OpHash: issuanceHash,
+			UpdatedAt: now.UnixMilli(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := (dbstore.SeatsStore{}).ReserveSeatRevoke(ctx, netHex, resHex, seat0Hex, now.UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+		depBytes, _ := hex.DecodeString(issuanceHash)
+		_, h, raw, err := signer.SignSeatLeaseTombstoneAt(controlplane.SeatLeaseTombstone{
+			ResourceID: resBytes, SeatIdx: 0, Epoch: 0,
+			Deps: []oplog.Hash{oplog.Hash(depBytes)},
+			Time: hlc.New(now.UnixMilli()+10, 0).Uint64(),
+		}, 0, oplog.Hash{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		opHashHex := hex.EncodeToString(h[:])
+		signerStore := dbstore.SignerStore{}
+		if err := signerStore.ReservePendingOp(ctx, netHex, 1, 0, controlplane.PendingOp{
+			Incarnation: 1, Seq: 1, OpHash: opHashHex, Op: raw, CreatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		st, err := signerStore.GetSigner(ctx, netHex)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := signerStore.RetirePendingOp(ctx, st, "owner"); err != nil {
+			t.Fatalf("RetirePendingOp on epoch-0 revoke: %v", err)
+		}
+		items, err := (dbstore.SeatsStore{}).ListSeatReservations(ctx, netHex)
+		if err != nil || len(items) != 1 || items[0].State != seats.SeatReservationStateAmbiguous || items[0].PendingOpHash != opHashHex {
+			t.Fatalf("expected ambiguous epoch-0 revoke reservation with hash, got %+v err=%v", items, err)
+		}
+		svc := seats.NewService(dbstore.SeatsStore{}, nil, func(context.Context, string) (seats.Submitter, error) {
+			return &appliedReconcilerSubmitter{applied: true, wantHash: h, wantSeat: seat0Hex, wantAction: oplog.ActionTombstone}, nil
+		}, authz.NewDefaultPolicy(), fixedDomainClock(now.Add(2*time.Minute)))
+		rep, err := svc.ReconcileReservations(ctx, netHex)
+		if err != nil || rep.Committed != 1 || rep.Pending != 0 {
+			t.Fatalf("expected retired epoch-0 revoke reconciled, got %+v err=%v", rep, err)
+		}
+		got, err := (dbstore.SeatsStore{}).GetSeat(ctx, netHex, resHex, seat0Hex)
+		if err != nil || got.State != seats.SeatStateReleased {
+			t.Fatalf("expected epoch-0 seat released, got %+v err=%v", got, err)
+		}
+	})
+}
+
+type appliedReconcilerSubmitter struct {
+	applied    bool
+	wantHash   oplog.Hash
+	wantSeat   string
+	wantAction uint8
+}
+
+func (a *appliedReconcilerSubmitter) SubmitSeatLeasePut(context.Context, controlplane.SeatLeasePut) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	return nil, oplog.Hash{}, errors.New("unexpected submit")
+}
+
+func (a *appliedReconcilerSubmitter) SubmitSeatLeaseTombstone(context.Context, controlplane.SeatLeaseTombstone) (*sync.SubmitOpResponse, oplog.Hash, error) {
+	return nil, oplog.Hash{}, errors.New("unexpected submit")
+}
+
+func (a *appliedReconcilerSubmitter) ReconcileSeat(_ context.Context, hash oplog.Hash, seatID string, action uint8) (bool, error) {
+	return a.applied && hash == a.wantHash && seatID == a.wantSeat && action == a.wantAction, nil
 }

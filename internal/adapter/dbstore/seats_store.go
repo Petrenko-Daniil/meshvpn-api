@@ -229,6 +229,7 @@ func (s SeatsStore) ReserveSeat(ctx context.Context, networkID, resourceID strin
 	}
 	seatIdxDB := int64(in.SeatIdx)
 	var out seats.SeatReservation
+	callbackDone := false
 	err := db.Transaction(ctx, func(txCtx context.Context) error {
 		res, err := getResourceForUpdate(txCtx, networkID, resourceID)
 		if err != nil {
@@ -300,11 +301,12 @@ func (s SeatsStore) ReserveSeat(ctx context.Context, networkID, resourceID strin
 			LeaseEpoch:    epoch,
 			ReservedAt:    in.ReservedAt,
 		}
+		callbackDone = true
 		return nil
 	})
 	if err != nil {
 		// If the callback never completed, no COMMIT was attempted.
-		if out.ReservationID == 0 {
+		if !callbackDone {
 			return seats.SeatReservation{}, domain.BeforeMutation(err)
 		}
 		return seats.SeatReservation{}, err
