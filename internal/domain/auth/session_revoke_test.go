@@ -9,6 +9,7 @@ import (
 	"meshvpn.local/admin-api/internal/domain"
 	"meshvpn.local/admin-api/internal/domain/auth"
 	"meshvpn.local/admin-api/internal/domain/authz"
+	"meshvpn.local/admin-api/internal/domain/fleet"
 )
 
 const revokeTestPassword = "fake-test-password-123"
@@ -165,6 +166,63 @@ func TestRevokeRejectsInvalidSessionIDAndNilPrincipal(t *testing.T) {
 	}
 	f.assertLive(t, f.aliceTok, true)
 	f.assertLive(t, f.bobTok, true)
+}
+
+func TestRevokeOtherOperatorSessionOnForeignNetworkIsNotFound(t *testing.T) {
+	f := newRevokeFixture(t, authz.NewDefaultPolicy())
+	ctx := context.Background()
+	f.store.networks["net-us-02"] = fleet.Network{ID: "net-us-02", Name: "US Secondary", AuthorityNode: "us-auth", Region: "US"}
+
+	if _, err := f.svc.CreateOperator(ctx, auth.CreateOperatorInput{
+		Handle:         "carol-op",
+		Password:       revokeTestPassword,
+		Role:           authz.RoleOwner,
+		GrantNetworkID: "net-us-02",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	carolRes, err := f.svc.Login(ctx, auth.LoginInput{
+		NetworkID:  "net-us-02",
+		Handle:     "carol-op",
+		Credential: revokeTestPassword,
+		RemoteIP:   "192.0.2.25",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	carolPrincipal, err := f.svc.AuthenticateToken(ctx, carolRes.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Alice (owner on net-eu-01 only) must not revoke Carol's session on net-us-02.
+	if err := f.svc.RevokeOperatorSession(ctx, f.alice, carolPrincipal.SessionID, "192.0.2.21"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("cross-network revoke: got %v, want ErrNotFound", err)
+	}
+	f.assertLive(t, carolRes.Token, true)
+
+	// Even if Bob also holds a grant on net-us-02 and logs into net-us-02,
+	// Alice (net-eu-01 only) must not revoke Bob's net-us-02 session.
+	if err := f.store.GrantNetworkAccess(ctx, f.bob.Subject.OperatorID, "net-us-02", authz.RoleOwner, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	bobNet2Res, err := f.svc.Login(ctx, auth.LoginInput{
+		NetworkID:  "net-us-02",
+		Handle:     "bob-op",
+		Credential: revokeTestPassword,
+		RemoteIP:   "192.0.2.26",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobNet2Principal, err := f.svc.AuthenticateToken(ctx, bobNet2Res.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.RevokeOperatorSession(ctx, f.alice, bobNet2Principal.SessionID, "192.0.2.21"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("shared operator foreign-network session revoke: got %v, want ErrNotFound", err)
+	}
+	f.assertLive(t, bobNet2Res.Token, true)
 }
 
 // A disable or password change that commits after the password check but

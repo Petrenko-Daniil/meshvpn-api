@@ -104,16 +104,43 @@ func TestNegativeSessionRevokeWithoutPermission(t *testing.T) {
 	f.client.WithHeader("Authorization", f.tokenA).Get("/api/v1/auth/session").AssertStatus(http.StatusOK)
 }
 
-// TestNegativeSessionRevokeAdminAnyAndReplay: with the default owner policy an
-// operator revokes another operator's session; the revoked token cannot be
-// replayed, and a second revoke answers 409.
+// TestNegativeSessionRevokeCrossNetworkBlockedAndSameNetworkAdminAllowed:
+// an owner on netA cannot revoke a session on netB (returns 404, tokenB stays
+// live), while revoking another operator's session on shared netA succeeds,
+// rejects replay, and answers 409 on repeat revoke.
 func TestNegativeSessionRevokeAdminAnyAndReplay(t *testing.T) {
 	f := newNegFixture(t, negOptions{})
 	bID := f.sessionIDOf(t, f.tokenB)
 
-	f.run(t, negCase{name: "admin revokes foreign session", method: http.MethodDelete, path: sessionRevokePath(bID), auth: f.tokenA, want: 204})
-	f.client.WithHeader("Authorization", f.tokenB).Get("/api/v1/auth/session").AssertStatus(http.StatusUnauthorized)
-	f.run(t, negCase{name: "repeat revoke is conflict", method: http.MethodDelete, path: sessionRevokePath(bID), auth: f.tokenA, want: 409, code: "conflict"})
+	// Cross-network IDOR check: operator A (netA only) cannot revoke operator B's netB session.
+	f.run(t, negCase{name: "cross-network foreign session is not_found", method: http.MethodDelete, path: sessionRevokePath(bID), auth: f.tokenA, want: 404, code: "not_found"})
+	f.client.WithHeader("Authorization", f.tokenB).Get("/api/v1/auth/session").AssertStatus(http.StatusOK)
+
+	// Same-network operator session can be revoked by netA owner.
+	ctx := f.client.Context()
+	if _, err := services.From(ctx).Auth.CreateOperator(ctx, domainauth.CreateOperatorInput{
+		Handle:         "neg-owner-a2",
+		Password:       "fake-test-password-123",
+		Role:           authz.RoleOwner,
+		GrantNetworkID: f.netA,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resA2, err := services.From(ctx).Auth.Login(ctx, domainauth.LoginInput{
+		NetworkID:  f.netA,
+		Handle:     "neg-owner-a2",
+		Credential: "fake-test-password-123",
+		RemoteIP:   "192.0.2.16",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokA2 := "Bearer " + resA2.Token
+	a2ID := f.sessionIDOf(t, tokA2)
+
+	f.run(t, negCase{name: "admin revokes same-network session", method: http.MethodDelete, path: sessionRevokePath(a2ID), auth: f.tokenA, want: 204})
+	f.client.WithHeader("Authorization", tokA2).Get("/api/v1/auth/session").AssertStatus(http.StatusUnauthorized)
+	f.run(t, negCase{name: "repeat revoke is conflict", method: http.MethodDelete, path: sessionRevokePath(a2ID), auth: f.tokenA, want: 409, code: "conflict"})
 	// The admin's own session is unaffected.
 	f.client.WithHeader("Authorization", f.tokenA).Get("/api/v1/auth/session").AssertStatus(http.StatusOK)
 }

@@ -3,6 +3,7 @@ package dbstore
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"go.laravel.com/db"
@@ -248,6 +249,33 @@ func (AuthStore) ListActiveOperatorSessions(ctx context.Context, operatorID int6
 	rows, err := db.Select[sessionRow](ctx,
 		"select "+sessionColumns+" from operator_sessions where operator_id = ? and revoked_at is null and expires_at > ? order by id desc limit ?",
 		operatorID, now.UTC(), limit,
+	)
+	if err != nil {
+		return nil, mapDBError(err)
+	}
+	out := make([]auth.Session, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, toDomainSession(row))
+	}
+	return out, nil
+}
+
+// ListActiveOperatorSessionsForNetworks returns up to limit active sessions of
+// operatorID scoped to networkIDs, newest first.
+func (AuthStore) ListActiveOperatorSessionsForNetworks(ctx context.Context, operatorID int64, networkIDs []string, now time.Time, limit int) ([]auth.Session, error) {
+	if len(networkIDs) == 0 {
+		return nil, nil
+	}
+	placeholders := strings.Repeat("?,", len(networkIDs)-1) + "?"
+	args := make([]any, 0, len(networkIDs)+3)
+	args = append(args, operatorID)
+	for _, id := range networkIDs {
+		args = append(args, id)
+	}
+	args = append(args, now.UTC(), limit)
+	rows, err := db.Select[sessionRow](ctx,
+		"select "+sessionColumns+" from operator_sessions where operator_id = ? and network_id in ("+placeholders+") and revoked_at is null and expires_at > ? order by id desc limit ?",
+		args...,
 	)
 	if err != nil {
 		return nil, mapDBError(err)

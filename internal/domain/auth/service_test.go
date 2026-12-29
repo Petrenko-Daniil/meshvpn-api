@@ -408,6 +408,28 @@ func (m *memStore) ListActiveOperatorSessions(_ context.Context, operatorID int6
 	return out, nil
 }
 
+func (m *memStore) ListActiveOperatorSessionsForNetworks(_ context.Context, operatorID int64, networkIDs []string, now time.Time, limit int) ([]auth.Session, error) {
+	allowed := make(map[string]struct{}, len(networkIDs))
+	for _, id := range networkIDs {
+		allowed[id] = struct{}{}
+	}
+	var out []auth.Session
+	for _, sess := range m.sessions {
+		if sess.OperatorID != operatorID || sess.RevokedAt != nil || !sess.ExpiresAt.After(now) {
+			continue
+		}
+		if _, ok := allowed[sess.NetworkID]; !ok {
+			continue
+		}
+		out = append(out, sess)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
 // A flood of rate-limited login attempts must not grow audit_logs: each
 // rejected request is answered with 429 and writes no audit row.
 func TestRateLimitedLoginWritesNoAuditRow(t *testing.T) {

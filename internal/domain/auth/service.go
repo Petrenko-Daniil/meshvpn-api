@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,6 +75,9 @@ type Store interface {
 	// ListActiveOperatorSessions returns up to limit sessions of operatorID that
 	// are neither revoked nor expired at now, newest first.
 	ListActiveOperatorSessions(ctx context.Context, operatorID int64, now time.Time, limit int) ([]Session, error)
+	// ListActiveOperatorSessionsForNetworks returns up to limit active sessions
+	// of operatorID restricted to networkIDs, newest first.
+	ListActiveOperatorSessionsForNetworks(ctx context.Context, operatorID int64, networkIDs []string, now time.Time, limit int) ([]Session, error)
 	AppendAudit(ctx context.Context, entry audit.Entry) error
 	CreateDevice(ctx context.Context, dev *Device) error
 	FindDeviceByTokenHash(ctx context.Context, tokenHash string) (Device, error)
@@ -485,9 +489,10 @@ func (s *Service) Logout(ctx context.Context, principal *Principal, remoteIP str
 
 // RevokeOperatorSession revokes the session sessionID on behalf of principal.
 // An operator may always revoke its own sessions with session:revoke. Revoking
-// another operator's session additionally requires session:revoke-any; callers
-// without it get domain.ErrNotFound so session IDs cannot be enumerated. A
-// session that is already revoked yields domain.ErrConflict.
+// another operator's session additionally requires a network-scoped grant with
+// session:revoke-any on the target session's network; callers without it get
+// domain.ErrNotFound so foreign networks and session IDs cannot be enumerated.
+// A session that is already revoked yields domain.ErrConflict.
 func (s *Service) RevokeOperatorSession(ctx context.Context, principal *Principal, sessionID int64, remoteIP string) error {
 	if principal == nil {
 		return domain.ErrUnauthorized
@@ -504,7 +509,7 @@ func (s *Service) RevokeOperatorSession(ctx context.Context, principal *Principa
 	}
 	own := target.OperatorID == principal.Subject.OperatorID
 	if !own {
-		if err := s.policy.Authorize(&principal.Subject, authz.PermSessionRevokeAny); err != nil {
+		if err := s.policy.AuthorizeNetwork(&principal.Subject, target.NetworkID, authz.PermSessionRevokeAny); err != nil {
 			return domain.ErrNotFound
 		}
 	}
@@ -553,8 +558,10 @@ const (
 
 // ListOperatorSessions lists active sessions for the operator targetOperatorID,
 // or for the caller when targetOperatorID is 0. Listing sessions of another
-// operator requires session:revoke-any; without it the answer is
-// domain.ErrNotFound, matching revoke, so operator ids cannot be probed.
+// operator requires a shared network where the caller holds session:revoke-any;
+// only sessions on those shared networks are returned, and when none exist (or
+// the target operator does not exist) the answer is domain.ErrNotFound so
+// foreign networks and operator IDs cannot be probed.
 func (s *Service) ListOperatorSessions(ctx context.Context, principal *Principal, targetOperatorID int64, limit int) ([]SessionSummary, error) {
 	if principal == nil {
 		return nil, domain.ErrUnauthorized
@@ -568,18 +575,43 @@ func (s *Service) ListOperatorSessions(ctx context.Context, principal *Principal
 	if targetOperatorID < 0 {
 		return nil, &domain.ValidationError{Field: "operatorId", Message: "operatorId must be a positive integer"}
 	}
+	now := s.clock.NowUTC(ctx)
 	target := principal.Subject.OperatorID
+	var sessions []Session
+	var err error
 	if targetOperatorID != 0 && targetOperatorID != target {
-		if err := s.policy.Authorize(&principal.Subject, authz.PermSessionRevokeAny); err != nil {
+		allowedNets := make([]string, 0, len(principal.Subject.NetworkRoles))
+		for netID := range principal.Subject.NetworkRoles {
+			if s.policy.AuthorizeNetwork(&principal.Subject, netID, authz.PermSessionRevokeAny) == nil {
+				allowedNets = append(allowedNets, netID)
+			}
+		}
+		if len(allowedNets) == 0 {
 			return nil, domain.ErrNotFound
 		}
-		target = targetOperatorID
-	}
-
-	now := s.clock.NowUTC(ctx)
-	sessions, err := s.store.ListActiveOperatorSessions(ctx, target, now, limit)
-	if err != nil {
-		return nil, err
+		targetGrants, err := s.store.ListOperatorNetworkGrants(ctx, targetOperatorID)
+		if err != nil {
+			return nil, err
+		}
+		sharedNets := make([]string, 0, len(allowedNets))
+		for _, netID := range allowedNets {
+			if _, ok := targetGrants[netID]; ok {
+				sharedNets = append(sharedNets, netID)
+			}
+		}
+		if len(sharedNets) == 0 {
+			return nil, domain.ErrNotFound
+		}
+		sort.Strings(sharedNets)
+		sessions, err = s.store.ListActiveOperatorSessionsForNetworks(ctx, targetOperatorID, sharedNets, now, limit)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		sessions, err = s.store.ListActiveOperatorSessions(ctx, target, now, limit)
+		if err != nil {
+			return nil, err
+		}
 	}
 	out := make([]SessionSummary, 0, len(sessions))
 	for _, sess := range sessions {
