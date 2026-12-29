@@ -583,16 +583,51 @@ func TestServiceUsersCreateScopeLifecycleAndBoundaries(t *testing.T) {
 	ctx := context.Background()
 	op := ownerSubject(h.netHex)
 
-	// Create user.
+	// users:create-only key rejects setting or clearing User groups or tags before submitting.
+	for _, tc := range []struct {
+		name string
+		in   users.CreateUserInput
+	}{
+		{"tags", users.CreateUserInput{DisplayName: "alice", Tags: []string{"team:z", "env:prod"}}},
+		{"empty tags", users.CreateUserInput{DisplayName: "alice", Tags: []string{}}},
+		{"groups", users.CreateUserInput{DisplayName: "alice", Groups: []string{strings.Repeat("01", 16)}}},
+		{"empty groups", users.CreateUserInput{DisplayName: "alice", Groups: []string{}}},
+	} {
+		if _, err := svc.CreateUser(ctx, op, h.netHex, tc.in, "192.0.2.1"); !errors.Is(err, domain.ErrInvalidInput) || !domain.IsBeforeMutation(err) {
+			t.Fatalf("CreateUser with %s under users:create: got %v, want BeforeMutation(ErrInvalidInput)", tc.name, err)
+		}
+	}
+	if len(auditor.entries) != 0 {
+		t.Fatalf("expected no audit entries on rejected create, got %+v", auditor.entries)
+	}
+
+	// Create user without groups or tags.
 	u, err := svc.CreateUser(ctx, op, h.netHex, users.CreateUserInput{
 		DisplayName: "alice",
-		Tags:        []string{"team:z", "env:prod"},
 	}, "192.0.2.1")
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
-	if u.Status != users.UserStatusActive || len(u.Tags) != 2 || u.Tags[0] != "env:prod" {
+	if u.Status != users.UserStatusActive || len(u.Tags) != 0 || len(u.Groups) != 0 {
 		t.Fatalf("unexpected user: %+v", u)
+	}
+
+	// Amending groups or tags (including clearing) is also rejected under users:create.
+	for _, tc := range []struct {
+		name string
+		in   users.UpdateUserInput
+	}{
+		{"tags", users.UpdateUserInput{Tags: &[]string{"vip"}}},
+		{"clear tags", users.UpdateUserInput{Tags: &[]string{}}},
+		{"groups", users.UpdateUserInput{Groups: &[]string{strings.Repeat("01", 16)}}},
+		{"clear groups", users.UpdateUserInput{Groups: &[]string{}}},
+	} {
+		if _, err := svc.UpdateUser(ctx, op, h.netHex, u.ID, tc.in, "192.0.2.1"); !errors.Is(err, domain.ErrInvalidInput) {
+			t.Fatalf("UpdateUser with %s under users:create: got %v, want ErrInvalidInput", tc.name, err)
+		}
+	}
+	if len(auditor.entries) != 1 {
+		t.Fatalf("expected no audit entries on rejected update, got %+v", auditor.entries)
 	}
 
 	// Suspend self-created user works under users:create.

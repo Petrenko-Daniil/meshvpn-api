@@ -295,19 +295,48 @@ func TestUsersAndDevicesServiceKeyUsersCreateEndToEnd(t *testing.T) {
 		t.Fatalf("import service users:create key: %v", err)
 	}
 
+	// 0. users:create-only service key rejects User groups/tags before submitting anything.
+	for _, payload := range []map[string]any{
+		{"displayName": "alice", "tags": []string{"team:ops", "env:test"}},
+		{"displayName": "alice", "tags": []string{}},
+		{"displayName": "alice", "groups": []string{strings.Repeat("01", 16)}},
+		{"displayName": "alice", "groups": []string{}},
+	} {
+		rej := client.WithHeader("Authorization", authHeader).
+			PostJSON("/api/v1/networks/"+h.netIDHex+"/users", payload)
+		rej.AssertStatus(http.StatusUnprocessableEntity)
+		if !strings.Contains(rej.Body, "users:write") {
+			t.Fatalf("expected clear users:write message, got %s", rej.Body)
+		}
+	}
+
 	// 1. POST /users -> 201 Created.
 	createResp := client.WithHeader("Authorization", authHeader).
 		PostJSON("/api/v1/networks/"+h.netIDHex+"/users", map[string]any{
 			"displayName": "alice",
-			"tags":        []string{"team:ops", "env:test"},
 		})
 	createResp.AssertStatus(http.StatusCreated)
 	var created users.User
 	if err := json.Unmarshal([]byte(createResp.Body), &created); err != nil {
 		t.Fatalf("decode created user: %v", err)
 	}
-	if created.Status != users.UserStatusActive || created.Revoked || created.DeviceCount != 0 || len(created.Tags) != 2 || created.Tags[0] != "env:test" {
+	if created.Status != users.UserStatusActive || created.Revoked || created.DeviceCount != 0 || len(created.Tags) != 0 || len(created.Groups) != 0 {
 		t.Fatalf("unexpected created user: %+v", created)
+	}
+
+	// Amending groups or tags (including clearing) is rejected before submitting anything.
+	for _, payload := range []map[string]any{
+		{"tags": []string{"vip"}},
+		{"tags": []string{}},
+		{"groups": []string{strings.Repeat("01", 16)}},
+		{"groups": []string{}},
+	} {
+		rej := client.WithHeader("Authorization", authHeader).
+			PatchJSON("/api/v1/networks/"+h.netIDHex+"/users/"+created.ID, payload)
+		rej.AssertStatus(http.StatusUnprocessableEntity)
+		if !strings.Contains(rej.Body, "users:write") {
+			t.Fatalf("expected clear users:write message on patch, got %s", rej.Body)
+		}
 	}
 
 	// 2. GET /users and GET /users/{userId}.

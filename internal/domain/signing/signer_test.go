@@ -739,6 +739,37 @@ func TestUsersCreateServiceKeyAndUsersWriteAdminKey(t *testing.T) {
 		})
 	}
 
+	for _, tc := range []struct {
+		name  string
+		field uint64
+		value any
+	}{
+		{"user groups", oplog.UserGroups, [][]byte{bytes.Repeat([]byte{0x01}, 16)}},
+		{"user tags", oplog.UserTags, []string{"vip"}},
+		{"clear user groups", oplog.UserGroups, [][]byte{}},
+		{"clear user tags", oplog.UserTags, []string{}},
+	} {
+		t.Run("users:create rejects "+tc.name, func(t *testing.T) {
+			op := oplog.Op{
+				Version: 1,
+				Seq:     2,
+				Time:    now.Uint64() + 1,
+				Body: oplog.OpBody{
+					Entity: oplog.EntityRef{Type: oplog.EntityUser, ID: uid},
+					Action: oplog.ActionPut,
+					Fields: map[uint64]cbor.RawMessage{
+						oplog.UserCreatorKey: mustCBOR(t, wkid[:]),
+						oplog.UserIDNonce:    mustCBOR(t, unonce),
+						tc.field:             mustCBOR(t, tc.value),
+					},
+				},
+			}
+			if err := webSigner.SignOp(&op); !errors.Is(err, signing.ErrMissingScope) {
+				t.Fatalf("got %v, want ErrMissingScope", err)
+			}
+		})
+	}
+
 	// Delegated RoleAdmin with users:write (no chain:*) can sign User Tombstone and Device Revoke.
 	adminSigner, err := signing.NewDelegatedSigner(st, netID, head, usersAdmin, 1)
 	if err != nil {

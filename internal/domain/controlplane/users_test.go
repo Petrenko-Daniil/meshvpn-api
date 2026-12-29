@@ -102,16 +102,32 @@ func TestSignUserAndDeviceWithUsersCreateServiceKey(t *testing.T) {
 	devNonce := bytes.Repeat([]byte{0x22}, 16)
 	devID := oplog.CreatorID(oplog.LabelDeviceID, kid[:], devNonce)
 
-	// 1. Create user.
+	// 0. A users:create-only key may not set or clear User groups or tags (spec/oplog README §5).
+	for _, tc := range []struct {
+		name string
+		put  controlplane.UserPut
+	}{
+		{"set groups", controlplane.UserPut{UserID: userID, SetGroups: true, Groups: [][]byte{bytes.Repeat([]byte{0x01}, 16)}, CreatorKey: kid[:], IDNonce: userNonce, Time: now.Uint64()}},
+		{"clear groups", controlplane.UserPut{UserID: userID, SetGroups: true, Groups: [][]byte{}, CreatorKey: kid[:], IDNonce: userNonce, Time: now.Uint64()}},
+		{"set tags", controlplane.UserPut{UserID: userID, SetTags: true, Tags: []string{"env:prod"}, CreatorKey: kid[:], IDNonce: userNonce, Time: now.Uint64()}},
+		{"clear tags", controlplane.UserPut{UserID: userID, SetTags: true, Tags: []string{}, CreatorKey: kid[:], IDNonce: userNonce, Time: now.Uint64()}},
+	} {
+		t.Run("reject "+tc.name, func(t *testing.T) {
+			if _, _, err := s.SignUserPut(tc.put); !errors.Is(err, signing.ErrMissingScope) {
+				t.Fatalf("users:create %s: got %v, want ErrMissingScope", tc.name, err)
+			}
+		})
+	}
+	if s.LastSeq() != 0 {
+		t.Fatalf("cursor advanced after rejected user field ops: seq=%d", s.LastSeq())
+	}
+
+	// 1. Create user without groups or tags.
 	op1, h1, err := s.SignUserPut(controlplane.UserPut{
 		UserID:      userID,
 		DisplayName: strPtr("alice"),
 		Status:      controlplane.UserStatusActive,
 		CredGen:     uint64Ptr(0),
-		SetGroups:   true,
-		Groups:      [][]byte{bytes.Repeat([]byte{0x01}, 16), bytes.Repeat([]byte{0x02}, 16)},
-		SetTags:     true,
-		Tags:        []string{"env:prod", "team:core"},
 		CreatorKey:  kid[:],
 		IDNonce:     userNonce,
 		Time:        now.Uint64(),

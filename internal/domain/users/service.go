@@ -338,8 +338,14 @@ func (s *Service) CreateUser(ctx context.Context, sub *authz.Subject, networkID 
 		return User{}, domain.BeforeMutation(err)
 	}
 	kd := submitter.KeyDef()
-	if !kd.HasScope(usersWriteScope) && !kd.HasScope(usersCreateScope) {
+	hasWrite := kd.HasScope(usersWriteScope)
+	if !hasWrite && !kd.HasScope(usersCreateScope) {
 		return User{}, domain.BeforeMutation(fmt.Errorf("%w: %w", domain.ErrUnavailable, signing.ErrMissingScope))
+	}
+	if !hasWrite {
+		if err := rejectCreateOnlyUserFields(in.Groups != nil, in.Tags != nil); err != nil {
+			return User{}, domain.BeforeMutation(err)
+		}
 	}
 
 	preProj, err := s.projectForPrep(ctx, networkID, submitter)
@@ -367,11 +373,11 @@ func (s *Service) CreateUser(ctx context.Context, sub *authz.Subject, networkID 
 		IDNonce:     nonce,
 		Time:        opTime,
 	}
-	if len(groupBytes) > 0 {
+	if hasWrite && len(groupBytes) > 0 {
 		put.SetGroups = true
 		put.Groups = groupBytes
 	}
-	if len(tags) > 0 {
+	if hasWrite && len(tags) > 0 {
 		put.SetTags = true
 		put.Tags = tags
 	}
@@ -461,6 +467,9 @@ func (s *Service) UpdateUser(ctx context.Context, sub *authz.Subject, networkID,
 	var creatorKeyBytes, nonceBytes []byte
 	var deps []oplog.Hash
 	if !hasWrite {
+		if err := rejectCreateOnlyUserFields(parsed.setGroups, parsed.setTags); err != nil {
+			return User{}, domain.BeforeMutation(err)
+		}
 		creatorKeyBytes, nonceBytes, deps, err = resolveCreateScopedUserMeta(existing, kid, kidHex)
 		if err != nil {
 			return User{}, err
@@ -1148,6 +1157,16 @@ func (s *Service) appendAudit(
 		RemoteIP:        ipPtr,
 		Details:         details,
 	})
+}
+
+func rejectCreateOnlyUserFields(hasGroups, hasTags bool) error {
+	if hasGroups {
+		return &domain.ValidationError{Field: "groups", Message: "setting user groups requires the users:write scope"}
+	}
+	if hasTags {
+		return &domain.ValidationError{Field: "tags", Message: "setting user tags requires the users:write scope"}
+	}
+	return nil
 }
 
 func validateCreateUserInput(in CreateUserInput) (displayName, statusStr string, statusCode uint64, groupBytes [][]byte, groupHexes, tags []string, err error) {
