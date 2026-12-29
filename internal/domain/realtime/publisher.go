@@ -48,3 +48,16 @@ func PrivateChannelName(networkID string) (string, error) {
 type Publisher interface {
 	Publish(ctx context.Context, event Event) error
 }
+
+// SessionMemberID returns the Reverb subscriber identifier bound to sessionID.
+// It uses only URL-safe ASCII characters so HTTP path signing and matching are
+// identical across proxies and servers.
+func SessionMemberID(sessionID int64) string {
+	return fmt.Sprintf("sess-%d", sessionID)
+}
+
+// SessionTerminator closes active realtime WebSocket connections associated
+// with a revoked, expired, or de-authorized operator session.
+type SessionTerminator interface {
+	TerminateSession(ctx context.Context, sessionID int64) error
+}

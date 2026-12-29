@@ -17,6 +17,7 @@ import (
 	"meshvpn.local/admin-api/internal/domain/audit"
 	"meshvpn.local/admin-api/internal/domain/authz"
 	"meshvpn.local/admin-api/internal/domain/fleet"
+	"meshvpn.local/admin-api/internal/domain/realtime"
 )
 
 // Validation bounds for operator credentials, handles, and network IDs.
@@ -92,16 +93,33 @@ type Store interface {
 	RevokeOperatorSessions(ctx context.Context, operatorID int64, revokedAt time.Time) error
 }
 
+// DefaultRealtimeMaxTTL bounds how long a realtime WebSocket subscription may
+// remain open before the client must re-authorize with a live session token.
+const DefaultRealtimeMaxTTL = 1 * time.Hour
+
+type realtimeLease struct {
+	SessionID    int64
+	OperatorID   int64
+	NetworkID    string
+	AuthorizedAt time.Time
+}
+
 // Service implements operator authentication, session lifecycle, and creation.
 type Service struct {
-	tx         TxRunner
-	store      Store
-	hasher     PasswordHasher
-	limiter    LoginRateLimiter
-	policy     *authz.Policy
-	clock      domain.Clock
-	sessionTTL time.Duration
-	deviceTTL  time.Duration
+	tx             TxRunner
+	store          Store
+	hasher         PasswordHasher
+	limiter        LoginRateLimiter
+	policy         *authz.Policy
+	clock          domain.Clock
+	sessionTTL     time.Duration
+	deviceTTL      time.Duration
+	terminator     realtime.SessionTerminator
+	realtimeMaxTTL time.Duration
+
+	realtimeMu       sync.Mutex
+	realtimeSessions map[int64]realtimeLease
+	pendingTerminate map[int64]struct{}
 
 	dummyMu   sync.Mutex
 	dummyHash string
@@ -124,15 +142,182 @@ func NewService(
 		sessionTTL = 12 * time.Hour
 	}
 	return &Service{
-		tx:         tx,
-		store:      store,
-		hasher:     hasher,
-		limiter:    limiter,
-		policy:     policy,
-		clock:      clock,
-		sessionTTL: sessionTTL,
-		deviceTTL:  DefaultDeviceTTL,
+		tx:               tx,
+		store:            store,
+		hasher:           hasher,
+		limiter:          limiter,
+		policy:           policy,
+		clock:            clock,
+		sessionTTL:       sessionTTL,
+		deviceTTL:        DefaultDeviceTTL,
+		realtimeMaxTTL:   DefaultRealtimeMaxTTL,
+		realtimeSessions: map[int64]realtimeLease{},
+		pendingTerminate: map[int64]struct{}{},
 	}
+}
+
+// SetRealtimeTerminator configures active WebSocket termination and the maximum
+// lifetime of a realtime channel authorization before re-authorization is forced.
+func (s *Service) SetRealtimeTerminator(terminator realtime.SessionTerminator, maxTTL time.Duration) {
+	s.realtimeMu.Lock()
+	defer s.realtimeMu.Unlock()
+	s.terminator = terminator
+	if maxTTL > 0 {
+		s.realtimeMaxTTL = maxTTL
+	}
+}
+
+// TrackRealtimeSession records that principal was authorized to subscribe to
+// networkID so expiry, grant removal, and max connection TTL can terminate it.
+func (s *Service) TrackRealtimeSession(ctx context.Context, principal *Principal, networkID string) {
+	if principal == nil || principal.SessionID <= 0 {
+		return
+	}
+	now := s.clock.NowUTC(ctx)
+	s.realtimeMu.Lock()
+	defer s.realtimeMu.Unlock()
+	if s.realtimeSessions == nil {
+		s.realtimeSessions = map[int64]realtimeLease{}
+	}
+	s.realtimeSessions[principal.SessionID] = realtimeLease{
+		SessionID:    principal.SessionID,
+		OperatorID:   principal.Subject.OperatorID,
+		NetworkID:    networkID,
+		AuthorizedAt: now,
+	}
+}
+
+func (s *Service) terminateSession(ctx context.Context, sessionID int64) {
+	if sessionID <= 0 {
+		return
+	}
+	s.realtimeMu.Lock()
+	delete(s.realtimeSessions, sessionID)
+	term := s.terminator
+	s.realtimeMu.Unlock()
+	if term == nil {
+		return
+	}
+	if err := term.TerminateSession(ctx, sessionID); err != nil {
+		s.realtimeMu.Lock()
+		if s.pendingTerminate == nil {
+			s.pendingTerminate = map[int64]struct{}{}
+		}
+		s.pendingTerminate[sessionID] = struct{}{}
+		s.realtimeMu.Unlock()
+	}
+}
+
+func (s *Service) trackedSessionsForOperator(operatorID int64) []int64 {
+	s.realtimeMu.Lock()
+	defer s.realtimeMu.Unlock()
+	var ids []int64
+	for id, lease := range s.realtimeSessions {
+		if lease.OperatorID == operatorID {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// SweepRealtimeSessions terminates any tracked realtime session whose backing
+// operator session was revoked or expired, whose operator was disabled, whose
+// network grant or subscribe permission was removed, or whose WebSocket
+// authorization exceeded realtimeMaxTTL. It also retries pending terminations.
+func (s *Service) SweepRealtimeSessions(ctx context.Context) error {
+	now := s.clock.NowUTC(ctx)
+	s.realtimeMu.Lock()
+	term := s.terminator
+	maxTTL := s.realtimeMaxTTL
+	pending := make([]int64, 0, len(s.pendingTerminate))
+	for id := range s.pendingTerminate {
+		pending = append(pending, id)
+	}
+	leases := make([]realtimeLease, 0, len(s.realtimeSessions))
+	for _, lease := range s.realtimeSessions {
+		leases = append(leases, lease)
+	}
+	s.realtimeMu.Unlock()
+
+	if term == nil {
+		return nil
+	}
+
+	var errs []error
+	for _, id := range pending {
+		if err := term.TerminateSession(ctx, id); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		s.realtimeMu.Lock()
+		delete(s.pendingTerminate, id)
+		s.realtimeMu.Unlock()
+	}
+
+	for _, lease := range leases {
+		revoke, err := s.shouldTerminateLease(ctx, lease, now, maxTTL)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !revoke {
+			continue
+		}
+		if err := term.TerminateSession(ctx, lease.SessionID); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		s.realtimeMu.Lock()
+		if current, ok := s.realtimeSessions[lease.SessionID]; ok && current.AuthorizedAt.Equal(lease.AuthorizedAt) {
+			delete(s.realtimeSessions, lease.SessionID)
+		}
+		delete(s.pendingTerminate, lease.SessionID)
+		s.realtimeMu.Unlock()
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Service) shouldTerminateLease(ctx context.Context, lease realtimeLease, now time.Time, maxTTL time.Duration) (bool, error) {
+	if maxTTL > 0 && !now.Before(lease.AuthorizedAt.Add(maxTTL)) {
+		return true, nil
+	}
+	sess, err := s.store.FindSessionByID(ctx, lease.SessionID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return true, nil
+		}
+		return false, err
+	}
+	if sess.RevokedAt != nil || !sess.ExpiresAt.After(now) {
+		return true, nil
+	}
+	op, err := s.store.FindOperatorByID(ctx, sess.OperatorID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return true, nil
+		}
+		return false, err
+	}
+	if op.DisabledAt != nil {
+		return true, nil
+	}
+	grants, err := s.store.ListOperatorNetworkGrants(ctx, op.ID)
+	if err != nil {
+		return false, err
+	}
+	if _, stillBound := grants[sess.NetworkID]; !stillBound {
+		return true, nil
+	}
+	sub := authz.Subject{
+		OperatorID:   op.ID,
+		Handle:       op.Handle,
+		GlobalRole:   op.Role,
+		NetworkRoles: grants,
+	}
+	if err := s.policy.AuthorizeNetwork(&sub, lease.NetworkID, authz.PermRealtimeSubscribe); err != nil {
+		return true, nil
+	}
+	return false, nil
 }
 
 // Login authenticates an operator into networkID, rate-limiting by account and
@@ -468,7 +653,7 @@ func (s *Service) Logout(ctx context.Context, principal *Principal, remoteIP str
 	targetID := strconv.FormatInt(principal.SessionID, 10)
 	actorID := principal.Subject.OperatorID
 
-	return s.tx.InTx(ctx, func(txCtx context.Context) error {
+	err := s.tx.InTx(ctx, func(txCtx context.Context) error {
 		if err := s.store.RevokeSession(txCtx, principal.SessionID, now); err != nil {
 			return err
 		}
@@ -485,6 +670,11 @@ func (s *Service) Logout(ctx context.Context, principal *Principal, remoteIP str
 			Details:         map[string]any{"session_id": principal.SessionID},
 		})
 	})
+	if err != nil {
+		return err
+	}
+	s.terminateSession(ctx, principal.SessionID)
+	return nil
 }
 
 // RevokeOperatorSession revokes the session sessionID on behalf of principal.
@@ -522,7 +712,7 @@ func (s *Service) RevokeOperatorSession(ctx context.Context, principal *Principa
 	targetType := "operator_session"
 	targetID := strconv.FormatInt(target.ID, 10)
 
-	return s.tx.InTx(ctx, func(txCtx context.Context) error {
+	err = s.tx.InTx(ctx, func(txCtx context.Context) error {
 		if err := s.store.RevokeSession(txCtx, target.ID, now); err != nil {
 			if errors.Is(err, domain.ErrUnauthorized) {
 				// Lost a race with a concurrent revoke of the same session.
@@ -547,6 +737,11 @@ func (s *Service) RevokeOperatorSession(ctx context.Context, principal *Principa
 			},
 		})
 	})
+	if err != nil {
+		return err
+	}
+	s.terminateSession(ctx, target.ID)
+	return nil
 }
 
 const (

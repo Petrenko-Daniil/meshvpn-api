@@ -52,6 +52,11 @@ const FleetStaleTickName = "fleet-sweep-stale"
 // ambiguous seat-lease reservations against the authority / signer state.
 const SeatsReconcileTickName = "seats-reconcile-reservations"
 
+// RealtimeSweepTickName is the registered tick that terminates active Reverb
+// WebSocket subscriptions whose session expired, was revoked, lost its network
+// grant, or exceeded the maximum WebSocket connection TTL.
+const RealtimeSweepTickName = "realtime-sweep-sessions"
+
 // BuildOptions constructs laravel.Options alongside a closure that returns the
 // declared RouteAccess entries collected during route registration, used by
 // route authorization coverage tests.
@@ -157,6 +162,18 @@ func BuildOptions() (laravel.Options, func() []httpx.RouteAccess) {
 						return nil
 					}
 					return errors.Join(svc.ReconcileAllNetworks(ctx).Errors...)
+				},
+			},
+			{
+				Name:  RealtimeSweepTickName,
+				Every: 15 * time.Second,
+				When:  func(host laravel.Host) bool { return host.IsServer() },
+				Run: func(ctx context.Context) error {
+					svc := services.From(ctx).Auth
+					if svc == nil {
+						return nil
+					}
+					return svc.SweepRealtimeSessions(ctx)
 				},
 			},
 		},

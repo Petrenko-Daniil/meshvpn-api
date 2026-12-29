@@ -26,14 +26,16 @@ import (
 
 // Services holds the application's wired domain services and adapters.
 type Services struct {
-	Policy      *authz.Policy
-	Auth        *domainauth.Service
-	Fleet       *fleet.Service
-	Seats       *seats.Service
-	Users       *users.Service
-	Signers     *signerresolver.Resolver
-	Realtime    realtime.Publisher
-	Idempotency httpx.IdempotencyStore
+	Policy              *authz.Policy
+	Auth                *domainauth.Service
+	Fleet               *fleet.Service
+	Seats               *seats.Service
+	Users               *users.Service
+	Signers             *signerresolver.Resolver
+	Realtime            realtime.Publisher
+	BroadcastConnection string
+	ReverbConn          config.BroadcastConnection
+	Idempotency         httpx.IdempotencyStore
 }
 
 // New constructs Services from the environment and application container.
@@ -74,10 +76,26 @@ func New(env *config.Env, app *laravel.App) Services {
 
 	// Behind a secret path prefix the framework's publisher cannot reach the
 	// Reverb server, so publish over a connection that adds the prefix.
+	cfg := app.Config()
 	var publisher broadcaster.ReverbPublisher
-	if cfg := app.Config(); cfg.Broadcasting.Connection == "reverb" {
-		publisher.Direct = broadcaster.NewPrefixedReverb(
-			cfg.Broadcasting.Connections["reverb"], env.String(httpx.PathPrefixEnv, ""), cfg.Reverb.Path)
+	var reverbConn config.BroadcastConnection
+	if cfg.Broadcasting.Connection == "reverb" {
+		reverbConn = cfg.Broadcasting.Connections["reverb"]
+		prefix := env.String(httpx.PathPrefixEnv, "")
+		publisher.Direct = broadcaster.NewPrefixedReverb(reverbConn, prefix, cfg.Reverb.Path)
+
+		realtimeMaxTTL := domainauth.DefaultRealtimeMaxTTL
+		if raw := env.String("REVERB_MAX_CONNECTION_TTL", ""); raw != "" {
+			if parsed, err := time.ParseDuration(raw); err == nil && parsed > 0 {
+				realtimeMaxTTL = parsed
+			}
+		}
+		if realtimeMaxTTL > sessionTTL {
+			realtimeMaxTTL = sessionTTL
+		}
+		if terminator := broadcaster.NewReverbTerminator(reverbConn, prefix, cfg.Reverb.Path); terminator != nil {
+			authSvc.SetRealtimeTerminator(terminator, realtimeMaxTTL)
+		}
 	}
 
 	staleAfter := fleet.DefaultStaleAfter
@@ -115,14 +133,16 @@ func New(env *config.Env, app *laravel.App) Services {
 	})
 
 	return Services{
-		Policy:      policy,
-		Auth:        authSvc,
-		Fleet:       fleetSvc,
-		Seats:       seatsSvc,
-		Users:       usersSvc,
-		Signers:     signerResolver,
-		Realtime:    publisher,
-		Idempotency: dbstore.IdempotencyStore{},
+		Policy:              policy,
+		Auth:                authSvc,
+		Fleet:               fleetSvc,
+		Seats:               seatsSvc,
+		Users:               usersSvc,
+		Signers:             signerResolver,
+		Realtime:            publisher,
+		BroadcastConnection: cfg.Broadcasting.Connection,
+		ReverbConn:          reverbConn,
+		Idempotency:         dbstore.IdempotencyStore{},
 	}
 }
 
