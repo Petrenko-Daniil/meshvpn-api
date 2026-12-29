@@ -297,3 +297,34 @@ func TestDeployReadmeAvoidsSecretsInArgv(t *testing.T) {
 		}
 	}
 }
+
+func TestDeployCaddySnippetHardensUIHeaders(t *testing.T) {
+	raw, err := os.ReadFile("../deploy/caddy/meshvpn-admin.caddy.snippet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+
+	// Locate the UI file_server block and verify security headers are applied there.
+	uiIdx := strings.Index(text, "file_server")
+	if uiIdx < 0 {
+		t.Fatal("caddy snippet missing file_server block")
+	}
+	for _, want := range []string{
+		"Content-Security-Policy",
+		"default-src 'self'",
+		"script-src 'self'",
+		"frame-ancestors 'none'",
+		"object-src 'none'",
+		`X-Frame-Options "DENY"`,
+		`X-Content-Type-Options "nosniff"`,
+		`Referrer-Policy "no-referrer"`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("caddy snippet missing UI security header directive %q", want)
+		}
+	}
+	if strings.Contains(text, "unsafe-eval") {
+		t.Error("caddy snippet CSP must not permit unsafe-eval")
+	}
+}
