@@ -51,7 +51,8 @@ func authorizeNetworkChannel(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 	socket := *form.SocketID
-	if err := broadcast.ValidateSocket(socket); err != nil {
+	// Match operator_realtime_leases.socket_id on PostgreSQL as well as SQLite.
+	if err := broadcast.ValidateSocket(socket); err != nil || len(socket) > 64 {
 		return web.Abortf(http.StatusBadRequest, "Invalid socket_id.")
 	}
 	if form.ChannelName == nil {

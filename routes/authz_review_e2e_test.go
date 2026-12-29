@@ -288,6 +288,14 @@ func TestAuthzReviewBroadcastingAuthChannelAuthorizationAndRateLimit(t *testing.
 			AssertStatus(http.StatusForbidden)
 	}
 
+	// The framework accepts up to 200 bytes, but storage is limited to 64.
+	spent++
+	client.WithHeader("Authorization", tokA).PostJSON("/api/v1/broadcasting/auth", map[string]string{
+		"socket_id":    strings.Repeat("1", 63) + ".1",
+		"channel_name": "private-networks." + netA,
+	}).AssertStatus(http.StatusBadRequest)
+	client.AssertDatabaseCount("operator_realtime_leases", 0)
+
 	// Own network private channel succeeds (both form and JSON) and returns a signed grant.
 	spent++
 	okRes := client.WithHeader("Authorization", tokA).
