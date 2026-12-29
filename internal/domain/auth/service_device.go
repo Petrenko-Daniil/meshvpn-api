@@ -74,15 +74,11 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 	}
 	targetType := "operator"
 	targetID := strconv.FormatInt(op.ID, 10)
-	var revokedSessionIDs []int64
+	_, _, retainTTL := s.realtimeConfig()
+	var memberIDs []string
 	err = s.tx.InTx(ctx, func(txCtx context.Context) error {
-		active, err := s.store.ListActiveOperatorSessions(txCtx, op.ID, now, 1000)
-		if err != nil {
+		if _, err := s.store.LockOperator(txCtx, op.ID); err != nil {
 			return err
-		}
-		revokedSessionIDs = make([]int64, 0, len(active))
-		for _, sess := range active {
-			revokedSessionIDs = append(revokedSessionIDs, sess.ID)
 		}
 		if err := s.store.UpdateOperatorPasswordHash(txCtx, op.ID, hash, now); err != nil {
 			return err
@@ -91,6 +87,11 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 			return err
 		}
 		if err := s.store.RevokeOperatorSessions(txCtx, op.ID, now); err != nil {
+			return err
+		}
+		var err error
+		memberIDs, err = s.store.RevokeRealtimeLeasesForOperator(txCtx, op.ID, now, now.Add(retainTTL))
+		if err != nil {
 			return err
 		}
 		return s.store.AppendAudit(txCtx, audit.Entry{
@@ -107,7 +108,7 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 	if err != nil {
 		return err
 	}
-	s.terminateOperatorSessions(ctx, op.ID, revokedSessionIDs)
+	s.terminateMembersBestEffort(ctx, memberIDs)
 	return nil
 }
 
@@ -126,17 +127,13 @@ func (s *Service) DisableOperator(ctx context.Context, handle string) (Operator,
 		return Operator{}, err
 	}
 	now := s.clock.NowUTC(ctx)
+	_, _, retainTTL := s.realtimeConfig()
 	targetType := "operator"
 	targetID := strconv.FormatInt(op.ID, 10)
-	var revokedSessionIDs []int64
+	var memberIDs []string
 	err = s.tx.InTx(ctx, func(txCtx context.Context) error {
-		active, err := s.store.ListActiveOperatorSessions(txCtx, op.ID, now, 1000)
-		if err != nil {
+		if _, err := s.store.LockOperator(txCtx, op.ID); err != nil {
 			return err
-		}
-		revokedSessionIDs = make([]int64, 0, len(active))
-		for _, sess := range active {
-			revokedSessionIDs = append(revokedSessionIDs, sess.ID)
 		}
 		if err := s.store.DisableOperator(txCtx, op.ID, now); err != nil {
 			return err
@@ -145,6 +142,11 @@ func (s *Service) DisableOperator(ctx context.Context, handle string) (Operator,
 			return err
 		}
 		if err := s.store.RevokeOperatorSessions(txCtx, op.ID, now); err != nil {
+			return err
+		}
+		var err error
+		memberIDs, err = s.store.RevokeRealtimeLeasesForOperator(txCtx, op.ID, now, now.Add(retainTTL))
+		if err != nil {
 			return err
 		}
 		return s.store.AppendAudit(txCtx, audit.Entry{
@@ -159,25 +161,9 @@ func (s *Service) DisableOperator(ctx context.Context, handle string) (Operator,
 	if err != nil {
 		return Operator{}, err
 	}
-	s.terminateOperatorSessions(ctx, op.ID, revokedSessionIDs)
+	s.terminateMembersBestEffort(ctx, memberIDs)
 	if op.DisabledAt == nil {
 		op.DisabledAt = &now
 	}
 	return op, nil
-}
-
-func (s *Service) terminateOperatorSessions(ctx context.Context, operatorID int64, dbIDs []int64) {
-	seen := make(map[int64]struct{}, len(dbIDs))
-	for _, id := range dbIDs {
-		if _, ok := seen[id]; !ok {
-			seen[id] = struct{}{}
-			s.terminateSession(ctx, id)
-		}
-	}
-	for _, id := range s.trackedSessionsForOperator(operatorID) {
-		if _, ok := seen[id]; !ok {
-			seen[id] = struct{}{}
-			s.terminateSession(ctx, id)
-		}
-	}
 }

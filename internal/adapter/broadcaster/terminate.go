@@ -22,7 +22,6 @@ import (
 	"go.laravel.com/config"
 
 	"meshvpn.local/admin-api/internal/adapter/httpx"
-	"meshvpn.local/admin-api/internal/domain/realtime"
 )
 
 // ReverbTerminator calls the Reverb HTTP API to close active WebSocket
@@ -62,9 +61,9 @@ func NewReverbTerminator(conn config.BroadcastConnection, accessPrefix, serverPa
 	}
 }
 
-// TerminateSession closes all Reverb WebSocket connections bound to sessionID.
-func (t *ReverbTerminator) TerminateSession(ctx context.Context, sessionID int64) error {
-	if t == nil || sessionID <= 0 {
+// TerminateMember closes all Reverb WebSocket connections bound to memberID.
+func (t *ReverbTerminator) TerminateMember(ctx context.Context, memberID string) error {
+	if t == nil || memberID == "" {
 		return nil
 	}
 	reverbConn := broadcast.Reverb{
@@ -77,14 +76,13 @@ func (t *ReverbTerminator) TerminateSession(ctx context.Context, sessionID int64
 		return err
 	}
 
-	memberID := realtime.SessionMemberID(sessionID)
 	signedPath := "/apps/" + t.AppID + "/users/" + memberID + "/terminate_connections"
 	wirePath := t.Prefix + signedPath
 	body := []byte("{}")
 	query := signedReverbQuery(t.Key, t.Secret, http.MethodPost, signedPath, body, time.Now().Unix())
 	endpoint := strings.TrimRight(t.URL, "/") + wirePath + "?" + query
 
-	reqCtx, cancel := context.WithTimeout(ctx, cmp.Or(t.Timeout, 10*time.Second))
+	reqCtx, cancel := context.WithTimeout(ctx, cmp.Or(t.Timeout, 3*time.Second))
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))

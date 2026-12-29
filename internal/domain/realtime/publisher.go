@@ -49,15 +49,15 @@ type Publisher interface {
 	Publish(ctx context.Context, event Event) error
 }
 
-// SessionMemberID returns the Reverb subscriber identifier bound to sessionID.
-// It uses only URL-safe ASCII characters so HTTP path signing and matching are
-// identical across proxies and servers.
-func SessionMemberID(sessionID int64) string {
-	return fmt.Sprintf("sess-%d", sessionID)
+// LeaseMemberID returns the unique Reverb subscriber identifier bound to a
+// single realtime channel authorization lease. It uses only URL-safe ASCII
+// characters so HTTP path signing and matching are identical across proxies.
+func LeaseMemberID(sessionID int64, nonce string) string {
+	return fmt.Sprintf("sess-%d-%s", sessionID, nonce)
 }
 
 // SessionTerminator closes active realtime WebSocket connections associated
-// with a revoked, expired, or de-authorized operator session.
+// with a revoked, expired, or de-authorized realtime lease member ID.
 type SessionTerminator interface {
-	TerminateSession(ctx context.Context, sessionID int64) error
+	TerminateMember(ctx context.Context, memberID string) error
 }

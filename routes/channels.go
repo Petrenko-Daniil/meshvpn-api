@@ -10,6 +10,7 @@ import (
 
 	"meshvpn.local/admin-api/internal/adapter/broadcaster"
 	"meshvpn.local/admin-api/internal/adapter/httpx"
+	"meshvpn.local/admin-api/internal/domain"
 	"meshvpn.local/admin-api/internal/domain/authz"
 	"meshvpn.local/admin-api/internal/domain/realtime"
 	"meshvpn.local/admin-api/services"
@@ -84,17 +85,23 @@ func authorizeNetworkChannel(r *web.Request) *web.Response {
 	if err := svcs.Policy.AuthorizeNetwork(&principal.Subject, networkID, authz.PermRealtimeSubscribe); err != nil {
 		return web.Abort(http.StatusForbidden)
 	}
-	if svcs.BroadcastConnection != "reverb" {
+	if svcs.BroadcastConnection != "reverb" || svcs.Auth == nil {
 		return web.Abort(http.StatusForbidden)
 	}
 
-	memberID := realtime.SessionMemberID(principal.SessionID)
+	// Atomically re-verify live session, operator, and grant state in DB and
+	// persist the lease BEFORE signing the Reverb grant so concurrent revocations
+	// and API process restarts can never leave an untracked WebSocket.
+	memberID, err := svcs.Auth.IssueRealtimeLease(r, principal, networkID, socket)
+	if err != nil {
+		if errors.Is(err, domain.ErrForbidden) || errors.Is(err, domain.ErrUnauthorized) {
+			return web.Abort(http.StatusForbidden)
+		}
+		return web.Fail(err)
+	}
 	grant, err := broadcaster.AuthorizePrivateMember(svcs.ReverbConn, socket, wire, memberID)
 	if err != nil {
 		return web.Abort(http.StatusForbidden)
-	}
-	if svcs.Auth != nil {
-		svcs.Auth.TrackRealtimeSession(r, principal, networkID)
 	}
 	return web.JSON(grant)
 }

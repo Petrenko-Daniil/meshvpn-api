@@ -100,35 +100,54 @@ type Store interface {
 	// RevokeOperatorSessions revokes every session of operatorID that is not
 	// revoked yet, so a later re-enable cannot revive them.
 	RevokeOperatorSessions(ctx context.Context, operatorID int64, revokedAt time.Time) error
+	// FindRealtimeLease loads the persisted realtime lease for (sessionID, networkID, socketID).
+	FindRealtimeLease(ctx context.Context, sessionID int64, networkID, socketID string) (RealtimeLease, error)
+	// CreateRealtimeLease persists a new realtime subscription lease and sets lease.ID.
+	CreateRealtimeLease(ctx context.Context, lease *RealtimeLease) error
+	// RevokeRealtimeLeasesForSession marks all active leases of sessionID revoked
+	// with retainUntil and returns the member IDs of all leases of sessionID.
+	RevokeRealtimeLeasesForSession(ctx context.Context, sessionID int64, revokedAt, retainUntil time.Time) ([]string, error)
+	// RevokeRealtimeLeasesForOperator marks all active leases of operatorID revoked
+	// with retainUntil and returns the member IDs of all leases of operatorID.
+	RevokeRealtimeLeasesForOperator(ctx context.Context, operatorID int64, revokedAt, retainUntil time.Time) ([]string, error)
+	// ListRealtimeLeases returns up to limit persisted realtime leases (active and retained revoked).
+	ListRealtimeLeases(ctx context.Context, limit int) ([]RealtimeLease, error)
+	// MarkRealtimeLeaseRevoked marks leaseID revoked with retainUntil if not already revoked.
+	MarkRealtimeLeaseRevoked(ctx context.Context, leaseID int64, revokedAt, retainUntil time.Time) error
+	// DeleteRealtimeLease removes a revoked lease once its retention window has elapsed.
+	DeleteRealtimeLease(ctx context.Context, leaseID int64) error
 }
 
-// DefaultRealtimeMaxTTL bounds how long a realtime WebSocket subscription may
-// remain open before the client must re-authorize with a live session token.
-const DefaultRealtimeMaxTTL = 1 * time.Hour
+const (
+	// DefaultRealtimeMaxTTL bounds how long a realtime WebSocket subscription may
+	// remain open before the client must re-authorize with a live session token.
+	DefaultRealtimeMaxTTL = 1 * time.Hour
 
-type realtimeLease struct {
-	SessionID    int64
-	OperatorID   int64
-	NetworkID    string
-	AuthorizedAt time.Time
-}
+	// DefaultRealtimeRetainTTL is how long a revoked/expired realtime lease stays
+	// persisted so periodic sweeps catch and terminate delayed pusher:subscribe
+	// attempts using previously signed grants.
+	DefaultRealtimeRetainTTL = 24 * time.Hour
+
+	realtimeImmediateTerminateBudget = 2 * time.Second
+	realtimeSweepBudget              = 10 * time.Second
+	realtimeSweepBatchLimit          = 500
+)
 
 // Service implements operator authentication, session lifecycle, and creation.
 type Service struct {
-	tx             TxRunner
-	store          Store
-	hasher         PasswordHasher
-	limiter        LoginRateLimiter
-	policy         *authz.Policy
-	clock          domain.Clock
-	sessionTTL     time.Duration
-	deviceTTL      time.Duration
-	terminator     realtime.SessionTerminator
-	realtimeMaxTTL time.Duration
+	tx                TxRunner
+	store             Store
+	hasher            PasswordHasher
+	limiter           LoginRateLimiter
+	policy            *authz.Policy
+	clock             domain.Clock
+	sessionTTL        time.Duration
+	deviceTTL         time.Duration
+	terminator        realtime.SessionTerminator
+	realtimeMaxTTL    time.Duration
+	realtimeRetainTTL time.Duration
 
-	realtimeMu       sync.Mutex
-	realtimeSessions map[int64]realtimeLease
-	pendingTerminate map[int64]struct{}
+	realtimeMu sync.RWMutex
 
 	tokenKeyMu sync.RWMutex
 	tokenKeys  [][]byte
@@ -156,18 +175,17 @@ func NewService(
 	ephemeralKey := make([]byte, 32)
 	_, _ = rand.Read(ephemeralKey)
 	return &Service{
-		tx:               tx,
-		store:            store,
-		hasher:           hasher,
-		limiter:          limiter,
-		policy:           policy,
-		clock:            clock,
-		sessionTTL:       sessionTTL,
-		deviceTTL:        DefaultDeviceTTL,
-		realtimeMaxTTL:   DefaultRealtimeMaxTTL,
-		realtimeSessions: map[int64]realtimeLease{},
-		pendingTerminate: map[int64]struct{}{},
-		tokenKeys:        [][]byte{ephemeralKey},
+		tx:                tx,
+		store:             store,
+		hasher:            hasher,
+		limiter:           limiter,
+		policy:            policy,
+		clock:             clock,
+		sessionTTL:        sessionTTL,
+		deviceTTL:         DefaultDeviceTTL,
+		realtimeMaxTTL:    DefaultRealtimeMaxTTL,
+		realtimeRetainTTL: DefaultRealtimeRetainTTL,
+		tokenKeys:         [][]byte{ephemeralKey},
 	}
 }
 
@@ -227,95 +245,170 @@ func (s *Service) SetRealtimeTerminator(terminator realtime.SessionTerminator, m
 	}
 }
 
-// TrackRealtimeSession records that principal was authorized to subscribe to
-// networkID so expiry, grant removal, and max connection TTL can terminate it.
-func (s *Service) TrackRealtimeSession(ctx context.Context, principal *Principal, networkID string) {
-	if principal == nil || principal.SessionID <= 0 {
-		return
+func (s *Service) realtimeConfig() (realtime.SessionTerminator, time.Duration, time.Duration) {
+	s.realtimeMu.RLock()
+	defer s.realtimeMu.RUnlock()
+	retain := s.realtimeRetainTTL
+	if retain <= 0 {
+		retain = DefaultRealtimeRetainTTL
 	}
-	now := s.clock.NowUTC(ctx)
-	s.realtimeMu.Lock()
-	defer s.realtimeMu.Unlock()
-	if s.realtimeSessions == nil {
-		s.realtimeSessions = map[int64]realtimeLease{}
-	}
-	s.realtimeSessions[principal.SessionID] = realtimeLease{
-		SessionID:    principal.SessionID,
-		OperatorID:   principal.Subject.OperatorID,
-		NetworkID:    networkID,
-		AuthorizedAt: now,
-	}
+	return s.terminator, s.realtimeMaxTTL, retain
 }
 
-func (s *Service) terminateSession(ctx context.Context, sessionID int64) {
-	if sessionID <= 0 {
+// IssueRealtimeLease atomically re-verifies that principal's session, operator,
+// and network subscribe grant are still active inside a transaction and persists
+// (or reuses without extending) a realtime lease for (session, network, socket).
+// It returns the unique Reverb member ID to embed in channel_data.
+func (s *Service) IssueRealtimeLease(ctx context.Context, principal *Principal, networkID, socketID string) (string, error) {
+	if principal == nil || principal.SessionID <= 0 || networkID == "" || socketID == "" {
+		return "", domain.ErrForbidden
+	}
+	now := s.clock.NowUTC(ctx)
+	_, maxTTL, _ := s.realtimeConfig()
+
+	var memberID string
+	err := s.tx.InTx(ctx, func(txCtx context.Context) error {
+		op, err := s.store.LockOperator(txCtx, principal.Subject.OperatorID)
+		if err != nil {
+			if errors.Is(err, domain.ErrNotFound) {
+				return domain.ErrForbidden
+			}
+			return err
+		}
+		if op.DisabledAt != nil {
+			return domain.ErrForbidden
+		}
+		sess, err := s.store.FindSessionByID(txCtx, principal.SessionID)
+		if err != nil {
+			if errors.Is(err, domain.ErrNotFound) {
+				return domain.ErrForbidden
+			}
+			return err
+		}
+		if sess.OperatorID != op.ID || sess.RevokedAt != nil || !sess.ExpiresAt.After(now) {
+			return domain.ErrForbidden
+		}
+		grants, err := s.store.ListOperatorNetworkGrants(txCtx, op.ID)
+		if err != nil {
+			return err
+		}
+		if _, stillBound := grants[sess.NetworkID]; !stillBound {
+			return domain.ErrForbidden
+		}
+		sub := authz.Subject{
+			OperatorID:   op.ID,
+			Handle:       op.Handle,
+			GlobalRole:   op.Role,
+			NetworkRoles: grants,
+		}
+		if err := s.policy.AuthorizeNetwork(&sub, networkID, authz.PermRealtimeSubscribe); err != nil {
+			return domain.ErrForbidden
+		}
+
+		existing, err := s.store.FindRealtimeLease(txCtx, sess.ID, networkID, socketID)
+		if err == nil {
+			if existing.RevokedAt != nil || !existing.ExpiresAt.After(now) {
+				return domain.ErrForbidden
+			}
+			memberID = existing.MemberID
+			return nil
+		}
+		if !errors.Is(err, domain.ErrNotFound) {
+			return err
+		}
+
+		var nonce [8]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return fmt.Errorf("generate realtime lease nonce: %w", err)
+		}
+		expiresAt := sess.ExpiresAt.UTC()
+		if maxTTL > 0 && now.Add(maxTTL).Before(expiresAt) {
+			expiresAt = now.Add(maxTTL).UTC()
+		}
+		lease := RealtimeLease{
+			SessionID:    sess.ID,
+			OperatorID:   op.ID,
+			NetworkID:    networkID,
+			SocketID:     socketID,
+			MemberID:     realtime.LeaseMemberID(sess.ID, hex.EncodeToString(nonce[:])),
+			AuthorizedAt: now,
+			ExpiresAt:    expiresAt,
+		}
+		if err := s.store.CreateRealtimeLease(txCtx, &lease); err != nil {
+			return err
+		}
+		memberID = lease.MemberID
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return memberID, nil
+}
+
+// terminateMembersBestEffort attempts immediate WebSocket termination for
+// memberIDs within a bounded total budget so an unreachable or slow Reverb
+// server cannot stall HTTP revocation responses. Any failed or delayed
+// termination is retried by SweepRealtimeSessions from persisted DB rows.
+func (s *Service) terminateMembersBestEffort(ctx context.Context, memberIDs []string) {
+	if len(memberIDs) == 0 {
 		return
 	}
-	s.realtimeMu.Lock()
-	delete(s.realtimeSessions, sessionID)
-	term := s.terminator
-	s.realtimeMu.Unlock()
+	term, _, _ := s.realtimeConfig()
 	if term == nil {
 		return
 	}
-	if err := term.TerminateSession(ctx, sessionID); err != nil {
-		s.realtimeMu.Lock()
-		if s.pendingTerminate == nil {
-			s.pendingTerminate = map[int64]struct{}{}
+	callCtx, cancel := context.WithTimeout(ctx, realtimeImmediateTerminateBudget)
+	defer cancel()
+	for _, memberID := range memberIDs {
+		if callCtx.Err() != nil {
+			return
 		}
-		s.pendingTerminate[sessionID] = struct{}{}
-		s.realtimeMu.Unlock()
+		_ = term.TerminateMember(callCtx, memberID)
 	}
 }
 
-func (s *Service) trackedSessionsForOperator(operatorID int64) []int64 {
-	s.realtimeMu.Lock()
-	defer s.realtimeMu.Unlock()
-	var ids []int64
-	for id, lease := range s.realtimeSessions {
-		if lease.OperatorID == operatorID {
-			ids = append(ids, id)
-		}
-	}
-	return ids
-}
-
-// SweepRealtimeSessions terminates any tracked realtime session whose backing
+// SweepRealtimeSessions terminates any persisted realtime lease whose backing
 // operator session was revoked or expired, whose operator was disabled, whose
-// network grant or subscribe permission was removed, or whose WebSocket
-// authorization exceeded realtimeMaxTTL. It also retries pending terminations.
+// network grant or subscribe permission was removed, or whose WebSocket lease
+// exceeded realtimeMaxTTL. Revoked leases remain persisted until retain_until
+// so delayed pusher:subscribe attempts are also terminated, and survive API
+// process restarts and CLI revocation failures.
 func (s *Service) SweepRealtimeSessions(ctx context.Context) error {
 	now := s.clock.NowUTC(ctx)
-	s.realtimeMu.Lock()
-	term := s.terminator
-	maxTTL := s.realtimeMaxTTL
-	pending := make([]int64, 0, len(s.pendingTerminate))
-	for id := range s.pendingTerminate {
-		pending = append(pending, id)
-	}
-	leases := make([]realtimeLease, 0, len(s.realtimeSessions))
-	for _, lease := range s.realtimeSessions {
-		leases = append(leases, lease)
-	}
-	s.realtimeMu.Unlock()
-
+	term, _, retainTTL := s.realtimeConfig()
 	if term == nil {
 		return nil
 	}
 
-	var errs []error
-	for _, id := range pending {
-		if err := term.TerminateSession(ctx, id); err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		s.realtimeMu.Lock()
-		delete(s.pendingTerminate, id)
-		s.realtimeMu.Unlock()
+	leases, err := s.store.ListRealtimeLeases(ctx, realtimeSweepBatchLimit)
+	if err != nil {
+		return err
 	}
 
+	sweepCtx, cancel := context.WithTimeout(ctx, realtimeSweepBudget)
+	defer cancel()
+
+	var errs []error
 	for _, lease := range leases {
-		revoke, err := s.shouldTerminateLease(ctx, lease, now, maxTTL)
+		if sweepCtx.Err() != nil {
+			errs = append(errs, sweepCtx.Err())
+			break
+		}
+		if lease.RevokedAt != nil {
+			if err := term.TerminateMember(sweepCtx, lease.MemberID); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if lease.RetainUntil != nil && !now.Before(*lease.RetainUntil) {
+				if err := s.store.DeleteRealtimeLease(ctx, lease.ID); err != nil {
+					errs = append(errs, err)
+				}
+			}
+			continue
+		}
+
+		revoke, err := s.shouldTerminateLease(ctx, lease, now)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -323,22 +416,20 @@ func (s *Service) SweepRealtimeSessions(ctx context.Context) error {
 		if !revoke {
 			continue
 		}
-		if err := term.TerminateSession(ctx, lease.SessionID); err != nil {
+		retainUntil := now.Add(retainTTL)
+		if err := s.store.MarkRealtimeLeaseRevoked(ctx, lease.ID, now, retainUntil); err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		s.realtimeMu.Lock()
-		if current, ok := s.realtimeSessions[lease.SessionID]; ok && current.AuthorizedAt.Equal(lease.AuthorizedAt) {
-			delete(s.realtimeSessions, lease.SessionID)
+		if err := term.TerminateMember(sweepCtx, lease.MemberID); err != nil {
+			errs = append(errs, err)
 		}
-		delete(s.pendingTerminate, lease.SessionID)
-		s.realtimeMu.Unlock()
 	}
 	return errors.Join(errs...)
 }
 
-func (s *Service) shouldTerminateLease(ctx context.Context, lease realtimeLease, now time.Time, maxTTL time.Duration) (bool, error) {
-	if maxTTL > 0 && !now.Before(lease.AuthorizedAt.Add(maxTTL)) {
+func (s *Service) shouldTerminateLease(ctx context.Context, lease RealtimeLease, now time.Time) (bool, error) {
+	if !lease.ExpiresAt.After(now) {
 		return true, nil
 	}
 	sess, err := s.store.FindSessionByID(ctx, lease.SessionID)
@@ -742,12 +833,22 @@ func (s *Service) Logout(ctx context.Context, principal *Principal, remoteIP str
 		return err
 	}
 	now := s.clock.NowUTC(ctx)
+	_, _, retainTTL := s.realtimeConfig()
 	targetType := "operator_session"
 	targetID := strconv.FormatInt(principal.SessionID, 10)
 	actorID := principal.Subject.OperatorID
+	var memberIDs []string
 
 	err := s.tx.InTx(ctx, func(txCtx context.Context) error {
+		if _, err := s.store.LockOperator(txCtx, actorID); err != nil && !errors.Is(err, domain.ErrNotFound) {
+			return err
+		}
 		if err := s.store.RevokeSession(txCtx, principal.SessionID, now); err != nil {
+			return err
+		}
+		var err error
+		memberIDs, err = s.store.RevokeRealtimeLeasesForSession(txCtx, principal.SessionID, now, now.Add(retainTTL))
+		if err != nil {
 			return err
 		}
 		return s.store.AppendAudit(txCtx, audit.Entry{
@@ -766,7 +867,7 @@ func (s *Service) Logout(ctx context.Context, principal *Principal, remoteIP str
 	if err != nil {
 		return err
 	}
-	s.terminateSession(ctx, principal.SessionID)
+	s.terminateMembersBestEffort(ctx, memberIDs)
 	return nil
 }
 
@@ -801,16 +902,26 @@ func (s *Service) RevokeOperatorSession(ctx context.Context, principal *Principa
 	}
 
 	now := s.clock.NowUTC(ctx)
+	_, _, retainTTL := s.realtimeConfig()
 	actorID := principal.Subject.OperatorID
 	targetType := "operator_session"
 	targetID := strconv.FormatInt(target.ID, 10)
+	var memberIDs []string
 
 	err = s.tx.InTx(ctx, func(txCtx context.Context) error {
+		if _, err := s.store.LockOperator(txCtx, target.OperatorID); err != nil && !errors.Is(err, domain.ErrNotFound) {
+			return err
+		}
 		if err := s.store.RevokeSession(txCtx, target.ID, now); err != nil {
 			if errors.Is(err, domain.ErrUnauthorized) {
 				// Lost a race with a concurrent revoke of the same session.
 				return domain.ErrConflict
 			}
+			return err
+		}
+		var err error
+		memberIDs, err = s.store.RevokeRealtimeLeasesForSession(txCtx, target.ID, now, now.Add(retainTTL))
+		if err != nil {
 			return err
 		}
 		return s.store.AppendAudit(txCtx, audit.Entry{
@@ -833,7 +944,7 @@ func (s *Service) RevokeOperatorSession(ctx context.Context, principal *Principa
 	if err != nil {
 		return err
 	}
-	s.terminateSession(ctx, target.ID)
+	s.terminateMembersBestEffort(ctx, memberIDs)
 	return nil
 }
 

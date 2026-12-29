@@ -51,6 +51,21 @@ type Device struct {
 	CreatedAt  time.Time
 }
 
+// RealtimeLease is a persisted Reverb private-channel subscription lease
+// bound to one (session_id, network_id, socket_id) triple.
+type RealtimeLease struct {
+	ID           int64
+	SessionID    int64
+	OperatorID   int64
+	NetworkID    string
+	SocketID     string
+	MemberID     string
+	AuthorizedAt time.Time
+	ExpiresAt    time.Time
+	RevokedAt    *time.Time
+	RetainUntil  *time.Time
+}
+
 // ChangePasswordInput carries the parameters of Service.ChangePassword.
 type ChangePasswordInput struct {
 	OperatorID int64

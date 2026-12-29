@@ -431,3 +431,157 @@ func (AuthStore) RevokeOperatorDevices(ctx context.Context, operatorID int64, re
 	)
 	return mapDBError(err)
 }
+
+type realtimeLeaseRow struct {
+	ID           int64      `db:"id"`
+	SessionID    int64      `db:"session_id"`
+	OperatorID   int64      `db:"operator_id"`
+	NetworkID    string     `db:"network_id"`
+	SocketID     string     `db:"socket_id"`
+	MemberID     string     `db:"member_id"`
+	AuthorizedAt time.Time  `db:"authorized_at"`
+	ExpiresAt    time.Time  `db:"expires_at"`
+	RevokedAt    *time.Time `db:"revoked_at"`
+	RetainUntil  *time.Time `db:"retain_until"`
+}
+
+const realtimeLeaseColumns = `id, session_id, operator_id, network_id, socket_id, member_id, authorized_at, expires_at, revoked_at, retain_until`
+
+func toDomainRealtimeLease(row realtimeLeaseRow) auth.RealtimeLease {
+	var revokedAt, retainUntil *time.Time
+	if row.RevokedAt != nil {
+		t := row.RevokedAt.UTC()
+		revokedAt = &t
+	}
+	if row.RetainUntil != nil {
+		t := row.RetainUntil.UTC()
+		retainUntil = &t
+	}
+	return auth.RealtimeLease{
+		ID:           row.ID,
+		SessionID:    row.SessionID,
+		OperatorID:   row.OperatorID,
+		NetworkID:    row.NetworkID,
+		SocketID:     row.SocketID,
+		MemberID:     row.MemberID,
+		AuthorizedAt: row.AuthorizedAt.UTC(),
+		ExpiresAt:    row.ExpiresAt.UTC(),
+		RevokedAt:    revokedAt,
+		RetainUntil:  retainUntil,
+	}
+}
+
+// FindRealtimeLease loads a persisted realtime lease by (sessionID, networkID, socketID).
+func (AuthStore) FindRealtimeLease(ctx context.Context, sessionID int64, networkID, socketID string) (auth.RealtimeLease, error) {
+	row, err := db.SelectOne[realtimeLeaseRow](ctx,
+		"select "+realtimeLeaseColumns+" from operator_realtime_leases where session_id = ? and network_id = ? and socket_id = ?",
+		sessionID, networkID, socketID,
+	)
+	if err != nil {
+		return auth.RealtimeLease{}, mapDBError(err)
+	}
+	return toDomainRealtimeLease(row), nil
+}
+
+// CreateRealtimeLease inserts a new realtime lease row and populates lease.ID.
+func (AuthStore) CreateRealtimeLease(ctx context.Context, lease *auth.RealtimeLease) error {
+	id, err := db.Table("operator_realtime_leases").InsertGetID(ctx, db.Values{
+		"session_id":    lease.SessionID,
+		"operator_id":   lease.OperatorID,
+		"network_id":    lease.NetworkID,
+		"socket_id":     lease.SocketID,
+		"member_id":     lease.MemberID,
+		"authorized_at": lease.AuthorizedAt.UTC(),
+		"expires_at":    lease.ExpiresAt.UTC(),
+		"revoked_at":    lease.RevokedAt,
+		"retain_until":  lease.RetainUntil,
+	})
+	if err != nil {
+		return mapDBError(err)
+	}
+	lease.ID = id
+	return nil
+}
+
+// RevokeRealtimeLeasesForSession marks active leases of sessionID revoked with
+// retainUntil and returns all member IDs associated with sessionID.
+func (AuthStore) RevokeRealtimeLeasesForSession(ctx context.Context, sessionID int64, revokedAt, retainUntil time.Time) ([]string, error) {
+	type memberRow struct {
+		MemberID string `db:"member_id"`
+	}
+	rows, err := db.Select[memberRow](ctx,
+		"select member_id from operator_realtime_leases where session_id = ? order by id asc",
+		sessionID,
+	)
+	if err != nil {
+		return nil, mapDBError(err)
+	}
+	if _, err := db.Exec(ctx,
+		"update operator_realtime_leases set revoked_at = ?, retain_until = ? where session_id = ? and revoked_at is null",
+		revokedAt.UTC(), retainUntil.UTC(), sessionID,
+	); err != nil {
+		return nil, mapDBError(err)
+	}
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.MemberID)
+	}
+	return out, nil
+}
+
+// RevokeRealtimeLeasesForOperator marks active leases of operatorID revoked with
+// retainUntil and returns all member IDs associated with operatorID.
+func (AuthStore) RevokeRealtimeLeasesForOperator(ctx context.Context, operatorID int64, revokedAt, retainUntil time.Time) ([]string, error) {
+	type memberRow struct {
+		MemberID string `db:"member_id"`
+	}
+	rows, err := db.Select[memberRow](ctx,
+		"select member_id from operator_realtime_leases where operator_id = ? order by id asc",
+		operatorID,
+	)
+	if err != nil {
+		return nil, mapDBError(err)
+	}
+	if _, err := db.Exec(ctx,
+		"update operator_realtime_leases set revoked_at = ?, retain_until = ? where operator_id = ? and revoked_at is null",
+		revokedAt.UTC(), retainUntil.UTC(), operatorID,
+	); err != nil {
+		return nil, mapDBError(err)
+	}
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.MemberID)
+	}
+	return out, nil
+}
+
+// ListRealtimeLeases returns up to limit persisted realtime leases.
+func (AuthStore) ListRealtimeLeases(ctx context.Context, limit int) ([]auth.RealtimeLease, error) {
+	rows, err := db.Select[realtimeLeaseRow](ctx,
+		"select "+realtimeLeaseColumns+" from operator_realtime_leases order by id asc limit ?",
+		limit,
+	)
+	if err != nil {
+		return nil, mapDBError(err)
+	}
+	out := make([]auth.RealtimeLease, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, toDomainRealtimeLease(row))
+	}
+	return out, nil
+}
+
+// MarkRealtimeLeaseRevoked marks leaseID revoked with retainUntil if still active.
+func (AuthStore) MarkRealtimeLeaseRevoked(ctx context.Context, leaseID int64, revokedAt, retainUntil time.Time) error {
+	_, err := db.Exec(ctx,
+		"update operator_realtime_leases set revoked_at = ?, retain_until = ? where id = ? and revoked_at is null",
+		revokedAt.UTC(), retainUntil.UTC(), leaseID,
+	)
+	return mapDBError(err)
+}
+
+// DeleteRealtimeLease deletes leaseID once its retention window has elapsed.
+func (AuthStore) DeleteRealtimeLease(ctx context.Context, leaseID int64) error {
+	_, err := db.Exec(ctx, "delete from operator_realtime_leases where id = ?", leaseID)
+	return mapDBError(err)
+}

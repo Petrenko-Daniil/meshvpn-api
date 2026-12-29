@@ -129,11 +129,13 @@ func (l *fakeLimiter) ClearAccount(_ context.Context, accountKey string) error {
 type memStore struct {
 	nextOpID            int64
 	nextSessID          int64
+	nextLeaseID         int64
 	operators           map[int64]auth.Operator
 	networks            map[string]fleet.Network
 	grants              map[int64]map[string]authz.Role
 	sessions            map[string]auth.Session
 	devices             map[string]auth.Device
+	leases              map[int64]auth.RealtimeLease
 	audits              []audit.Entry
 	deviceLookupCalls   int
 	operatorLookupCalls int
@@ -141,14 +143,16 @@ type memStore struct {
 
 func newMemStore() *memStore {
 	return &memStore{
-		nextOpID:   1,
-		nextSessID: 1,
-		operators:  map[int64]auth.Operator{},
+		nextOpID:    1,
+		nextSessID:  1,
+		nextLeaseID: 1,
+		operators:   map[int64]auth.Operator{},
 		networks: map[string]fleet.Network{
 			"net-eu-01": {ID: "net-eu-01", Name: "EU Primary", AuthorityNode: "se-auth", Region: "EU"},
 		},
 		grants:   map[int64]map[string]authz.Role{},
 		sessions: map[string]auth.Session{},
+		leases:   map[int64]auth.RealtimeLease{},
 	}
 }
 
@@ -254,6 +258,91 @@ func (m *memStore) RevokeSession(_ context.Context, sessionID int64, revokedAt t
 
 func (m *memStore) AppendAudit(_ context.Context, entry audit.Entry) error {
 	m.audits = append(m.audits, entry)
+	return nil
+}
+
+func (m *memStore) FindRealtimeLease(_ context.Context, sessionID int64, networkID, socketID string) (auth.RealtimeLease, error) {
+	for _, l := range m.leases {
+		if l.SessionID == sessionID && l.NetworkID == networkID && l.SocketID == socketID {
+			return l, nil
+		}
+	}
+	return auth.RealtimeLease{}, domain.ErrNotFound
+}
+
+func (m *memStore) CreateRealtimeLease(_ context.Context, lease *auth.RealtimeLease) error {
+	if m.leases == nil {
+		m.leases = map[int64]auth.RealtimeLease{}
+	}
+	lease.ID = m.nextLeaseID
+	m.nextLeaseID++
+	m.leases[lease.ID] = *lease
+	return nil
+}
+
+func (m *memStore) RevokeRealtimeLeasesForSession(_ context.Context, sessionID int64, revokedAt, retainUntil time.Time) ([]string, error) {
+	var out []string
+	for id, l := range m.leases {
+		if l.SessionID == sessionID {
+			out = append(out, l.MemberID)
+			if l.RevokedAt == nil {
+				r := revokedAt.UTC()
+				u := retainUntil.UTC()
+				l.RevokedAt = &r
+				l.RetainUntil = &u
+				m.leases[id] = l
+			}
+		}
+	}
+	return out, nil
+}
+
+func (m *memStore) RevokeRealtimeLeasesForOperator(_ context.Context, operatorID int64, revokedAt, retainUntil time.Time) ([]string, error) {
+	var out []string
+	for id, l := range m.leases {
+		if l.OperatorID == operatorID {
+			out = append(out, l.MemberID)
+			if l.RevokedAt == nil {
+				r := revokedAt.UTC()
+				u := retainUntil.UTC()
+				l.RevokedAt = &r
+				l.RetainUntil = &u
+				m.leases[id] = l
+			}
+		}
+	}
+	return out, nil
+}
+
+func (m *memStore) ListRealtimeLeases(_ context.Context, limit int) ([]auth.RealtimeLease, error) {
+	out := make([]auth.RealtimeLease, 0, len(m.leases))
+	for _, l := range m.leases {
+		out = append(out, l)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *memStore) MarkRealtimeLeaseRevoked(_ context.Context, leaseID int64, revokedAt, retainUntil time.Time) error {
+	l, ok := m.leases[leaseID]
+	if !ok {
+		return nil
+	}
+	if l.RevokedAt == nil {
+		r := revokedAt.UTC()
+		u := retainUntil.UTC()
+		l.RevokedAt = &r
+		l.RetainUntil = &u
+		m.leases[leaseID] = l
+	}
+	return nil
+}
+
+func (m *memStore) DeleteRealtimeLease(_ context.Context, leaseID int64) error {
+	delete(m.leases, leaseID)
 	return nil
 }
 

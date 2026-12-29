@@ -14,10 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"go.laravel.com/crypt"
 	"go.laravel.com/db"
 	"go.laravel.com/laraveltest"
 
 	"meshvpn.local/admin-api/bootstrap"
+	"meshvpn.local/admin-api/database/migrations"
 	domainauth "meshvpn.local/admin-api/internal/domain/auth"
 	"meshvpn.local/admin-api/internal/domain/authz"
 	"meshvpn.local/admin-api/internal/domain/realtime"
@@ -166,7 +168,15 @@ func (w *wsTestConn) assertClosed(t *testing.T, timeout time.Duration) {
 	t.Fatalf("websocket was not closed within %v", timeout)
 }
 
-func subscribePrivateNetwork(t *testing.T, apiClient *laraveltest.Client, reverbAddr, prefix, bearerToken, networkID string) *wsTestConn {
+type pendingReverbSub struct {
+	ws          *wsTestConn
+	socketID    string
+	channel     string
+	auth        string
+	channelData string
+}
+
+func authorizePrivateNetworkWithoutSubscribe(t *testing.T, apiClient *laraveltest.Client, reverbAddr, prefix, bearerToken, networkID string) *pendingReverbSub {
 	t.Helper()
 	ws := dialReverbWS(t, reverbAddr, prefix+"/app/testkey?protocol=7")
 	est := ws.readTextJSON(t, 3*time.Second)
@@ -198,24 +208,39 @@ func subscribePrivateNetwork(t *testing.T, apiClient *laraveltest.Client, reverb
 	if grant.Auth == "" || grant.ChannelData == "" {
 		t.Fatalf("expected auth and channel_data in private grant, got %+v", grant)
 	}
+	return &pendingReverbSub{
+		ws:          ws,
+		socketID:    estData.SocketID,
+		channel:     channel,
+		auth:        grant.Auth,
+		channelData: grant.ChannelData,
+	}
+}
 
+func (p *pendingReverbSub) completeSubscribe(t *testing.T) *wsTestConn {
+	t.Helper()
 	subReq, err := json.Marshal(map[string]any{
 		"event": "pusher:subscribe",
 		"data": map[string]string{
-			"channel":      channel,
-			"auth":         grant.Auth,
-			"channel_data": grant.ChannelData,
+			"channel":      p.channel,
+			"auth":         p.auth,
+			"channel_data": p.channelData,
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ws.sendText(t, subReq)
-	subAck := ws.readTextJSON(t, 3*time.Second)
-	if subAck["event"] != "pusher_internal:subscription_succeeded" || subAck["channel"] != channel {
-		t.Fatalf("expected subscription_succeeded on %s, got %+v", channel, subAck)
+	p.ws.sendText(t, subReq)
+	subAck := p.ws.readTextJSON(t, 3*time.Second)
+	if subAck["event"] != "pusher_internal:subscription_succeeded" || subAck["channel"] != p.channel {
+		t.Fatalf("expected subscription_succeeded on %s, got %+v", p.channel, subAck)
 	}
-	return ws
+	return p.ws
+}
+
+func subscribePrivateNetwork(t *testing.T, apiClient *laraveltest.Client, reverbAddr, prefix, bearerToken, networkID string) *wsTestConn {
+	t.Helper()
+	return authorizePrivateNetworkWithoutSubscribe(t, apiClient, reverbAddr, prefix, bearerToken, networkID).completeSubscribe(t)
 }
 
 func TestReverbSubscriptionsTerminatedOnSessionRevocationLifecycle(t *testing.T) {
@@ -347,12 +372,233 @@ func TestReverbSubscriptionsTerminatedOnSessionRevocationLifecycle(t *testing.T)
 	}
 	wsGrant.assertClosed(t, 3*time.Second)
 
-	// 6. Exceeding REVERB_MAX_CONNECTION_TTL (30m) + sweep tick forces re-authorization.
+	// 6. Exceeding REVERB_MAX_CONNECTION_TTL (30m) + sweep tick forces re-authorization,
+	//    and re-authorizing before expiry cannot reset the original lease's TTL.
 	_, tokTTL, _ := createAndLogin("rt-ttl")
-	wsTTL := subscribePrivateNetwork(t, client, reverbAddr, prefix, tokTTL, netID)
-	client.Travel(31 * time.Minute)
+	pendingTTL := authorizePrivateNetworkWithoutSubscribe(t, client, reverbAddr, prefix, tokTTL, netID)
+	wsTTL := pendingTTL.completeSubscribe(t)
+	client.Travel(20 * time.Minute)
+	// Re-authorizing the same socket or a second socket must NOT extend wsTTL's deadline.
+	client.WithHeader("Authorization", tokTTL).
+		PostJSON(prefix+"/api/v1/broadcasting/auth", map[string]string{
+			"socket_id":    pendingTTL.socketID,
+			"channel_name": pendingTTL.channel,
+		}).AssertStatus(http.StatusOK)
+	client.WithHeader("Authorization", tokTTL).
+		PostJSON(prefix+"/api/v1/broadcasting/auth", map[string]string{
+			"socket_id":    "999.1",
+			"channel_name": pendingTTL.channel,
+		}).AssertStatus(http.StatusOK)
+
+	client.Travel(11 * time.Minute)
 	if err := client.Tick(bootstrap.RealtimeSweepTickName); err != nil {
 		t.Fatalf("realtime sweep after max connection TTL: %v", err)
+	}
+	wsTTL.assertClosed(t, 3*time.Second)
+
+	// Re-authorizing the expired socket_id is refused; opening a fresh WebSocket
+	// with the still-valid 2h session succeeds and stays open across sweeps.
+	client.WithHeader("Authorization", tokTTL).
+		PostJSON(prefix+"/api/v1/broadcasting/auth", map[string]string{
+			"socket_id":    pendingTTL.socketID,
+			"channel_name": pendingTTL.channel,
+		}).AssertStatus(http.StatusForbidden)
+	wsReconnected := subscribePrivateNetwork(t, client, reverbAddr, prefix, tokTTL, netID)
+	if err := client.Tick(bootstrap.RealtimeSweepTickName); err != nil {
+		t.Fatalf("sweep after fresh reconnect: %v", err)
+	}
+	if err := services.From(ctx).Realtime.Publish(ctx, realtime.Event{
+		Type: "fleet.server.stale", NetworkID: netID, Seq: 2, SentAt: now.UnixMilli(),
+	}); err != nil {
+		t.Fatalf("publish to reconnected ws: %v", err)
+	}
+	if msg := wsReconnected.readTextJSON(t, 3*time.Second); msg["event"] != "fleet.server.stale" {
+		t.Fatalf("reconnected ws did not receive broadcast: %+v", msg)
+	}
+
+	// 7. Delayed pusher:subscribe (TOCTOU bypass): authorize BEFORE revocation,
+	//    revoke, THEN send pusher:subscribe; next sweep MUST close the WebSocket.
+	_, tokDelayed, _ := createAndLogin("rt-delayed")
+	delayed := authorizePrivateNetworkWithoutSubscribe(t, client, reverbAddr, prefix, tokDelayed, netID)
+	client.WithHeader("Authorization", tokDelayed).Post(prefix+"/api/v1/auth/logout", nil).AssertStatus(http.StatusNoContent)
+	wsDelayed := delayed.completeSubscribe(t)
+	if err := client.Tick(bootstrap.RealtimeSweepTickName); err != nil {
+		t.Fatalf("sweep after delayed subscribe: %v", err)
+	}
+	wsDelayed.assertClosed(t, 3*time.Second)
+
+	// 8. Multi-network grant removal: subscribe to netB then netA on one session;
+	//    removing netB grant closes netB's WebSocket while netA stays live.
+	netB := strings.Repeat("bb", 32)
+	if err := db.Table("networks").Insert(ctx, db.Values{
+		"id": netB, "name": "rt-net-b", "authority_node": "192.0.2.11:8443",
+		"peers_count": 1, "region": "us-east", "created_at": now, "updated_at": now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	opMultiID, tokMulti, _ := createAndLogin("rt-multi")
+	if err := db.Table("operator_network_grants").Insert(ctx, db.Values{
+		"operator_id": opMultiID, "network_id": netB, "role": string(authz.RoleOwner), "created_at": now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wsMultiB := subscribePrivateNetwork(t, client, reverbAddr, prefix, tokMulti, netB)
+	wsMultiA := subscribePrivateNetwork(t, client, reverbAddr, prefix, tokMulti, netID)
+	if _, err := db.Exec(ctx, "delete from operator_network_grants where operator_id = ? and network_id = ?", opMultiID, netB); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Tick(bootstrap.RealtimeSweepTickName); err != nil {
+		t.Fatalf("sweep after secondary network grant removal: %v", err)
+	}
+	wsMultiB.assertClosed(t, 3*time.Second)
+	if err := services.From(ctx).Realtime.Publish(ctx, realtime.Event{
+		Type: "fleet.server.stale", NetworkID: netID, Seq: 3, SentAt: now.UnixMilli(),
+	}); err != nil {
+		t.Fatalf("publish to remaining netA ws: %v", err)
+	}
+	if msg := wsMultiA.readTextJSON(t, 3*time.Second); msg["event"] != "fleet.server.stale" {
+		t.Fatalf("netA ws did not receive broadcast after netB grant removal: %+v", msg)
+	}
+}
+
+func TestReverbRevocationSurvivesProcessRestartAndUnreachableReverb(t *testing.T) {
+	prefix := "/rt-restart"
+	_, reverbAddr := startReverb(t, map[string]string{
+		bootstrap.PathPrefixEnv: prefix,
+	})
+	_, portStr, err := net.SplitHostPort(reverbAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Shared persistent DB and APP_KEY across simulated API process restarts.
+	dbURL, drivers := testenv.NewIsolatedDB(t, "reverb_restart")
+	conn, err := db.Open(db.Config{URL: dbURL}, drivers...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (db.Migrator{DB: conn, Migrations: migrations.All}).Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+
+	appKey := crypt.GenerateKey(crypt.AES256CBC)
+	newAPIClient := func(reverbPort string) *laraveltest.Client {
+		opts, _ := bootstrap.BuildOptions()
+		return laraveltest.New(t, opts, laraveltest.Env(testenv.AppEnv(map[string]string{
+			"DATABASE_URL":                        dbURL,
+			"APP_KEY":                             appKey,
+			bootstrap.PathPrefixEnv:               prefix,
+			"BROADCAST_CONNECTION":                "reverb",
+			"QUEUE_CONNECTION":                    "sync",
+			"REVERB_APP_ID":                       "testapp",
+			"REVERB_APP_KEY":                      "testkey",
+			"REVERB_APP_SECRET":                   "fake-test-secret",
+			"REVERB_HOST":                         "127.0.0.1",
+			"REVERB_PORT":                         reverbPort,
+			"REVERB_SCHEME":                       "http",
+			"OPERATOR_SESSION_TTL":                "2h",
+			"REVERB_MAX_CONNECTION_TTL":           "30m",
+			"LOGIN_RATE_LIMIT_ACCOUNT_PER_MINUTE": "1000",
+			"LOGIN_RATE_LIMIT_IP_PER_MINUTE":      "1000",
+		})))
+	}
+
+	// Process 1: issue leases and open live WebSockets against Reverb.
+	proc1 := newAPIClient(portStr)
+	ctx1 := proc1.Context()
+	now := time.Now().UTC()
+	netID := strings.Repeat("cc", 32)
+	if err := db.Table("networks").Insert(ctx1, db.Values{
+		"id": netID, "name": "restart-net", "authority_node": "192.0.2.12:8443",
+		"peers_count": 1, "region": "eu-central", "created_at": now, "updated_at": now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mkUser := func(handle string) (int64, string) {
+		op, err := services.From(ctx1).Auth.CreateOperator(ctx1, domainauth.CreateOperatorInput{
+			Handle: handle, Password: devPassword, Role: authz.RoleOwner, GrantNetworkID: netID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := services.From(ctx1).Auth.Login(ctx1, domainauth.LoginInput{
+			NetworkID: netID, Handle: handle, Credential: devPassword, RemoteIP: "192.0.2.50",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return op.ID, "Bearer " + res.Token
+	}
+
+	opGrantID, tokGrant := mkUser("restart-grant")
+	_, tokTTL := mkUser("restart-ttl")
+	_, tokDelayed := mkUser("restart-delayed")
+	_, tokCLI := mkUser("restart-cli")
+
+	wsGrant := subscribePrivateNetwork(t, proc1, reverbAddr, prefix, tokGrant, netID)
+	wsTTL := subscribePrivateNetwork(t, proc1, reverbAddr, prefix, tokTTL, netID)
+	delayedBeforeRestart := authorizePrivateNetworkWithoutSubscribe(t, proc1, reverbAddr, prefix, tokDelayed, netID)
+	wsCLI := subscribePrivateNetwork(t, proc1, reverbAddr, prefix, tokCLI, netID)
+
+	// Simulate CLI operator:disable running while Reverb is temporarily hung,
+	// confirming it neither blocks for 10s*N nor loses the revocation.
+	hungLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = hungLn.Close() })
+	go func() {
+		for {
+			c, err := hungLn.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { _ = c.Close() })
+		}
+	}()
+	_, hungPort, _ := net.SplitHostPort(hungLn.Addr().String())
+	cliProc := newAPIClient(hungPort)
+	start := time.Now()
+	if _, err := services.From(cliProc.Context()).Auth.DisableOperator(cliProc.Context(), "restart-cli"); err != nil {
+		t.Fatalf("CLI DisableOperator with hung Reverb: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
+		t.Fatalf("DisableOperator blocked too long (%v) on hung Reverb", elapsed)
+	}
+
+	// Process 2 starts fresh (empty memory) against the SAME DB and SAME Reverb.
+	proc2 := newAPIClient(portStr)
+	ctx2 := proc2.Context()
+
+	// 1. Persisted CLI revocation is picked up and enforced by Process 2's sweep.
+	if err := proc2.Tick(bootstrap.RealtimeSweepTickName); err != nil {
+		t.Fatalf("proc2 sweep for CLI revocation: %v", err)
+	}
+	wsCLI.assertClosed(t, 3*time.Second)
+
+	// 2. Grant removal after restart closes the pre-restart WebSocket.
+	if _, err := db.Exec(ctx2, "delete from operator_network_grants where operator_id = ? and network_id = ?", opGrantID, netID); err != nil {
+		t.Fatal(err)
+	}
+	if err := proc2.Tick(bootstrap.RealtimeSweepTickName); err != nil {
+		t.Fatalf("proc2 sweep after grant removal: %v", err)
+	}
+	wsGrant.assertClosed(t, 3*time.Second)
+
+	// 3. Logout on Process 2 + delayed pusher:subscribe from pre-restart grant
+	//    still closes the WebSocket on the next sweep tick.
+	proc2.WithHeader("Authorization", tokDelayed).Post(prefix+"/api/v1/auth/logout", nil).AssertStatus(http.StatusNoContent)
+	wsDelayed := delayedBeforeRestart.completeSubscribe(t)
+	if err := proc2.Tick(bootstrap.RealtimeSweepTickName); err != nil {
+		t.Fatalf("proc2 sweep after delayed subscribe: %v", err)
+	}
+	wsDelayed.assertClosed(t, 3*time.Second)
+
+	// 4. Max connection TTL expiry after restart closes the pre-restart WebSocket.
+	proc2.Travel(31 * time.Minute)
+	if err := proc2.Tick(bootstrap.RealtimeSweepTickName); err != nil {
+		t.Fatalf("proc2 sweep after TTL expiry: %v", err)
 	}
 	wsTTL.assertClosed(t, 3*time.Second)
 }
