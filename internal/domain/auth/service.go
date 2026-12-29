@@ -95,6 +95,7 @@ type Store interface {
 	// PruneOperatorDevices deletes the revoked and expired devices of
 	// operatorID and all but the keep most recently used live ones.
 	PruneOperatorDevices(ctx context.Context, operatorID int64, now time.Time, keep int) error
+	RevokeDevice(ctx context.Context, operatorID int64, tokenHash string, revokedAt time.Time) error
 	// RevokeOperatorDevices revokes every active device of operatorID.
 	RevokeOperatorDevices(ctx context.Context, operatorID int64, revokedAt time.Time) error
 	// RevokeOperatorSessions revokes every session of operatorID that is not
@@ -849,7 +850,7 @@ func (s *Service) CurrentSession(ctx context.Context, principal *Principal) (Ses
 }
 
 // Logout revokes the active session and records an audit entry in one transaction.
-func (s *Service) Logout(ctx context.Context, principal *Principal, remoteIP string) error {
+func (s *Service) Logout(ctx context.Context, principal *Principal, remoteIP, deviceToken string) error {
 	if principal == nil {
 		return domain.ErrUnauthorized
 	}
@@ -869,6 +870,11 @@ func (s *Service) Logout(ctx context.Context, principal *Principal, remoteIP str
 		}
 		if err := s.store.RevokeSession(txCtx, principal.SessionID, now); err != nil {
 			return err
+		}
+		if deviceToken != "" {
+			if err := s.store.RevokeDevice(txCtx, actorID, HashToken(deviceToken), now); err != nil {
+				return err
+			}
 		}
 		var err error
 		memberIDs, err = s.store.RevokeRealtimeLeasesForSession(txCtx, principal.SessionID, now, now.Add(retainTTL))

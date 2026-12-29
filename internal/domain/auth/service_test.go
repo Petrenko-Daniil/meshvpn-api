@@ -417,7 +417,7 @@ func TestLoginTokenHashedOnlyExpiryAndRevocation(t *testing.T) {
 	}
 
 	// Logout revokes the token immediately.
-	if err := svc.Logout(context.Background(), principal, "192.0.2.10"); err != nil {
+	if err := svc.Logout(context.Background(), principal, "192.0.2.10", ""); err != nil {
 		t.Fatalf("logout failed: %v", err)
 	}
 	if _, err := svc.AuthenticateToken(context.Background(), res.Token); !errors.Is(err, domain.ErrUnauthorized) {
@@ -606,4 +606,12 @@ func TestTokenPrecheckRequiresCanonicalTagsAndHonorsRotation(t *testing.T) {
 	if f.svc.VerifySessionTokenSignature(login.Token) || f.svc.VerifyDeviceTokenSignature(login.DeviceToken) {
 		t.Fatal("retired key still accepted")
 	}
+}
+
+func (m *memStore) RevokeDevice(_ context.Context, operatorID int64, hash string, now time.Time) error {
+	if dev, ok := m.devices[hash]; ok && dev.OperatorID == operatorID && dev.RevokedAt == nil {
+		dev.RevokedAt = &now
+		m.devices[hash] = dev
+	}
+	return nil
 }

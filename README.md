@@ -32,7 +32,8 @@ its hash is stored, at most 10 per operator. A browser that presents it has its
 own login rate limit, so strangers guessing a handle — even behind the same NAT
 or IPv6 `/64` — cannot lock the operator out. It never replaces the password,
 the block list still applies, and each cookie carries a server MAC with its own
-strict per-cookie rate limit. Changing an operator's password or running
+strict per-cookie rate limit. Logout clears the cookie and revokes the
+presented browser record if it belongs to the operator. Changing an operator's password or running
 `operator:disable --handle=<handle>` revokes all of that operator's known
 browsers and sessions. `operator:password --handle=<handle>` changes the
 password; it reads the current and new passwords from a prompt or from standard

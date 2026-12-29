@@ -423,6 +423,12 @@ func (AuthStore) RevokeOperatorSessions(ctx context.Context, operatorID int64, r
 	return mapDBError(err)
 }
 
+// RevokeDevice only affects the browser presented by its owner on logout.
+func (AuthStore) RevokeDevice(ctx context.Context, operatorID int64, tokenHash string, revokedAt time.Time) error {
+	_, err := db.Exec(ctx, "update operator_devices set revoked_at = ? where operator_id = ? and token_hash = ? and revoked_at is null", revokedAt.UTC(), operatorID, tokenHash)
+	return mapDBError(err)
+}
+
 // RevokeOperatorDevices revokes every still-active device of operatorID.
 func (AuthStore) RevokeOperatorDevices(ctx context.Context, operatorID int64, revokedAt time.Time) error {
 	_, err := db.Exec(ctx,

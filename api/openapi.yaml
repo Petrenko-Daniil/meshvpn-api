@@ -63,7 +63,9 @@ paths:
     post:
       operationId: authLogout
       summary: Revoke the current operator session.
-      description: Requires permission `session:revoke`.
+      description: >-
+        Requires permission `session:revoke`. Clears the pref cookie and revokes
+        the presented browser record if it belongs to the caller.
       responses:
         "204":
           description: Session revoked.

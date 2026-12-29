@@ -373,3 +373,36 @@ func TestLoginDefaultAccountRateLimitMatchesOpenAPI(t *testing.T) {
 		PostJSON("/api/v1/auth/login", loginBody("wrong-password-xx")).
 		AssertStatus(http.StatusTooManyRequests)
 }
+
+func TestLogoutRevokesOnlyPresentedOwnedDevice(t *testing.T) {
+	const prefix = "/logout-test"
+	client := newDeviceClient(t, map[string]string{bootstrap.PathPrefixEnv: prefix})
+	ctx := client.Context()
+	svc := services.From(ctx).Auth
+	if _, err := svc.CreateOperator(ctx, auth.CreateOperatorInput{Handle: "second-op", Password: devPassword, Role: authz.RoleOwner, GrantNetworkID: devNetwork}); err != nil {
+		t.Fatal(err)
+	}
+	login := func(handle string) auth.LoginResult {
+		res, err := svc.Login(ctx, auth.LoginInput{Handle: handle, NetworkID: devNetwork, Credential: devPassword, RemoteIP: "192.0.2.90"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	own, sibling, foreign := login(devHandle), login(devHandle), login("second-op")
+	logout := func(token, cookie string) {
+		res := client.NewBrowser().WithHeader("Authorization", "Bearer "+token).WithCookie("pref", cookie).Post(prefix+"/api/v1/auth/logout", nil).AssertStatus(http.StatusNoContent)
+		c := setCookie(res.Header, "pref")
+		if c == nil || c.Value != "" || c.Path != prefix+"/api/v1/auth" || c.MaxAge >= 0 || !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteStrictMode {
+			t.Fatalf("missing secure cookie deletion: %+v", c)
+		}
+	}
+	logout(own.Token, own.DeviceToken)
+	logout(sibling.Token, foreign.DeviceToken)
+	for token, revoked := range map[string]bool{own.DeviceToken: true, sibling.DeviceToken: false, foreign.DeviceToken: false} {
+		dev, err := dbstore.AuthStore{}.FindDeviceByTokenHash(ctx, auth.HashToken(token))
+		if err != nil || (dev.RevokedAt != nil) != revoked {
+			t.Fatalf("device revoked=%v, want %v, err=%v", dev.RevokedAt != nil, revoked, err)
+		}
+	}
+}
