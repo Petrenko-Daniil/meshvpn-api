@@ -43,10 +43,13 @@ Target hosts may already run other services, including **3x-ui**, **AWG (Amnezia
 
 All examples below use documentation placeholders (`admin.example.invalid`, `192.0.2.10`). Replace them only on the target host in local non-committed files.
 
-1. Create the dedicated unprivileged service user and directories:
+1. Create the dedicated unprivileged service users and directories (Reverb runs under its own user so it cannot read API secrets):
    ```sh
    sudo useradd --system --home-dir /var/lib/meshvpn-admin-api --create-home \
      --shell /usr/sbin/nologin --user-group meshvpn-api
+   # Optional (required only when enabling meshvpn-admin-reverb.service):
+   sudo useradd --system --home-dir /var/lib/meshvpn-admin-reverb --create-home \
+     --shell /usr/sbin/nologin --user-group meshvpn-reverb
    sudo install -d -o root -g root -m 0755 /opt/meshvpn-admin-api/releases /etc/meshvpn-admin-api
    ```
 
@@ -60,10 +63,13 @@ All examples below use documentation placeholders (`admin.example.invalid`, `192
    sudo ln -sfn "/opt/meshvpn-admin-api/releases/${RELEASE_ID}" /opt/meshvpn-admin-api/current
    ```
 
-3. Create `/etc/meshvpn-admin-api/env` from `deploy/env.example` with strict `0600` permissions:
+3. Create `/etc/meshvpn-admin-api/env` from `deploy/env.example` with strict `0600` permissions (and `/etc/meshvpn-admin-api/reverb.env` owned by `meshvpn-reverb` if enabling Reverb):
    ```sh
    sudo install -o meshvpn-api -g meshvpn-api -m 0600 \
      /opt/meshvpn-admin-api/current/deploy/env.example /etc/meshvpn-admin-api/env
+   # Optional (only if BROADCAST_CONNECTION=reverb; contains only ACCESS_PATH_PREFIX and REVERB_*):
+   sudo install -o meshvpn-reverb -g meshvpn-reverb -m 0600 \
+     /opt/meshvpn-admin-api/current/deploy/reverb.env.example /etc/meshvpn-admin-api/reverb.env
    ```
 
 4. Generate required secrets locally on the host and place them in `/etc/meshvpn-admin-api/env` (never commit them):
@@ -78,7 +84,7 @@ All examples below use documentation placeholders (`admin.example.invalid`, `192
    - `ACCESS_PATH_PREFIX`: random path segment such as `/<random-token>` (recommended), and update `APP_URL` to match.
    - `TRUSTED_PROXIES`: set to `127.0.0.1` for local Caddy, or the upstream proxy IP/CIDR (e.g. `192.0.2.10`). Never set `*` (startup rejects wildcards).
    - `DATABASE_URL`: PostgreSQL DSN (recommended: local PostgreSQL bound to `127.0.0.1:5432` or a private DB host). Ensure the database and dedicated role exist before running migrations.
-   - If enabling Reverb (`BROADCAST_CONNECTION=reverb`), generate `REVERB_APP_ID`, `REVERB_APP_KEY`, and `REVERB_APP_SECRET`, and set `REVERB_APP_ALLOWED_ORIGINS=admin.example.invalid`.
+   - If enabling Reverb (`BROADCAST_CONNECTION=reverb`), generate `REVERB_APP_ID`, `REVERB_APP_KEY`, and `REVERB_APP_SECRET`, place the matching `ACCESS_PATH_PREFIX` and `REVERB_*` values into `/etc/meshvpn-admin-api/reverb.env` (never include `SIGNER_MASTER_KEY`, `DATABASE_URL`, or `APP_KEY` in `reverb.env`), and set `REVERB_APP_ALLOWED_ORIGINS=admin.example.invalid`.
 
 5. Helper shell pattern to run CLI commands with `/etc/meshvpn-admin-api/env` loaded under `meshvpn-api`:
    ```sh
