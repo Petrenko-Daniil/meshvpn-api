@@ -1371,6 +1371,7 @@ func mapSubmitError(err error) error {
 		return fmt.Errorf("%w: %w", domain.ErrConflict, err)
 	}
 	if errors.Is(err, controlplane.ErrAmbiguousSubmit) ||
+		errors.Is(err, controlplane.ErrOplogSyncFailed) ||
 		errors.Is(err, signing.ErrMissingScope) ||
 		errors.Is(err, signing.ErrForbiddenScope) ||
 		errors.Is(err, signing.ErrKeyExpired) {

@@ -16,13 +16,15 @@ Target hosts may already run other services, including **3x-ui**, **AWG (Amnezia
 
 ## 2. Reproducible Release Build
 
-1. Build the Admin UI static bundle (`dist/`) in the UI repository with HTTP mode and the production origin/prefix (so the UI and API share the same origin):
+1. Build the Admin UI static bundle (`dist/`) in the UI repository in HTTP mode with `VITE_BASE_PATH` set to the exact secret prefix (matching `ACCESS_PATH_PREFIX` in `/etc/meshvpn-admin-api/env`) so static assets, router history, same-origin API calls (`/replace-with-prefix/api/v1`, `/replace-with-prefix/up`), and optional Reverb WebSocket connections (`/replace-with-prefix/app/<key>`) are all scoped strictly under `/replace-with-prefix/`:
    ```sh
    VITE_API_MODE=http \
-   VITE_API_BASE_URL="https://admin.example.invalid/replace-with-prefix/api/v1" \
+   VITE_BASE_PATH="/replace-with-prefix/" \
    pnpm build
    ```
-   (Omit `/replace-with-prefix` if `ACCESS_PATH_PREFIX` is intentionally disabled.)
+   - `VITE_API_BASE_URL` may be omitted for same-origin deployments (it defaults to `<VITE_BASE_PATH>api/v1` on the current origin), or set explicitly to `https://admin.example.invalid/replace-with-prefix/api/v1`.
+   - If `BROADCAST_CONNECTION=reverb` is enabled on the same origin behind Caddy, also pass `VITE_REVERB_APP_KEY="<key>"` (and `VITE_REVERB_PATH` if `REVERB_SERVER_PATH` is non-empty).
+   - If `ACCESS_PATH_PREFIX` is intentionally disabled, omit `VITE_BASE_PATH` (defaults to `/`).
 
 2. Build the reproducible release archive (static `linux/amd64` API binary + UI `dist/` + `deploy/` templates + SHA-256 manifests):
    ```sh
@@ -145,8 +147,8 @@ All examples below use documentation placeholders (`admin.example.invalid`, `192
      /opt/meshvpn-admin-api/current/deploy/caddy/meshvpn-admin.caddy.snippet \
      /etc/caddy/conf.d/meshvpn-admin.caddy
    ```
-2. Edit `/etc/caddy/conf.d/meshvpn-admin.caddy` and **append** `import /etc/caddy/conf.d/meshvpn-admin.caddy` to your existing `/etc/caddy/Caddyfile` (or merge only the `@meshvpn_api` / `@meshvpn_reverb` / UI `handle` blocks into an existing site block). Do **not** overwrite `/etc/caddy/Caddyfile` or change existing listeners/ports.
-3. Ensure `handle` (never `handle_path`) is used so `ACCESS_PATH_PREFIX` is not stripped, and ensure UI + API share the same origin so the `SameSite=Strict; Secure; HttpOnly` known-browser cookie (`pref`) works.
+2. Edit `/etc/caddy/conf.d/meshvpn-admin.caddy` and **append** `import /etc/caddy/conf.d/meshvpn-admin.caddy` to your existing `/etc/caddy/Caddyfile` (or merge only the `handle /replace-with-prefix` and `handle /replace-with-prefix/*` blocks into an existing site block). Do **not** overwrite `/etc/caddy/Caddyfile` or change existing listeners/ports.
+3. Keep all Admin API, optional Reverb, **and** Admin UI static assets confined under `/replace-with-prefix/`, with requests outside the prefix returning HTTP `404` (`404 page not found`). Never serve the UI from a root catch-all when `ACCESS_PATH_PREFIX` is set, or the JS bundle will reveal the secret prefix and unprefixed `/up` will return `200`. Keep `handle` (never `handle_path`) on the outer block and API/Reverb matchers so `ACCESS_PATH_PREFIX` is forwarded intact to the Go API and Reverb (only the inner UI static handler strips the prefix with `uri strip_prefix`), and ensure UI + API share the same origin so the `SameSite=Strict; Secure; HttpOnly` known-browser cookie (`pref`) works.
 4. Validate and gracefully reload Caddy:
    ```sh
    sudo caddy validate --config /etc/caddy/Caddyfile
@@ -215,6 +217,11 @@ Always prove the backup restores cleanly into an isolated verification database 
 
 ### Production Database Restore
 
+> **CRITICAL — Delegated signer cursor safety and mandatory key rotation:**
+> `network_signers` stores each managed network's delegated author-chain cursor (`key_id`, `incarnation`, `last_seq`, `prev_op_hash`), and `network_signer_pending_ops` may contain an in-flight op captured when the backup ran. If any ops were signed after the backup was taken, the restored database has a stale cursor. Before signing any new op, `meshvpn-admin-api` reconciles `(key_id, incarnation, last_seq, prev_op_hash)` against the authority's `SyncDigest`/`SyncOps` view and **fails closed** (refuses to sign with HTTP `409` on mismatch or HTTP `503` if no authority can be reached) so it will not sign a conflicting op at an already-used sequence number.
+>
+> However, MeshVPN authorities are leaderless and converge asynchronously (no quorum): a single answering peer may temporarily lag behind another authority that already accepted a higher sequence number. **Therefore, after every production database restore, rotate the delegated signer key for every managed network before starting `meshvpn-admin-api.service`.**
+
 1. Stop only the MeshVPN services so ticks and HTTP requests do not write during restore:
    ```sh
    sudo systemctl stop meshvpn-admin-api.service
@@ -224,7 +231,29 @@ Always prove the backup restores cleanly into an isolated verification database 
 2. Take a pre-restore safety dump of the current database using the Backup command above.
 3. Verify the target backup checksum (`sha256sum -c ...`), then restore with `pg_restore --clean --if-exists --no-owner --no-privileges --dbname="${DATABASE_URL}" ...`.
 4. Verify `run_api_cli migrate:status` shows all migrations applied and compare table row counts against `.counts`.
-5. Start the services (`sudo systemctl start meshvpn-admin-api.service`) and run the Section 9 checks.
+5. Inspect `network_signers` and `network_signer_pending_ops` in the restored database:
+   ```sh
+   (
+     set -a && . /etc/meshvpn-admin-api/env && set +a
+     psql "${DATABASE_URL}" -c "SELECT network_id, key_id, key_role, incarnation, last_seq, prev_op_hash FROM network_signers;"
+     psql "${DATABASE_URL}" -c "SELECT network_id, incarnation, seq, op_hash, created_at FROM network_signer_pending_ops;"
+   )
+   ```
+   If `network_signer_pending_ops` contains a stale row captured at backup time, decide its fate before rotating: once you retire the old signer key in step 6, clear the stale pending row (`DELETE FROM network_signer_pending_ops WHERE network_id = '<64-hex-network-id>';`) because `signer:import --rotate` refuses to overwrite a signer while a pending op row exists.
+6. **Rotate the delegated signer key for every managed network (mandatory before starting the API):**
+   - On your offline/admin workstation with `meshctl`, generate and admit a **new** delegated Ed25519 key (`service` or `admin` role with the required scopes; never `root` or `recovery`) into the network trust chain, and issue a **`forward` removal** (`RemoveKey` in `forward` mode) for the old delegated key so previously accepted ops stay valid while the old key can never sign new valid ops.
+   - Wait until the pinned authorities have synced the new trust-chain head containing the new key and the old key's `forward` removal.
+   - Import the new delegated key into the restored database with `signer:import --rotate` (starts cleanly at `--incarnation 1 --last-seq 0`):
+     ```sh
+     printf '%s\n' "$NEW_DELEGATED_KEY_SEED_HEX" | run_api_cli signer:import \
+       --network <64-hex-network-id> \
+       --role service \
+       --peers '[{"url":"https://auth.example.invalid:8443","sign_key":"<64-hex-ed25519-pub>","enabled":true,"priority":0}]' \
+       --key-stdin \
+       --rotate
+     ```
+   - *(Emergency fallback only — if trust-chain key rotation via `meshctl` is temporarily unavailable: verify the highest incarnation ever used for that `key_id` across **all** authorities, re-import the existing key with `--rotate --incarnation <higher-unused-incarnation> --last-seq 0`, and rotate to a brand-new delegated key as soon as trust-chain access is restored.)*
+7. Start the services (`sudo systemctl start meshvpn-admin-api.service`, and `meshvpn-admin-reverb.service` if enabled) and run the Section 9 checks, confirming that a read and a test write succeed without a signer cursor conflict.
 
 ## 8. Upgrade and Rollback
 
@@ -253,7 +282,7 @@ Always prove the backup restores cleanly into an isolated verification database 
    ```sh
    sudo ln -sfn "/opt/meshvpn-admin-api/releases/<OLD_RELEASE>" /opt/meshvpn-admin-api/current
    ```
-3. If the upgrade ran new migrations, restore the pre-upgrade database backup (Section 7) and verify `run_api_cli migrate:status`.
+3. If the upgrade ran new migrations, restore the pre-upgrade database backup using the full Production Database Restore procedure in Section 7 (including delegated signer key rotation) and verify `run_api_cli migrate:status`.
 4. Start `meshvpn-admin-api.service` (and `meshvpn-admin-reverb.service` if enabled) and re-run Section 9 checks.
 
 ## 9. Post-Install Verification Checklist
@@ -272,16 +301,18 @@ Always prove the backup restores cleanly into an isolated verification database 
    run_api_cli migrate:status
    ```
 4. **Secret path prefix enforcement (when `ACCESS_PATH_PREFIX` is set):**
-   - Request outside the prefix must return HTTP `404` with exact body `404 page not found`:
+   - Requests outside the prefix (including `/` and `/up`) must return HTTP `404` with exact body `404 page not found` and must **not** serve `index.html`:
      ```sh
+     curl -i https://admin.example.invalid/
      curl -i https://admin.example.invalid/up
      ```
-   - Request inside the prefix must return HTTP `200` `{"status":"ok"}`:
+   - Requests inside the prefix must serve the Admin UI (`200`) and health endpoint (`200` `{"status":"ok"}`):
      ```sh
+     curl -fsS -I https://admin.example.invalid/replace-with-prefix/
      curl -fsS https://admin.example.invalid/replace-with-prefix/up
      ```
 5. **Authentication, cookie scoping, and `TRUSTED_PROXIES` verification:**
-   - Sign in through the Admin UI at `https://admin.example.invalid/` (or `POST /replace-with-prefix/api/v1/auth/login`).
+   - Sign in through the Admin UI at `https://admin.example.invalid/replace-with-prefix/` (or `POST /replace-with-prefix/api/v1/auth/login`).
    - Confirm the `Set-Cookie` header for `pref` carries `HttpOnly`, `Secure`, `SameSite=Strict`, and `Path=/replace-with-prefix/api/v1/auth`.
    - Call `GET /replace-with-prefix/api/v1/auth/session` and `GET /replace-with-prefix/api/v1/auth/sessions` and verify `created_ip` / `remote_ip` reflects the real client IP (not `127.0.0.1`).
    - Call `GET /replace-with-prefix/api/v1/networks` and confirm the configured network list loads.
