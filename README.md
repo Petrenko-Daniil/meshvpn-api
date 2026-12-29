@@ -21,6 +21,12 @@ example uses the documentation host `db.example.invalid`. Never commit `.env`.
 
 ## Access hardening
 
+**Session keys.** Set a stable `APP_KEY` on all API instances. Without it,
+tokens are local to the issuing process and expire on restart. When upgrading
+from unsigned tokens, expect a one-time login and browser cookie refresh.
+During rotation, list old keys in `APP_PREVIOUS_KEYS` only for as long as
+existing sessions and browser cookies should remain valid.
+
 **Known browsers.** A successful login sets a long-lived, HttpOnly cookie; only
 its hash is stored, at most 10 per operator. A browser that presents it has its
 own login rate limit, so strangers guessing a handle — even behind the same NAT

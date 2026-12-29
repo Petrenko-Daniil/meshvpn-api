@@ -185,10 +185,12 @@ func signToken(key []byte, purpose, payload string) string {
 
 func verifyToken(keys [][]byte, purpose, raw string) bool {
 	payload, sig, ok := strings.Cut(raw, ".")
-	if !ok || payload == "" || len(sig) != tokenMACTagChars {
+	if !ok || len(payload) != base64.RawURLEncoding.EncodedLen(32) || len(sig) != tokenMACTagChars {
 		return false
 	}
-	gotTag, err := base64.RawURLEncoding.DecodeString(sig)
+	// The database and rate limits key on the exact token text. Reject
+	// alternate base64 spellings of the same tag before any store lookup.
+	gotTag, err := base64.RawURLEncoding.Strict().DecodeString(sig)
 	if err != nil || len(gotTag) != tokenMACTagBytes {
 		return false
 	}

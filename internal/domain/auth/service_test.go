@@ -580,3 +580,30 @@ func (m *memStore) DisableOperator(_ context.Context, operatorID int64, disabled
 	}
 	return nil
 }
+
+func TestTokenPrecheckRequiresCanonicalTagsAndHonorsRotation(t *testing.T) {
+	f := newDeviceFixture(t)
+	old, next := auth.DeriveTokenMACKey("test-old"), auth.DeriveTokenMACKey("test-next")
+	f.svc.SetTokenMACKeys(old)
+	login, err := f.login("owner", "correct-horse-battery", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.svc.SetTokenMACKeys(next, old)
+	if !f.svc.VerifySessionTokenSignature(login.Token) || !f.svc.VerifyDeviceTokenSignature(login.DeviceToken) ||
+		f.svc.VerifySessionTokenSignature(login.DeviceToken) || f.svc.VerifyDeviceTokenSignature(login.Token) {
+		t.Fatal("incorrect token scope or rotation")
+	}
+	for _, raw := range []string{login.Token, login.DeviceToken} {
+		const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+		last := strings.IndexByte(alphabet, raw[len(raw)-1])
+		alias := raw[:len(raw)-1] + alphabet[last+1:last+2]
+		if f.svc.VerifySessionTokenSignature(alias) || f.svc.VerifyDeviceTokenSignature(alias) {
+			t.Fatal("precheck accepted non-canonical tag")
+		}
+	}
+	f.svc.SetTokenMACKeys(next)
+	if f.svc.VerifySessionTokenSignature(login.Token) || f.svc.VerifyDeviceTokenSignature(login.DeviceToken) {
+		t.Fatal("retired key still accepted")
+	}
+}
