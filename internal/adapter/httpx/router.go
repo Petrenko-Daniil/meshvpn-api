@@ -111,9 +111,16 @@ func NewRouter(
 	return &Router{
 		raw:        r,
 		prefix:     strings.TrimRight(prefix, "/"),
-		bearerAuth: NewBearerAuth(resolveAuth),
+		bearerAuth: NewBearerAuth(resolveAuth).WithFailRateLimit(DefaultBearerAuthFailPerMinute),
 		policy:     resolvePolicy,
 	}
+}
+
+// WithTokenPrecheck attaches an in-memory Bearer token signature precheck to
+// the router's BearerAuth middleware before routes are registered.
+func (rt *Router) WithTokenPrecheck(precheck TokenPrecheck) *Router {
+	rt.bearerAuth = rt.bearerAuth.WithTokenPrecheck(precheck)
+	return rt
 }
 
 // Public registers an explicitly public (unauthenticated) route.

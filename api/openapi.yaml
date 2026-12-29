@@ -33,7 +33,9 @@ paths:
       summary: Log in as an operator and receive a session token.
       description: >-
         Rate-limited per IP (default 20/min) before per account (default 5/min)
-        so an exhausted IP cannot lock out arbitrary accounts. Rejects request
+        so an exhausted IP cannot lock out arbitrary accounts. With a live
+        known-browser cookie, an exhausted account limit returns 401 instead of
+        429 so the response does not reveal the cookie's owner. Rejects request
         bodies larger than 64 KiB with 422.
       security: []
       requestBody:
@@ -61,7 +63,9 @@ paths:
     post:
       operationId: authLogout
       summary: Revoke the current operator session.
-      description: Requires permission `session:revoke`.
+      description: >-
+        Requires permission `session:revoke`. Clears the pref cookie and revokes
+        the presented browser record if it belongs to the caller.
       responses:
         "204":
           description: Session revoked.
@@ -92,11 +96,13 @@ paths:
       description: >-
         Requires permission `session:read`. Without `operatorId` the caller's own
         active sessions are listed. Listing another operator's sessions requires
-        permission `session:revoke-any`; without it the answer is 404 so operator
-        ids cannot be probed. Only sessions that are neither revoked nor expired
-        are returned, newest first. Bearer tokens and token hashes are never
-        returned. Rate-limited per operator on the `auth:sessions:list` bucket
-        (60 requests/min).
+        permission `session:revoke-any` on at least one shared network; only
+        sessions on those shared networks are returned, and when none exist (or
+        the operator does not exist) the answer is 404 so foreign networks and
+        operator ids cannot be probed. Only sessions that are neither revoked nor
+        expired are returned, newest first. Bearer tokens and token hashes are
+        never returned. Rate-limited per operator on the `auth:sessions:list`
+        bucket (60 requests/min).
       parameters:
         - name: operatorId
           in: query
@@ -141,11 +147,12 @@ paths:
       description: >-
         Requires permission `session:revoke`. Operators may always revoke their
         own sessions. Revoking another operator's session additionally requires
-        permission `session:revoke-any`, which the owner role holds; without it
-        a foreign or unknown session id answers 404 so ids cannot be enumerated.
-        Rate-limited per operator on the `auth:sessions:revoke` bucket (30
-        requests/min). The revoked token is rejected immediately; revoking an
-        already revoked session answers 409.
+        permission `session:revoke-any` on the target session's network, which
+        the owner role holds on its granted networks; without that grant a
+        foreign or unknown session id answers 404 so networks and ids cannot be
+        enumerated. Rate-limited per operator on the `auth:sessions:revoke`
+        bucket (30 requests/min). The revoked token is rejected immediately;
+        revoking an already revoked session answers 409.
       parameters:
         - name: sessionId
           in: path

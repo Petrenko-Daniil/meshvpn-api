@@ -18,34 +18,34 @@ const DefaultDeviceTTL = 180 * 24 * time.Hour
 // MaxDevicesPerOperator bounds the stored device cookies of one operator.
 const MaxDevicesPerOperator = 10
 
-// knownDevice returns the device presented by token if it is live and belongs
-// to the operator named handle. Any other case (no token, unknown, foreign,
-// revoked, expired, disabled operator) yields nil so the caller falls back to the shared limits.
-func (s *Service) knownDevice(ctx context.Context, handle, token string, now time.Time) (*Device, error) {
+// lookupDevice loads the live device presented by token and reports whether it
+// belongs to an active (non-disabled) operator named handle. Missing, revoked,
+// or expired devices return (nil, false, nil).
+func (s *Service) lookupDevice(ctx context.Context, handle, token string, now time.Time) (*Device, bool, error) {
 	if token == "" || len(token) > 128 {
-		return nil, nil
+		return nil, false, nil
 	}
 	dev, err := s.store.FindDeviceByTokenHash(ctx, HashToken(token))
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
-			return nil, nil
+			return nil, false, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
 	if dev.RevokedAt != nil || !dev.ExpiresAt.After(now) {
-		return nil, nil
+		return nil, false, nil
 	}
 	op, err := s.store.FindOperatorByHandle(ctx, handle)
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
-			return nil, nil
+			return &dev, false, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
 	if op.ID != dev.OperatorID || op.DisabledAt != nil {
-		return nil, nil
+		return &dev, false, nil
 	}
-	return &dev, nil
+	return &dev, true, nil
 }
 
 // ChangePassword replaces an operator's password after verifying the current
@@ -74,7 +74,18 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 	}
 	targetType := "operator"
 	targetID := strconv.FormatInt(op.ID, 10)
-	return s.tx.InTx(ctx, func(txCtx context.Context) error {
+	_, _, retainTTL := s.realtimeConfig()
+	var memberIDs []string
+	err = s.tx.InTx(ctx, func(txCtx context.Context) error {
+		current, err := s.store.LockOperator(txCtx, op.ID)
+		if err != nil {
+			return err
+		}
+		// The password check ran before the lock. A concurrent change
+		// invalidates the proof of the previous password.
+		if current.PasswordHash != op.PasswordHash {
+			return domain.ErrInvalidCredentials
+		}
 		if err := s.store.UpdateOperatorPasswordHash(txCtx, op.ID, hash, now); err != nil {
 			return err
 		}
@@ -82,6 +93,10 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 			return err
 		}
 		if err := s.store.RevokeOperatorSessions(txCtx, op.ID, now); err != nil {
+			return err
+		}
+		memberIDs, err = s.store.RevokeRealtimeLeasesForOperator(txCtx, op.ID, now, now.Add(retainTTL))
+		if err != nil {
 			return err
 		}
 		return s.store.AppendAudit(txCtx, audit.Entry{
@@ -95,6 +110,11 @@ func (s *Service) ChangePassword(ctx context.Context, in ChangePasswordInput) er
 			RemoteIP:        optStrPtr(remoteIP),
 		})
 	})
+	if err != nil {
+		return err
+	}
+	s.terminateMembersBestEffort(ctx, memberIDs)
+	return nil
 }
 
 // OperatorByHandle returns the operator named handle, or domain.ErrNotFound.
@@ -112,9 +132,14 @@ func (s *Service) DisableOperator(ctx context.Context, handle string) (Operator,
 		return Operator{}, err
 	}
 	now := s.clock.NowUTC(ctx)
+	_, _, retainTTL := s.realtimeConfig()
 	targetType := "operator"
 	targetID := strconv.FormatInt(op.ID, 10)
+	var memberIDs []string
 	err = s.tx.InTx(ctx, func(txCtx context.Context) error {
+		if _, err := s.store.LockOperator(txCtx, op.ID); err != nil {
+			return err
+		}
 		if err := s.store.DisableOperator(txCtx, op.ID, now); err != nil {
 			return err
 		}
@@ -122,6 +147,11 @@ func (s *Service) DisableOperator(ctx context.Context, handle string) (Operator,
 			return err
 		}
 		if err := s.store.RevokeOperatorSessions(txCtx, op.ID, now); err != nil {
+			return err
+		}
+		var err error
+		memberIDs, err = s.store.RevokeRealtimeLeasesForOperator(txCtx, op.ID, now, now.Add(retainTTL))
+		if err != nil {
 			return err
 		}
 		return s.store.AppendAudit(txCtx, audit.Entry{
@@ -136,6 +166,7 @@ func (s *Service) DisableOperator(ctx context.Context, handle string) (Operator,
 	if err != nil {
 		return Operator{}, err
 	}
+	s.terminateMembersBestEffort(ctx, memberIDs)
 	if op.DisabledAt == nil {
 		op.DisabledAt = &now
 	}

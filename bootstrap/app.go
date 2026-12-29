@@ -4,6 +4,8 @@ package bootstrap
 import (
 	"context"
 	"errors"
+	"net/url"
+	"strings"
 	"time"
 
 	laravel "go.laravel.com"
@@ -52,6 +54,11 @@ const FleetStaleTickName = "fleet-sweep-stale"
 // ambiguous seat-lease reservations against the authority / signer state.
 const SeatsReconcileTickName = "seats-reconcile-reservations"
 
+// RealtimeSweepTickName is the registered tick that terminates active Reverb
+// WebSocket subscriptions whose session expired, was revoked, lost its network
+// grant, or exceeded the maximum WebSocket connection TTL.
+const RealtimeSweepTickName = "realtime-sweep-sessions"
+
 // BuildOptions constructs laravel.Options alongside a closure that returns the
 // declared RouteAccess entries collected during route registration, used by
 // route authorization coverage tests.
@@ -79,6 +86,10 @@ func BuildOptions() (laravel.Options, func() []httpx.RouteAccess) {
 					cfg.Filesystems.Disks[name] = local
 				}
 			}
+
+			// Enforce conservative Reverb connection, channel, and message rate
+			// limits whenever they are not explicitly overridden in the env.
+			applySafeReverbDefaults(cfg, env)
 		},
 		Middleware: func(m *laravel.Middleware, _ *config.Config) {
 			// Always assigned, so that a platform default cannot trust every peer.
@@ -159,6 +170,18 @@ func BuildOptions() (laravel.Options, func() []httpx.RouteAccess) {
 					return errors.Join(svc.ReconcileAllNetworks(ctx).Errors...)
 				},
 			},
+			{
+				Name:  RealtimeSweepTickName,
+				Every: 15 * time.Second,
+				When:  func(host laravel.Host) bool { return host.IsServer() },
+				Run: func(ctx context.Context) error {
+					svc := services.From(ctx).Auth
+					if svc == nil {
+						return nil
+					}
+					return svc.SweepRealtimeSessions(ctx)
+				},
+			},
 		},
 	}
 
@@ -167,4 +190,54 @@ func BuildOptions() (laravel.Options, func() []httpx.RouteAccess) {
 		copy(out, declared)
 		return out
 	}
+}
+
+const (
+	defaultReverbMaxConnections           = 128
+	defaultReverbMaxChannelsPerConnection = 16
+	defaultReverbRateLimitAttempts        = 30
+	defaultReverbRateLimitDecay           = 60 * time.Second
+)
+
+func applySafeReverbDefaults(cfg *config.Config, env *config.Env) {
+	_, hasAllowedOrigins := env.Lookup("REVERB_APP_ALLOWED_ORIGINS")
+	_, hasMaxConns := env.Lookup("REVERB_APP_MAX_CONNECTIONS")
+	_, hasMaxChannels := env.Lookup("REVERB_APP_MAX_CHANNELS_PER_CONNECTION")
+	_, hasRateLimit := env.Lookup("REVERB_APP_RATE_LIMITING_ENABLED")
+	_, hasClientEvents := env.Lookup("REVERB_APP_ACCEPT_CLIENT_EVENTS_FROM")
+	defaultOrigins := defaultReverbAllowedOrigins(env)
+
+	for i := range cfg.Reverb.Apps {
+		app := &cfg.Reverb.Apps[i]
+		if !hasAllowedOrigins {
+			app.AllowedOrigins = append([]string(nil), defaultOrigins...)
+		}
+		if !hasMaxConns && app.MaxConnections == 0 {
+			app.MaxConnections = defaultReverbMaxConnections
+		}
+		if !hasMaxChannels {
+			app.MaxChannelsPerConnection = defaultReverbMaxChannelsPerConnection
+		}
+		if !hasRateLimit && app.RateLimit == nil {
+			app.RateLimit = &config.ReverbRateLimit{
+				MaxAttempts: defaultReverbRateLimitAttempts,
+				Decay:       defaultReverbRateLimitDecay,
+				Terminate:   true,
+			}
+		}
+		if !hasClientEvents {
+			app.ClientEvents = config.ClientEventsFromNone
+		}
+	}
+}
+
+func defaultReverbAllowedOrigins(env *config.Env) []string {
+	if raw := strings.TrimSpace(env.String("APP_URL", "")); raw != "" {
+		if u, err := url.Parse(raw); err == nil {
+			if host := strings.TrimSpace(u.Hostname()); host != "" && host != "*" {
+				return []string{host}
+			}
+		}
+	}
+	return []string{"127.0.0.1", "localhost"}
 }

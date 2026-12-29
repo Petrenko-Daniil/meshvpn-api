@@ -48,3 +48,16 @@ func PrivateChannelName(networkID string) (string, error) {
 type Publisher interface {
 	Publish(ctx context.Context, event Event) error
 }
+
+// LeaseMemberID returns the unique Reverb subscriber identifier bound to a
+// single realtime channel authorization lease. It uses only URL-safe ASCII
+// characters so HTTP path signing and matching are identical across proxies.
+func LeaseMemberID(sessionID int64, nonce string) string {
+	return fmt.Sprintf("sess-%d-%s", sessionID, nonce)
+}
+
+// SessionTerminator closes active realtime WebSocket connections associated
+// with a revoked, expired, or de-authorized realtime lease member ID.
+type SessionTerminator interface {
+	TerminateMember(ctx context.Context, memberID string) error
+}

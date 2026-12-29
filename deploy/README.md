@@ -43,10 +43,13 @@ Target hosts may already run other services, including **3x-ui**, **AWG (Amnezia
 
 All examples below use documentation placeholders (`admin.example.invalid`, `192.0.2.10`). Replace them only on the target host in local non-committed files.
 
-1. Create the dedicated unprivileged service user and directories:
+1. Create the dedicated unprivileged service users and directories (Reverb runs under its own user so it cannot read API secrets):
    ```sh
    sudo useradd --system --home-dir /var/lib/meshvpn-admin-api --create-home \
      --shell /usr/sbin/nologin --user-group meshvpn-api
+   # Optional (required only when enabling meshvpn-admin-reverb.service):
+   sudo useradd --system --home-dir /var/lib/meshvpn-admin-reverb --create-home \
+     --shell /usr/sbin/nologin --user-group meshvpn-reverb
    sudo install -d -o root -g root -m 0755 /opt/meshvpn-admin-api/releases /etc/meshvpn-admin-api
    ```
 
@@ -60,10 +63,13 @@ All examples below use documentation placeholders (`admin.example.invalid`, `192
    sudo ln -sfn "/opt/meshvpn-admin-api/releases/${RELEASE_ID}" /opt/meshvpn-admin-api/current
    ```
 
-3. Create `/etc/meshvpn-admin-api/env` from `deploy/env.example` with strict `0600` permissions:
+3. Create `/etc/meshvpn-admin-api/env` from `deploy/env.example` with strict `0600` permissions (and `/etc/meshvpn-admin-api/reverb.env` owned by `meshvpn-reverb` if enabling Reverb):
    ```sh
    sudo install -o meshvpn-api -g meshvpn-api -m 0600 \
      /opt/meshvpn-admin-api/current/deploy/env.example /etc/meshvpn-admin-api/env
+   # Optional (only if BROADCAST_CONNECTION=reverb; contains only ACCESS_PATH_PREFIX and REVERB_*):
+   sudo install -o meshvpn-reverb -g meshvpn-reverb -m 0600 \
+     /opt/meshvpn-admin-api/current/deploy/reverb.env.example /etc/meshvpn-admin-api/reverb.env
    ```
 
 4. Generate required secrets locally on the host and place them in `/etc/meshvpn-admin-api/env` (never commit them):
@@ -78,7 +84,7 @@ All examples below use documentation placeholders (`admin.example.invalid`, `192
    - `ACCESS_PATH_PREFIX`: random path segment such as `/<random-token>` (recommended), and update `APP_URL` to match.
    - `TRUSTED_PROXIES`: set to `127.0.0.1` for local Caddy, or the upstream proxy IP/CIDR (e.g. `192.0.2.10`). Never set `*` (startup rejects wildcards).
    - `DATABASE_URL`: PostgreSQL DSN (recommended: local PostgreSQL bound to `127.0.0.1:5432` or a private DB host). Ensure the database and dedicated role exist before running migrations.
-   - If enabling Reverb (`BROADCAST_CONNECTION=reverb`), generate `REVERB_APP_ID`, `REVERB_APP_KEY`, and `REVERB_APP_SECRET`, and set `REVERB_APP_ALLOWED_ORIGINS=admin.example.invalid`.
+   - If enabling Reverb (`BROADCAST_CONNECTION=reverb`), generate `REVERB_APP_ID`, `REVERB_APP_KEY`, and `REVERB_APP_SECRET`, place the matching `ACCESS_PATH_PREFIX` and `REVERB_*` values into `/etc/meshvpn-admin-api/reverb.env` (never include `SIGNER_MASTER_KEY`, `DATABASE_URL`, or `APP_KEY` in `reverb.env`), and set `REVERB_APP_ALLOWED_ORIGINS=admin.example.invalid`.
 
 5. Helper shell pattern to run CLI commands with `/etc/meshvpn-admin-api/env` loaded under `meshvpn-api`:
    ```sh
@@ -104,13 +110,16 @@ All examples below use documentation placeholders (`admin.example.invalid`, `192
    - `operator:password --handle=<handle>` (changes password and revokes all sessions and known browsers)
    - `operator:disable --handle=<handle>` (disables account and revokes all sessions and known browsers)
 
-3. Import the delegated Ed25519 signer key for each managed network (required for seat lease and user/device mutations; `root` and `recovery` keys are rejected):
+3. Import the delegated Ed25519 signer key for each managed network (required for seat lease and user/device mutations; `root` and `recovery` keys are rejected). Store the authority peer JSON (which may contain an ADR-0043 secret base path) in a `0600` file owned by `meshvpn-api` rather than passing `--peers` on the command line, so it is never exposed in `/proc/<pid>/cmdline`, shell history, or `sudo` logs:
    ```sh
+   sudo install -o meshvpn-api -g meshvpn-api -m 0600 /dev/null /etc/meshvpn-admin-api/peers.json
+   # Write [{"url":"https://auth.example.invalid:8443/<secret-path>","sign_key":"<64-hex-ed25519-pub>","enabled":true,"priority":0}] into /etc/meshvpn-admin-api/peers.json
    printf '%s\n' "$DELEGATED_KEY_SEED_HEX" | run_api_cli signer:import \
      --network <64-hex-network-id> \
      --role service \
-     --peers '[{"url":"https://auth.example.invalid:8443","sign_key":"<64-hex-ed25519-pub>","enabled":true,"priority":0}]' \
+     --peers-file /etc/meshvpn-admin-api/peers.json \
      --key-stdin
+   sudo shred -u /etc/meshvpn-admin-api/peers.json
    ```
    (Use `--incarnation`, `--last-seq`, `--prev-op-hash`, or `--rotate` as needed per `signer:import --help`.)
 
@@ -148,6 +157,13 @@ All examples below use documentation placeholders (`admin.example.invalid`, `192
      /etc/caddy/conf.d/meshvpn-admin.caddy
    ```
 2. Edit `/etc/caddy/conf.d/meshvpn-admin.caddy` and **append** `import /etc/caddy/conf.d/meshvpn-admin.caddy` to your existing `/etc/caddy/Caddyfile` (or merge only the `handle /replace-with-prefix` and `handle /replace-with-prefix/*` blocks into an existing site block). Do **not** overwrite `/etc/caddy/Caddyfile` or change existing listeners/ports.
+   Keep Reverb on loopback behind the proxy. The WebSocket proxy must close
+   streams after an absolute lifetime shorter than the 24-hour lease retention
+   period (the snippet uses `stream_timeout 1h`). A signed subscription can be
+   used later on its original socket. Idle timeouts alone cannot bound that
+   delay. The API retries revocation every 15 seconds while it retains the
+   grant. After a disconnect, reconnect and authorize the new socket.
+
 3. Keep all Admin API, optional Reverb, **and** Admin UI static assets confined under `/replace-with-prefix/`, with requests outside the prefix returning HTTP `404` (`404 page not found`). Never serve the UI from a root catch-all when `ACCESS_PATH_PREFIX` is set, or the JS bundle will reveal the secret prefix and unprefixed `/up` will return `200`. Keep `handle` (never `handle_path`) on the outer block and API/Reverb matchers so `ACCESS_PATH_PREFIX` is forwarded intact to the Go API and Reverb (only the inner UI static handler strips the prefix with `uri strip_prefix`), and ensure UI + API share the same origin so the `SameSite=Strict; Secure; HttpOnly` known-browser cookie (`pref`) works.
 4. Validate and gracefully reload Caddy:
    ```sh
@@ -159,23 +175,41 @@ All examples below use documentation placeholders (`admin.example.invalid`, `192
 
 ### Backup (PostgreSQL)
 
-Create a consistent custom-format dump with checksum and table row-count manifest (`0600` permissions):
+Create a consistent custom-format dump with checksum and table row-count manifest (`0600` permissions). Pass PostgreSQL connection details via `libpq` environment variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, `PGSSLMODE`, and `PGPASSFILE` / `PGPASSWORD`) — **never** pass `${DATABASE_URL}` or passwords on `pg_dump` / `psql` / `pg_restore` command lines (`argv` is visible in `/proc/<pid>/cmdline` and shell history):
 
 ```sh
 BACKUP_DIR="/var/backups/meshvpn-admin-api"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 sudo install -d -o root -g root -m 0700 "${BACKUP_DIR}"
 
-# Load DATABASE_URL in a subshell without printing secrets.
+# Export libpq connection settings from DATABASE_URL (or use PGPASSFILE=/etc/meshvpn-admin-api/pgpass)
+# without putting credentials in process argv.
 (
   set -a
   . /etc/meshvpn-admin-api/env
   set +a
 
-  pg_dump --format=custom --no-owner --no-privileges \
-    --file="${BACKUP_DIR}/meshvpn_admin_${STAMP}.dump" "${DATABASE_URL}"
+  eval "$(python3 - <<'PY'
+import os, shlex, urllib.parse
+u = urllib.parse.urlparse(os.environ["DATABASE_URL"])
+qs = urllib.parse.parse_qs(u.query)
+pairs = {
+    "PGHOST": u.hostname or "127.0.0.1",
+    "PGPORT": str(u.port or 5432),
+    "PGUSER": urllib.parse.unquote(u.username or ""),
+    "PGPASSWORD": urllib.parse.unquote(u.password or ""),
+    "PGDATABASE": u.path.lstrip("/"),
+    "PGSSLMODE": qs.get("sslmode", ["prefer"])[0],
+}
+for k, v in pairs.items():
+    print(f"export {k}={shlex.quote(v)}")
+PY
+)"
 
-  psql "${DATABASE_URL}" -Atc "
+  pg_dump --format=custom --no-owner --no-privileges \
+    --file="${BACKUP_DIR}/meshvpn_admin_${STAMP}.dump"
+
+  psql -Atc "
     SELECT 'operators:' || count(*) FROM operators
     UNION ALL SELECT 'networks:' || count(*) FROM networks
     UNION ALL SELECT 'network_signers:' || count(*) FROM network_signers
@@ -202,16 +236,18 @@ Always prove the backup restores cleanly into an isolated verification database 
    ```sh
    (cd "${BACKUP_DIR}" && sha256sum -c "meshvpn_admin_${STAMP}.sha256")
    ```
-2. Restore into a scratch database `meshvpn_admin_restore_check`:
+2. Restore into a scratch database `meshvpn_admin_restore_check` using a `0600` `PGPASSFILE` (or exported `PGHOST`/`PGPORT`/`PGUSER`/`PGPASSWORD`/`PGDATABASE` without credentials in `argv`):
    ```sh
    sudo -u postgres createdb --owner=meshvpn_api meshvpn_admin_restore_check
-   pg_restore --no-owner --no-privileges --clean --if-exists \
-     --dbname="postgres://meshvpn_api:<password>@127.0.0.1:5432/meshvpn_admin_restore_check?sslmode=disable" \
-     "${BACKUP_DIR}/meshvpn_admin_${STAMP}.dump"
+   PGPASSFILE=/etc/meshvpn-admin-api/pgpass \
+     PGHOST=127.0.0.1 PGPORT=5432 PGUSER=meshvpn_api PGDATABASE=meshvpn_admin_restore_check PGSSLMODE=disable \
+     pg_restore --no-owner --no-privileges --clean --if-exists \
+       --dbname=meshvpn_admin_restore_check \
+       "${BACKUP_DIR}/meshvpn_admin_${STAMP}.dump"
    ```
-3. Verify schema migrations and row counts against the scratch DB:
+3. Verify schema migrations and row counts against the scratch DB (keeping `DATABASE_URL` inside the root-owned env file or subshell environment, never in `sudo` argv):
    ```sh
-   sudo -u meshvpn-api sh -c 'set -a && . /etc/meshvpn-admin-api/env && set +a && DATABASE_URL="postgres://meshvpn_api:<password>@127.0.0.1:5432/meshvpn_admin_restore_check?sslmode=disable" /opt/meshvpn-admin-api/current/bin/meshvpn-admin-api migrate:status'
+   sudo -u meshvpn-api sh -c 'set -a && . /etc/meshvpn-admin-api/env && set +a && DATABASE_URL="$(printf "%s" "$DATABASE_URL" | sed "s|/meshvpn_admin|/meshvpn_admin_restore_check|")" /opt/meshvpn-admin-api/current/bin/meshvpn-admin-api migrate:status'
    ```
    Compare row counts against `"${BACKUP_DIR}/meshvpn_admin_${STAMP}.counts"` and drop the scratch DB (`sudo -u postgres dropdb meshvpn_admin_restore_check`) once verified.
 
@@ -229,28 +265,32 @@ Always prove the backup restores cleanly into an isolated verification database 
    # sudo systemctl stop meshvpn-admin-reverb.service
    ```
 2. Take a pre-restore safety dump of the current database using the Backup command above.
-3. Verify the target backup checksum (`sha256sum -c ...`), then restore with `pg_restore --clean --if-exists --no-owner --no-privileges --dbname="${DATABASE_URL}" ...`.
+3. Verify the target backup checksum (`sha256sum -c ...`), then restore with `PGHOST`/`PGPORT`/`PGUSER`/`PGDATABASE`/`PGSSLMODE` + `PGPASSFILE` (or `PGPASSWORD`) set in the subshell environment (never pass credentials in `argv`): `pg_restore --clean --if-exists --no-owner --no-privileges --dbname="$PGDATABASE" ...`.
 4. Verify `run_api_cli migrate:status` shows all migrations applied and compare table row counts against `.counts`.
-5. Inspect `network_signers` and `network_signer_pending_ops` in the restored database:
+5. Inspect `network_signers` and `network_signer_pending_ops` in the restored database using `libpq` environment variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, `PGPASSFILE` / `PGPASSWORD`):
    ```sh
-   (
-     set -a && . /etc/meshvpn-admin-api/env && set +a
-     psql "${DATABASE_URL}" -c "SELECT network_id, key_id, key_role, incarnation, last_seq, prev_op_hash FROM network_signers;"
-     psql "${DATABASE_URL}" -c "SELECT network_id, incarnation, seq, op_hash, created_at FROM network_signer_pending_ops;"
-   )
+   PGPASSFILE=/etc/meshvpn-admin-api/pgpass \
+     PGHOST=127.0.0.1 PGPORT=5432 PGUSER=meshvpn_api PGDATABASE=meshvpn_admin PGSSLMODE=disable \
+     psql -c "SELECT network_id, key_id, key_role, incarnation, last_seq, prev_op_hash FROM network_signers;"
+   PGPASSFILE=/etc/meshvpn-admin-api/pgpass \
+     PGHOST=127.0.0.1 PGPORT=5432 PGUSER=meshvpn_api PGDATABASE=meshvpn_admin PGSSLMODE=disable \
+     psql -c "SELECT network_id, incarnation, seq, op_hash, created_at FROM network_signer_pending_ops;"
    ```
    If `network_signer_pending_ops` contains a stale row captured at backup time, decide its fate before rotating: once you retire the old signer key in step 6, clear the stale pending row (`DELETE FROM network_signer_pending_ops WHERE network_id = '<64-hex-network-id>';`) because `signer:import --rotate` refuses to overwrite a signer while a pending op row exists.
 6. **Rotate the delegated signer key for every managed network (mandatory before starting the API):**
    - On your offline/admin workstation with `meshctl`, generate and admit a **new** delegated Ed25519 key (`service` or `admin` role with the required scopes; never `root` or `recovery`) into the network trust chain, and issue a **`forward` removal** (`RemoveKey` in `forward` mode) for the old delegated key so previously accepted ops stay valid while the old key can never sign new valid ops.
    - Wait until the pinned authorities have synced the new trust-chain head containing the new key and the old key's `forward` removal.
-   - Import the new delegated key into the restored database with `signer:import --rotate` (starts cleanly at `--incarnation 1 --last-seq 0`):
+   - Import the new delegated key into the restored database with `signer:import --rotate` using a `0600` `--peers-file` (starts cleanly at `--incarnation 1 --last-seq 0`):
      ```sh
+     sudo install -o meshvpn-api -g meshvpn-api -m 0600 /dev/null /etc/meshvpn-admin-api/peers.json
+     # Write peer JSON into /etc/meshvpn-admin-api/peers.json
      printf '%s\n' "$NEW_DELEGATED_KEY_SEED_HEX" | run_api_cli signer:import \
        --network <64-hex-network-id> \
        --role service \
-       --peers '[{"url":"https://auth.example.invalid:8443","sign_key":"<64-hex-ed25519-pub>","enabled":true,"priority":0}]' \
+       --peers-file /etc/meshvpn-admin-api/peers.json \
        --key-stdin \
        --rotate
+     sudo shred -u /etc/meshvpn-admin-api/peers.json
      ```
    - *(Emergency fallback only — if trust-chain key rotation via `meshctl` is temporarily unavailable: verify the highest incarnation ever used for that `key_id` across **all** authorities, re-import the existing key with `--rotate --incarnation <higher-unused-incarnation> --last-seq 0`, and rotate to a brand-new delegated key as soon as trust-chain access is restored.)*
 7. Start the services (`sudo systemctl start meshvpn-admin-api.service`, and `meshvpn-admin-reverb.service` if enabled) and run the Section 9 checks, confirming that a read and a test write succeed without a signer cursor conflict.

@@ -21,11 +21,19 @@ example uses the documentation host `db.example.invalid`. Never commit `.env`.
 
 ## Access hardening
 
+**Session keys.** Set a stable `APP_KEY` on all API instances. Without it,
+tokens are local to the issuing process and expire on restart. When upgrading
+from unsigned tokens, expect a one-time login and browser cookie refresh.
+During rotation, list old keys in `APP_PREVIOUS_KEYS` only for as long as
+existing sessions and browser cookies should remain valid.
+
 **Known browsers.** A successful login sets a long-lived, HttpOnly cookie; only
 its hash is stored, at most 10 per operator. A browser that presents it has its
-own login rate limit, so strangers guessing a handle cannot lock the operator
-out. It never replaces the password, and the block list and per-address limit
-still apply. Changing an operator's password or running
+own login rate limit, so strangers guessing a handle — even behind the same NAT
+or IPv6 `/64` — cannot lock the operator out. It never replaces the password,
+the block list still applies, and each cookie carries a server MAC with its own
+strict per-cookie rate limit. Logout clears the cookie and revokes the
+presented browser record if it belongs to the operator. Changing an operator's password or running
 `operator:disable --handle=<handle>` revokes all of that operator's known
 browsers and sessions. `operator:password --handle=<handle>` changes the
 password; it reads the current and new passwords from a prompt or from standard
@@ -77,10 +85,12 @@ invalid, mutations fail closed with HTTP 503.
    delegated non-root `admin` keys may also hold `users:write`):
 
 ```sh
+install -m 0600 /dev/null peers.json
+# Write [{"url":"https://auth.example.invalid:8443/<secret-path>","sign_key":"<64-hex-ed25519-pub>","enabled":true,"priority":0}] to peers.json
 printf '%s\n' "$DELEGATED_KEY_SEED_HEX" | go run . signer:import \
   --network 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
   --role service \
-  --peers '[{"url":"https://auth.example.invalid:8443","sign_key":"<64-hex-ed25519-pub>","enabled":true,"priority":0}]' \
+  --peers-file peers.json \
   --key-stdin
 ```
 

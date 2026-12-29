@@ -61,6 +61,7 @@ cp -R "${ADMIN_UI_DIST}/." "${STAGE_DIR}/ui/"
 echo "Staging deploy templates..."
 cp "${SCRIPT_DIR}/README.md" "${STAGE_DIR}/deploy/README.md"
 cp "${SCRIPT_DIR}/env.example" "${STAGE_DIR}/deploy/env.example"
+cp "${SCRIPT_DIR}/reverb.env.example" "${STAGE_DIR}/deploy/reverb.env.example"
 cp -R "${SCRIPT_DIR}/systemd" "${STAGE_DIR}/deploy/systemd"
 cp -R "${SCRIPT_DIR}/caddy" "${STAGE_DIR}/deploy/caddy"
 

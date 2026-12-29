@@ -6,7 +6,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"meshvpn.local/admin-api/internal/adapter/dbstore"
+	domainauth "meshvpn.local/admin-api/internal/domain/auth"
 	"meshvpn.local/admin-api/internal/domain/authz"
 	"meshvpn.local/admin-api/services"
 )
@@ -103,11 +106,11 @@ func TestNegativeSessionListBadParameters(t *testing.T) {
 }
 
 // TestNegativeSessionListBodyHasNoTokenMaterial lists sessions with the default
-// policy, checks the body never carries bearer tokens or hashes, and that the
-// revoked session drops out of the listing.
+// policy, checks the body never carries bearer tokens or hashes, enforces
+// cross-network isolation, and verifies that same-network admin listing filters
+// out foreign-network sessions and drops revoked sessions.
 func TestNegativeSessionListBodyHasNoTokenMaterial(t *testing.T) {
 	f := newNegFixture(t, negOptions{})
-	bID := f.sessionIDOf(t, f.tokenB)
 	bOp := strconv.FormatInt(f.operatorIDOf(t, f.tokenB), 10)
 
 	body := f.client.WithHeader("Authorization", f.tokenA).Get(sessionsListPath).AssertStatus(http.StatusOK).Body
@@ -132,18 +135,41 @@ func TestNegativeSessionListBodyHasNoTokenMaterial(t *testing.T) {
 		}
 	}
 
-	// Foreign listing with revoke-any shows the target operator's session.
-	foreign := decodeSessionList(t, f.client.WithHeader("Authorization", f.tokenA).Get(sessionsListPath+"?operatorId="+bOp).AssertStatus(http.StatusOK).Body)
-	if len(foreign) != 1 || foreign[0].ID != bID {
-		t.Fatalf("unexpected foreign listing: %+v", foreign)
+	// Cross-network IDOR check: operator A (netA only) must NOT list operator B (netB only).
+	f.run(t, negCase{name: "foreign network operator returns not_found", method: http.MethodGet, path: sessionsListPath + "?operatorId=" + bOp, auth: f.tokenA, want: 404, code: "not_found"})
+
+	// Grant operator B access to netA and create a session on netA as well;
+	// operator A must see ONLY operator B's netA session (never netB).
+	ctx := f.client.Context()
+	bOpID := f.operatorIDOf(t, f.tokenB)
+	if err := (dbstore.AuthStore{}).GrantNetworkAccess(ctx, bOpID, f.netA, authz.RoleOwner, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	bNetARes, err := services.From(ctx).Auth.Login(ctx, domainauth.LoginInput{
+		NetworkID:  f.netA,
+		Handle:     "neg-owner-b",
+		Credential: "fake-test-password-123",
+		RemoteIP:   "192.0.2.15",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bNetAToken := "Bearer " + bNetARes.Token
+	bNetASessID := f.sessionIDOf(t, bNetAToken)
+
+	shared := decodeSessionList(t, f.client.WithHeader("Authorization", f.tokenA).Get(sessionsListPath+"?operatorId="+bOp).AssertStatus(http.StatusOK).Body)
+	if len(shared) != 1 || shared[0].ID != bNetASessID || shared[0].NetworkID != f.netA {
+		t.Fatalf("unexpected shared-network listing (must exclude netB): %+v", shared)
 	}
 
-	// Once revoked, the session is no longer listed.
-	f.run(t, negCase{name: "admin revokes foreign session", method: http.MethodDelete, path: sessionRevokePath(bID), auth: f.tokenA, want: 204})
+	// Once revoked, the netA session is no longer listed (and netB stays hidden).
+	f.run(t, negCase{name: "admin revokes same-network foreign session", method: http.MethodDelete, path: sessionRevokePath(bNetASessID), auth: f.tokenA, want: 204})
 	after := decodeSessionList(t, f.client.WithHeader("Authorization", f.tokenA).Get(sessionsListPath+"?operatorId="+bOp).AssertStatus(http.StatusOK).Body)
 	if len(after) != 0 {
-		t.Fatalf("revoked session still listed: %+v", after)
+		t.Fatalf("revoked session still listed (or netB leaked): %+v", after)
 	}
+	// Operator B's netB session remains unaffected.
+	f.client.WithHeader("Authorization", f.tokenB).Get("/api/v1/auth/session").AssertStatus(http.StatusOK)
 }
 
 // TestNegativeSessionListRateLimit: the list bucket allows 60 requests per

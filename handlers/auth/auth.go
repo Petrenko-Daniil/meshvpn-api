@@ -63,10 +63,13 @@ func Login(r *web.Request) *web.Response {
 
 // Logout implements POST /api/v1/auth/logout.
 func Logout(r *web.Request) *web.Response {
-	if err := services.From(r).Auth.Logout(r, httpx.Principal(r), httpx.ClientIP(r)); err != nil {
+	if err := services.From(r).Auth.Logout(r, httpx.Principal(r), httpx.ClientIP(r), r.CookieValue(DeviceCookieName)); err != nil {
 		return httpx.Error(r, err)
 	}
-	return httpx.NoContent()
+	return httpx.NoContent().WithCookie(&http.Cookie{
+		Name: DeviceCookieName, Path: deviceCookiePath, MaxAge: -1, Expires: time.Unix(1, 0).UTC(),
+		HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode,
+	})
 }
 
 // Session implements GET /api/v1/auth/session.

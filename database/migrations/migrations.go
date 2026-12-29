@@ -28,4 +28,5 @@ var All = []db.Migration{
 	{Name: "0001_01_01_000017_add_server_poll_managed", Run: addServerPollManaged},
 	{Name: "0001_01_01_000018_add_seat_reservation_reconciliation_fields", Run: addSeatReservationReconciliationFields},
 	{Name: "0001_01_01_000019_create_idempotency_keys_table", Run: createIdempotencyKeysTable},
+	{Name: "0001_01_01_000020_create_operator_realtime_leases_table", Run: createOperatorRealtimeLeasesTable},
 }

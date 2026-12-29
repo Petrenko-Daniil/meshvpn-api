@@ -22,6 +22,7 @@ func (m *memStore) CreateDevice(_ context.Context, dev *auth.Device) error {
 }
 
 func (m *memStore) FindDeviceByTokenHash(_ context.Context, tokenHash string) (auth.Device, error) {
+	m.deviceLookupCalls++
 	dev, ok := m.devices[tokenHash]
 	if !ok {
 		return auth.Device{}, domain.ErrNotFound
@@ -188,7 +189,7 @@ func TestDeviceOfAnotherHandleOrInvalidDoesNotBypass(t *testing.T) {
 	other, _ := f.login("other", "correct-horse-battery", "")
 	_, _ = f.login("owner", "wrong-password-xx", "") // uses owner's single slot
 	var rl *domain.RateLimitedError
-	if _, err := f.login("owner", "correct-horse-battery", other.DeviceToken); !errors.As(err, &rl) {
+	if _, err := f.login("owner", "correct-horse-battery", other.DeviceToken); !errors.Is(err, domain.ErrInvalidCredentials) {
 		t.Fatalf("foreign device bypassed the bucket: %v", err)
 	}
 	if _, err := f.login("owner", "correct-horse-battery", "not-a-real-device"); !errors.As(err, &rl) {
@@ -267,8 +268,7 @@ func TestDisabledOperatorDeviceDoesNotBypass(t *testing.T) {
 	f.store.operators[op.ID] = op
 
 	_, _ = f.login("owner", "wrong-password-xx", "")
-	var rl *domain.RateLimitedError
-	if _, err := f.login("owner", "correct-horse-battery", first.DeviceToken); !errors.As(err, &rl) {
+	if _, err := f.login("owner", "correct-horse-battery", first.DeviceToken); !errors.Is(err, domain.ErrInvalidCredentials) {
 		t.Fatalf("disabled operator's device bypassed the bucket: %v", err)
 	}
 }
@@ -348,5 +348,95 @@ func TestDisableOperatorSessionsStayRevokedAfterReEnable(t *testing.T) {
 	f.store.operators[op.ID] = op
 	if _, err := f.svc.AuthenticateToken(context.Background(), owner.Token); !errors.Is(err, domain.ErrUnauthorized) {
 		t.Fatalf("re-enabled operator revived an old session: %v", err)
+	}
+}
+
+func TestLoginBlockedOrIPLimitedSkipsDeviceDBLookup(t *testing.T) {
+	f := newDeviceFixture(t)
+	first, err := f.login("owner", "correct-horse-battery", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.limiter.blockedIPs["203.0.113.9"] = true
+	f.limiter.maxIP = 2
+
+	f.store.deviceLookupCalls = 0
+	f.store.operatorLookupCalls = 0
+
+	// Blocked IP sending either an arbitrary or valid device cookie must fail before any DB lookup.
+	var rl *domain.RateLimitedError
+	for _, tok := range []string{"arbitrary-random-cookie-value", first.DeviceToken} {
+		if _, err := f.svc.Login(context.Background(), auth.LoginInput{
+			NetworkID: "net-eu-01", Handle: "owner", Credential: "correct-horse-battery",
+			RemoteIP: "203.0.113.9", DeviceToken: tok,
+		}); !errors.As(err, &rl) {
+			t.Fatalf("blocked IP: got %v, want RateLimitedError", err)
+		}
+	}
+	if f.store.deviceLookupCalls != 0 || f.store.operatorLookupCalls != 0 {
+		t.Fatalf("blocked IP performed DB lookups: device=%d operator=%d", f.store.deviceLookupCalls, f.store.operatorLookupCalls)
+	}
+
+	// Exhaust per-IP limit (2) from 198.51.100.20, then send arbitrary forged cookie:
+	// must fail with RateLimitedError and ZERO DB lookups.
+	for range 2 {
+		_, _ = f.svc.Login(context.Background(), auth.LoginInput{
+			NetworkID: "net-eu-01", Handle: "other", Credential: "wrong-password-xx",
+			RemoteIP: "198.51.100.20",
+		})
+	}
+	f.store.deviceLookupCalls = 0
+	f.store.operatorLookupCalls = 0
+	if _, err := f.svc.Login(context.Background(), auth.LoginInput{
+		NetworkID: "net-eu-01", Handle: "owner", Credential: "correct-horse-battery",
+		RemoteIP: "198.51.100.20", DeviceToken: "arbitrary-random-cookie-value",
+	}); !errors.As(err, &rl) {
+		t.Fatalf("IP-limited caller with forged cookie: got %v, want RateLimitedError", err)
+	}
+	if f.store.deviceLookupCalls != 0 || f.store.operatorLookupCalls != 0 {
+		t.Fatalf("IP-limited caller with forged cookie performed DB lookups: device=%d operator=%d", f.store.deviceLookupCalls, f.store.operatorLookupCalls)
+	}
+
+	// From the EXACT SAME exhausted IP (shared NAT), the owner's valid device
+	// cookie still succeeds and is never locked out by strangers' failures.
+	if _, err := f.svc.Login(context.Background(), auth.LoginInput{
+		NetworkID: "net-eu-01", Handle: "owner", Credential: "correct-horse-battery",
+		RemoteIP: "198.51.100.20", DeviceToken: first.DeviceToken,
+	}); err != nil {
+		t.Fatalf("valid device cookie locked out by strangers' IP exhaustion: %v", err)
+	}
+}
+
+func TestLiveDeviceDoesNotRevealOwnerThroughExhaustedAccounts(t *testing.T) {
+	f := newDeviceFixture(t)
+	owner, err := f.login("owner", "correct-horse-battery", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, handle := range []string{"owner", "other"} {
+		_, _ = f.login(handle, "bad", "")
+		if _, err := f.login(handle, "bad", owner.DeviceToken); !errors.Is(err, domain.ErrInvalidCredentials) {
+			t.Fatalf("%s: expected uniform rejection, got %v", handle, err)
+		}
+	}
+	if _, err := f.login("owner", "correct-horse-battery", owner.DeviceToken); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPasswordChangeRechecksLockedHash(t *testing.T) {
+	f := newDeviceFixture(t)
+	op, err := f.store.FindOperatorByHandle(t.Context(), "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := &fakeTx{before: func() {
+		op.PasswordHash = "hashed:other-change"
+		f.store.operators[op.ID] = op
+	}}
+	svc := auth.NewService(tx, f.store, &fakeHasher{}, f.limiter, authz.NewDefaultPolicy(), f.clk, time.Hour)
+	err = svc.ChangePassword(t.Context(), auth.ChangePasswordInput{OperatorID: op.ID, Current: "correct-horse-battery", New: "another-fake-password"})
+	if !errors.Is(err, domain.ErrInvalidCredentials) || f.store.operators[op.ID].PasswordHash != op.PasswordHash || len(f.store.audits) != 0 {
+		t.Fatalf("stale password change committed: %v", err)
 	}
 }

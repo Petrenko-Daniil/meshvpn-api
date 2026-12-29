@@ -288,6 +288,14 @@ func TestAuthzReviewBroadcastingAuthChannelAuthorizationAndRateLimit(t *testing.
 			AssertStatus(http.StatusForbidden)
 	}
 
+	// The framework accepts up to 200 bytes, but storage is limited to 64.
+	spent++
+	client.WithHeader("Authorization", tokA).PostJSON("/api/v1/broadcasting/auth", map[string]string{
+		"socket_id":    strings.Repeat("1", 63) + ".1",
+		"channel_name": "private-networks." + netA,
+	}).AssertStatus(http.StatusBadRequest)
+	client.AssertDatabaseCount("operator_realtime_leases", 0)
+
 	// Own network private channel succeeds (both form and JSON) and returns a signed grant.
 	spent++
 	okRes := client.WithHeader("Authorization", tokA).
@@ -360,4 +368,135 @@ func TestAuthzReviewMutationRouteRateLimits(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestAuthzReviewUnauthenticatedBearerFloodRateLimited verifies that forged
+// Bearer tokens on protected routes hit a per-IP failed-authentication limit
+// and revoked tokens hit a per-token limit without EVER locking out a valid
+// Bearer credential from the same source IP.
+func TestAuthzReviewUnauthenticatedBearerFloodRateLimited(t *testing.T) {
+	f := newNegFixture(t, negOptions{})
+	for i := range 30 {
+		f.client.NewBrowser().
+			WithIP("198.51.100.88").
+			WithHeader("Authorization", fmt.Sprintf("Bearer forged-%d", i)).
+			Get("/api/v1/networks").
+			AssertStatus(http.StatusUnauthorized)
+	}
+	over := f.client.NewBrowser().
+		WithIP("198.51.100.88").
+		WithHeader("Authorization", "Bearer forged-31").
+		Get("/api/v1/networks")
+	over.AssertStatus(http.StatusTooManyRequests)
+	if over.Header.Get("Retry-After") == "" {
+		t.Fatal("expected Retry-After on 429 failed-auth response")
+	}
+
+	// Valid credential from the EXACT SAME flooded IP must never be locked out.
+	f.client.NewBrowser().
+		WithIP("198.51.100.88").
+		WithHeader("Authorization", f.tokenA).
+		Get("/api/v1/networks").
+		AssertStatus(http.StatusOK)
+	f.client.NewBrowser().
+		WithIP("198.51.100.88").
+		WithHeader("Authorization", f.tokenA).
+		Get("/api/v1/auth/session").
+		AssertStatus(http.StatusOK)
+
+	// A revoked (formerly valid, server-signed) token is throttled per token
+	// hash without locking out another valid token from the same IP.
+	ctx := f.client.Context()
+	revokedRes, err := services.From(ctx).Auth.Login(ctx, auth.LoginInput{
+		NetworkID: f.netA, Handle: "neg-owner-a", Credential: "fake-test-password-123", RemoteIP: "198.51.100.88",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.client.NewBrowser().
+		WithIP("198.51.100.88").
+		WithHeader("Authorization", "Bearer "+revokedRes.Token).
+		Post("/api/v1/auth/logout", nil).
+		AssertStatus(http.StatusNoContent)
+	for range 5 {
+		f.client.NewBrowser().
+			WithIP("198.51.100.88").
+			WithHeader("Authorization", "Bearer "+revokedRes.Token).
+			Get("/api/v1/networks").
+			AssertStatus(http.StatusUnauthorized)
+	}
+	f.client.NewBrowser().
+		WithIP("198.51.100.88").
+		WithHeader("Authorization", "Bearer "+revokedRes.Token).
+		Get("/api/v1/networks").
+		AssertStatus(http.StatusTooManyRequests)
+	f.client.NewBrowser().
+		WithIP("198.51.100.88").
+		WithHeader("Authorization", f.tokenA).
+		Get("/api/v1/networks").
+		AssertStatus(http.StatusOK)
+
+	// Another source IP is not affected by the forged-token flood.
+	f.client.NewBrowser().
+		WithIP("198.51.100.89").
+		WithHeader("Authorization", "Bearer forged-other").
+		Get("/api/v1/networks").
+		AssertStatus(http.StatusUnauthorized)
+}
+
+// TestAuthzReviewReadLogoutAndHealthRateLimits verifies that authenticated read
+// routes, POST /auth/logout, and GET /up all enforce rate limits.
+func TestAuthzReviewReadLogoutAndHealthRateLimits(t *testing.T) {
+	f := newNegFixture(t, negOptions{})
+
+	// The 120/min token bucket replenishes every 500 ms, even during a slow race build.
+	f.client.Freeze()
+	readBuckets := []struct {
+		name string
+		path string
+	}{
+		{"fleet:read", "/api/v1/networks/" + f.netA + "/fleet/summary"},
+		{"users:read", "/api/v1/networks/" + f.netA + "/users"},
+		{"seats:read", "/api/v1/networks/" + f.netA + "/resources"},
+		{"auth:session:read", "/api/v1/auth/session"},
+	}
+	for _, b := range readBuckets {
+		t.Run(b.name, func(t *testing.T) {
+			for range 120 {
+				f.run(t, negCase{name: "within read limit", method: http.MethodGet, path: b.path, auth: f.tokenA, want: 200})
+			}
+			f.run(t, negCase{name: "over read limit", method: http.MethodGet, path: b.path, auth: f.tokenA, want: 429, code: "rate_limited"})
+		})
+	}
+
+	t.Run("auth:logout", func(t *testing.T) {
+		ctx := f.client.Context()
+		authSvc := services.From(ctx).Auth
+		for i := range 30 {
+			res, err := authSvc.Login(ctx, auth.LoginInput{
+				NetworkID: f.netA, Handle: "neg-owner-a", Credential: "fake-test-password-123", RemoteIP: fmt.Sprintf("192.0.2.%d", 10+i),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.run(t, negCase{name: "within logout limit", method: http.MethodPost, path: "/api/v1/auth/logout", auth: "Bearer " + res.Token, want: 204})
+		}
+		res, err := authSvc.Login(ctx, auth.LoginInput{
+			NetworkID: f.netA, Handle: "neg-owner-a", Credential: "fake-test-password-123", RemoteIP: "192.0.2.99",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.run(t, negCase{name: "over logout limit", method: http.MethodPost, path: "/api/v1/auth/logout", auth: "Bearer " + res.Token, want: 429, code: "rate_limited"})
+	})
+
+	t.Run("health:read", func(t *testing.T) {
+		for range 120 {
+			f.client.NewBrowser().WithIP("198.51.100.77").Get("/up").AssertStatus(http.StatusOK)
+		}
+		f.client.NewBrowser().WithIP("198.51.100.77").Get("/up").AssertStatus(http.StatusTooManyRequests)
+		f.client.Travel(500 * time.Millisecond)
+		f.client.NewBrowser().WithIP("198.51.100.77").Get("/up").AssertStatus(http.StatusOK)
+		f.client.NewBrowser().WithIP("198.51.100.77").Get("/up").AssertStatus(http.StatusTooManyRequests)
+	})
 }

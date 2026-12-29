@@ -54,32 +54,58 @@ func (h *fakeHasher) NeedsRehash(_ context.Context, _ string) bool {
 }
 
 type fakeLimiter struct {
-	accountCounts map[string]int
-	ipCounts      map[string]int
-	maxAccount    int
-	maxIP         int
-	deviceCounts  map[string]int
-	maxDevice     int
+	accountCounts     map[string]int
+	ipCounts          map[string]int
+	blockedIPs        map[string]bool
+	maxAccount        int
+	maxIP             int
+	deviceCounts      map[string]int
+	deviceTokenCounts map[string]int
+	maxDevice         int
 }
 
 func newFakeLimiter(maxAccount, maxIP int) *fakeLimiter {
 	return &fakeLimiter{
-		accountCounts: map[string]int{},
-		ipCounts:      map[string]int{},
-		maxAccount:    maxAccount,
-		maxIP:         maxIP,
-		deviceCounts:  map[string]int{},
-		maxDevice:     3,
+		accountCounts:     map[string]int{},
+		ipCounts:          map[string]int{},
+		blockedIPs:        map[string]bool{},
+		maxAccount:        maxAccount,
+		maxIP:             maxIP,
+		deviceCounts:      map[string]int{},
+		deviceTokenCounts: map[string]int{},
+		maxDevice:         3,
 	}
 }
 
-// AllowDeviceLogin models the strict bucket of a handle presenting a valid
-// device: it never touches the shared account counters.
-func (l *fakeLimiter) AllowDeviceLogin(_ context.Context, accountKey, ipKey string) error {
+func (l *fakeLimiter) CheckBlocked(ipKey string) error {
+	if l.blockedIPs[ipKey] {
+		return &domain.RateLimitedError{}
+	}
+	return nil
+}
+
+func (l *fakeLimiter) AllowDeviceToken(_ context.Context, tokenHash string) error {
+	l.deviceTokenCounts[tokenHash]++
+	if l.deviceTokenCounts[tokenHash] > l.maxDevice {
+		return &domain.RateLimitedError{RetryAfter: 30 * time.Second}
+	}
+	return nil
+}
+
+func (l *fakeLimiter) AllowLogin(ctx context.Context, accountKey, ipKey string) error {
+	if err := l.CheckBlocked(ipKey); err != nil {
+		return err
+	}
 	l.ipCounts[ipKey]++
 	if l.ipCounts[ipKey] > l.maxIP {
 		return &domain.RateLimitedError{RetryAfter: 30 * time.Second}
 	}
+	return l.AllowAccountLogin(ctx, accountKey, ipKey)
+}
+
+// AllowDeviceBucket models the strict bucket of a handle presenting a valid
+// device: it never touches the shared IP or account counters.
+func (l *fakeLimiter) AllowDeviceBucket(_ context.Context, accountKey string) error {
 	l.deviceCounts[accountKey]++
 	if l.deviceCounts[accountKey] > l.maxDevice {
 		return &domain.RateLimitedError{RetryAfter: 30 * time.Second}
@@ -87,13 +113,9 @@ func (l *fakeLimiter) AllowDeviceLogin(_ context.Context, accountKey, ipKey stri
 	return nil
 }
 
-func (l *fakeLimiter) AllowLogin(_ context.Context, accountKey, ipKey string) error {
+func (l *fakeLimiter) AllowAccountLogin(_ context.Context, accountKey, _ string) error {
 	l.accountCounts[accountKey]++
 	if l.accountCounts[accountKey] > l.maxAccount {
-		return &domain.RateLimitedError{RetryAfter: 30 * time.Second}
-	}
-	l.ipCounts[ipKey]++
-	if l.ipCounts[ipKey] > l.maxIP {
 		return &domain.RateLimitedError{RetryAfter: 30 * time.Second}
 	}
 	return nil
@@ -105,30 +127,37 @@ func (l *fakeLimiter) ClearAccount(_ context.Context, accountKey string) error {
 }
 
 type memStore struct {
-	nextOpID   int64
-	nextSessID int64
-	operators  map[int64]auth.Operator
-	networks   map[string]fleet.Network
-	grants     map[int64]map[string]authz.Role
-	sessions   map[string]auth.Session
-	devices    map[string]auth.Device
-	audits     []audit.Entry
+	nextOpID            int64
+	nextSessID          int64
+	nextLeaseID         int64
+	operators           map[int64]auth.Operator
+	networks            map[string]fleet.Network
+	grants              map[int64]map[string]authz.Role
+	sessions            map[string]auth.Session
+	devices             map[string]auth.Device
+	leases              map[int64]auth.RealtimeLease
+	audits              []audit.Entry
+	deviceLookupCalls   int
+	operatorLookupCalls int
 }
 
 func newMemStore() *memStore {
 	return &memStore{
-		nextOpID:   1,
-		nextSessID: 1,
-		operators:  map[int64]auth.Operator{},
+		nextOpID:    1,
+		nextSessID:  1,
+		nextLeaseID: 1,
+		operators:   map[int64]auth.Operator{},
 		networks: map[string]fleet.Network{
 			"net-eu-01": {ID: "net-eu-01", Name: "EU Primary", AuthorityNode: "se-auth", Region: "EU"},
 		},
 		grants:   map[int64]map[string]authz.Role{},
 		sessions: map[string]auth.Session{},
+		leases:   map[int64]auth.RealtimeLease{},
 	}
 }
 
 func (m *memStore) FindOperatorByHandle(_ context.Context, handle string) (auth.Operator, error) {
+	m.operatorLookupCalls++
 	for _, op := range m.operators {
 		if op.Handle == handle {
 			return op, nil
@@ -232,6 +261,93 @@ func (m *memStore) AppendAudit(_ context.Context, entry audit.Entry) error {
 	return nil
 }
 
+func (m *memStore) FindRealtimeLease(_ context.Context, sessionID int64, networkID, socketID string) (auth.RealtimeLease, error) {
+	for _, l := range m.leases {
+		if l.SessionID == sessionID && l.NetworkID == networkID && l.SocketID == socketID {
+			return l, nil
+		}
+	}
+	return auth.RealtimeLease{}, domain.ErrNotFound
+}
+
+func (m *memStore) CreateRealtimeLease(_ context.Context, lease *auth.RealtimeLease) error {
+	if m.leases == nil {
+		m.leases = map[int64]auth.RealtimeLease{}
+	}
+	lease.ID = m.nextLeaseID
+	m.nextLeaseID++
+	m.leases[lease.ID] = *lease
+	return nil
+}
+
+func (m *memStore) RevokeRealtimeLeasesForSession(_ context.Context, sessionID int64, revokedAt, retainUntil time.Time) ([]string, error) {
+	var out []string
+	for id, l := range m.leases {
+		if l.SessionID == sessionID {
+			out = append(out, l.MemberID)
+			if l.RevokedAt == nil {
+				r := revokedAt.UTC()
+				u := retainUntil.UTC()
+				l.RevokedAt = &r
+				l.RetainUntil = &u
+				m.leases[id] = l
+			}
+		}
+	}
+	return out, nil
+}
+
+func (m *memStore) RevokeRealtimeLeasesForOperator(_ context.Context, operatorID int64, revokedAt, retainUntil time.Time) ([]string, error) {
+	var out []string
+	for id, l := range m.leases {
+		if l.OperatorID == operatorID {
+			out = append(out, l.MemberID)
+			if l.RevokedAt == nil {
+				r := revokedAt.UTC()
+				u := retainUntil.UTC()
+				l.RevokedAt = &r
+				l.RetainUntil = &u
+				m.leases[id] = l
+			}
+		}
+	}
+	return out, nil
+}
+
+func (m *memStore) ListRealtimeLeases(_ context.Context, afterID int64, limit int) ([]auth.RealtimeLease, error) {
+	out := make([]auth.RealtimeLease, 0, len(m.leases))
+	for _, l := range m.leases {
+		if l.ID > afterID {
+			out = append(out, l)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *memStore) MarkRealtimeLeaseRevoked(_ context.Context, leaseID int64, revokedAt, retainUntil time.Time) error {
+	l, ok := m.leases[leaseID]
+	if !ok {
+		return nil
+	}
+	if l.RevokedAt == nil {
+		r := revokedAt.UTC()
+		u := retainUntil.UTC()
+		l.RevokedAt = &r
+		l.RetainUntil = &u
+		m.leases[leaseID] = l
+	}
+	return nil
+}
+
+func (m *memStore) DeleteRealtimeLease(_ context.Context, leaseID int64) error {
+	delete(m.leases, leaseID)
+	return nil
+}
+
 func TestUnknownUserStillRunsHasherAndWritesAudit(t *testing.T) {
 	store := newMemStore()
 	tx := &fakeTx{}
@@ -301,7 +417,7 @@ func TestLoginTokenHashedOnlyExpiryAndRevocation(t *testing.T) {
 	}
 
 	// Logout revokes the token immediately.
-	if err := svc.Logout(context.Background(), principal, "192.0.2.10"); err != nil {
+	if err := svc.Logout(context.Background(), principal, "192.0.2.10", ""); err != nil {
 		t.Fatalf("logout failed: %v", err)
 	}
 	if _, err := svc.AuthenticateToken(context.Background(), res.Token); !errors.Is(err, domain.ErrUnauthorized) {
@@ -408,6 +524,28 @@ func (m *memStore) ListActiveOperatorSessions(_ context.Context, operatorID int6
 	return out, nil
 }
 
+func (m *memStore) ListActiveOperatorSessionsForNetworks(_ context.Context, operatorID int64, networkIDs []string, now time.Time, limit int) ([]auth.Session, error) {
+	allowed := make(map[string]struct{}, len(networkIDs))
+	for _, id := range networkIDs {
+		allowed[id] = struct{}{}
+	}
+	var out []auth.Session
+	for _, sess := range m.sessions {
+		if sess.OperatorID != operatorID || sess.RevokedAt != nil || !sess.ExpiresAt.After(now) {
+			continue
+		}
+		if _, ok := allowed[sess.NetworkID]; !ok {
+			continue
+		}
+		out = append(out, sess)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
 // A flood of rate-limited login attempts must not grow audit_logs: each
 // rejected request is answered with 429 and writes no audit row.
 func TestRateLimitedLoginWritesNoAuditRow(t *testing.T) {
@@ -439,6 +577,41 @@ func (m *memStore) DisableOperator(_ context.Context, operatorID int64, disabled
 	if op.DisabledAt == nil {
 		op.DisabledAt = &disabledAt
 		m.operators[operatorID] = op
+	}
+	return nil
+}
+
+func TestTokenPrecheckRequiresCanonicalTagsAndHonorsRotation(t *testing.T) {
+	f := newDeviceFixture(t)
+	old, next := auth.DeriveTokenMACKey("test-old"), auth.DeriveTokenMACKey("test-next")
+	f.svc.SetTokenMACKeys(old)
+	login, err := f.login("owner", "correct-horse-battery", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.svc.SetTokenMACKeys(next, old)
+	if !f.svc.VerifySessionTokenSignature(login.Token) || !f.svc.VerifyDeviceTokenSignature(login.DeviceToken) ||
+		f.svc.VerifySessionTokenSignature(login.DeviceToken) || f.svc.VerifyDeviceTokenSignature(login.Token) {
+		t.Fatal("incorrect token scope or rotation")
+	}
+	for _, raw := range []string{login.Token, login.DeviceToken} {
+		const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+		last := strings.IndexByte(alphabet, raw[len(raw)-1])
+		alias := raw[:len(raw)-1] + alphabet[last+1:last+2]
+		if f.svc.VerifySessionTokenSignature(alias) || f.svc.VerifyDeviceTokenSignature(alias) {
+			t.Fatal("precheck accepted non-canonical tag")
+		}
+	}
+	f.svc.SetTokenMACKeys(next)
+	if f.svc.VerifySessionTokenSignature(login.Token) || f.svc.VerifyDeviceTokenSignature(login.DeviceToken) {
+		t.Fatal("retired key still accepted")
+	}
+}
+
+func (m *memStore) RevokeDevice(_ context.Context, operatorID int64, hash string, now time.Time) error {
+	if dev, ok := m.devices[hash]; ok && dev.OperatorID == operatorID && dev.RevokedAt == nil {
+		dev.RevokedAt = &now
+		m.devices[hash] = dev
 	}
 	return nil
 }

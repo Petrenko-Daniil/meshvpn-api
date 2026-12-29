@@ -417,6 +417,7 @@ func TestMigrationsFromScratchAndRerun(t *testing.T) {
 		"entity_mutation_reservations",
 		"oplog_projection_watermarks",
 		"oplog_projection_watermark_ops",
+		"operator_realtime_leases",
 	} {
 		has, err := schema.HasTable(dbCtx, tbl)
 		if err != nil || !has {

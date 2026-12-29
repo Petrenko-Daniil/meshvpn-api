@@ -11,6 +11,7 @@ import (
 	"meshvpn.local/admin-api/internal/domain"
 	"meshvpn.local/admin-api/internal/domain/auth"
 	"meshvpn.local/admin-api/internal/domain/authz"
+	"meshvpn.local/admin-api/internal/domain/fleet"
 )
 
 type sessionListFixture struct {
@@ -218,11 +219,71 @@ func TestListSessionsRejectsMissingPermissionAndBadInput(t *testing.T) {
 		}
 	})
 
-	t.Run("unknown operator with revoke-any is an empty list", func(t *testing.T) {
+	t.Run("unknown operator with revoke-any answers not found", func(t *testing.T) {
 		f := newSessionListFixture(t, nil)
-		items, err := f.svc.ListOperatorSessions(ctx, f.principal(t, f.tokA1), 987654, auth.DefaultSessionListLimit)
-		if err != nil || len(items) != 0 {
-			t.Fatalf("want empty list, got %+v err %v", items, err)
+		_, err := f.svc.ListOperatorSessions(ctx, f.principal(t, f.tokA1), 987654, auth.DefaultSessionListLimit)
+		if !errors.Is(err, domain.ErrNotFound) {
+			t.Fatalf("want ErrNotFound, got %v", err)
 		}
 	})
+}
+
+func TestListForeignSessionsEnforcesNetworkIsolation(t *testing.T) {
+	ctx := context.Background()
+	f := newSessionListFixture(t, nil)
+	f.store.networks["net-us-02"] = fleet.Network{ID: "net-us-02", Name: "US Secondary", AuthorityNode: "us-auth", Region: "US"}
+
+	// Foreign-only operator on net-us-02: opA (net-eu-01 only) must receive ErrNotFound.
+	foreignOp, err := f.svc.CreateOperator(ctx, auth.CreateOperatorInput{
+		Handle: "op-foreign", Role: authz.RoleOwner, Password: "correct-horse-battery", GrantNetworkID: "net-us-02",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Login(ctx, auth.LoginInput{
+		NetworkID: "net-us-02", Handle: "op-foreign", Credential: "correct-horse-battery", RemoteIP: "192.0.2.11",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.ListOperatorSessions(ctx, f.principal(t, f.tokA1), foreignOp.ID, auth.DefaultSessionListLimit); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("cross-network listing: got %v, want ErrNotFound", err)
+	}
+
+	// Operator granted both net-eu-01 and net-us-02: opA sees ONLY the net-eu-01 session.
+	if err := f.store.GrantNetworkAccess(ctx, f.opB, "net-us-02", authz.RoleOwner, f.clk.now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Login(ctx, auth.LoginInput{
+		NetworkID: "net-us-02", Handle: "op-b", Credential: "correct-horse-battery", RemoteIP: "192.0.2.12",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	items, err := f.svc.ListOperatorSessions(ctx, f.principal(t, f.tokA1), f.opB, auth.DefaultSessionListLimit)
+	if err != nil {
+		t.Fatalf("shared-network listing: %v", err)
+	}
+	if len(items) != 1 || items[0].NetworkID != "net-eu-01" {
+		t.Fatalf("expected only net-eu-01 session, got %+v", items)
+	}
+
+	// If opB's grant on net-eu-01 is deleted without revoking its session,
+	// opA still sees that dangling net-eu-01 session (matching DELETE /sessions/{id})
+	// while still never seeing opB's net-us-02 session.
+	delete(f.store.grants[f.opB], "net-eu-01")
+	itemsAfterGrantRemoval, err := f.svc.ListOperatorSessions(ctx, f.principal(t, f.tokA1), f.opB, auth.DefaultSessionListLimit)
+	if err != nil {
+		t.Fatalf("listing after target grant removal: %v", err)
+	}
+	if len(itemsAfterGrantRemoval) != 1 || itemsAfterGrantRemoval[0].NetworkID != "net-eu-01" {
+		t.Fatalf("expected dangling net-eu-01 session after grant removal, got %+v", itemsAfterGrantRemoval)
+	}
+
+	// Once that dangling session is revoked, opB has neither grants nor active
+	// sessions on net-eu-01, so opA receives ErrNotFound again.
+	if err := f.svc.RevokeOperatorSession(ctx, f.principal(t, f.tokA1), itemsAfterGrantRemoval[0].ID, "192.0.2.10"); err != nil {
+		t.Fatalf("revoke dangling session: %v", err)
+	}
+	if _, err := f.svc.ListOperatorSessions(ctx, f.principal(t, f.tokA1), f.opB, auth.DefaultSessionListLimit); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("listing after dangling session revoked: got %v, want ErrNotFound", err)
+	}
 }

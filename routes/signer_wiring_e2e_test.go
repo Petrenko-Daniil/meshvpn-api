@@ -11,11 +11,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"go.laravel.com/console"
+	"go.laravel.com/crypt"
 	"go.laravel.com/db"
 	"go.laravel.com/laraveltest"
 
@@ -317,10 +320,12 @@ func TestSeatsRuntimeWiringEndToEnd(t *testing.T) {
 	// Shared DB migrated directly so we can test full restarts with fresh
 	// services.New instances (laraveltest.RefreshDatabase rewrites sqlite: to :memory:).
 	dbURL, drivers := testenv.NewIsolatedDB(t, "signer_wired")
+	appKey := crypt.GenerateKey(crypt.AES256CBC)
 	bootExisting := func(masterKey string) *laraveltest.Client {
 		opts := bootstrap.Options() // REAL services.New wiring, NO override!
 		extra := map[string]string{
 			"DATABASE_URL": dbURL,
+			"APP_KEY":      appKey,
 		}
 		if masterKey != "" {
 			extra[signerresolver.EnvMasterKey] = masterKey
@@ -575,5 +580,44 @@ func TestSeatsRuntimeWiringEndToEnd(t *testing.T) {
 		"--network", netIDHex, "--role", "service", "--peers", peersJSON, "--key-stdin", "--rotate",
 		"--last-seq", "2", "--prev-op-hash", storedAfter.PrevOpHash); err != nil {
 		t.Fatalf("rotate with current cursor: %v", err)
+	}
+
+	// --peers-file avoids exposing secret authority base paths in argv/sudo logs.
+	tmpDir := t.TempDir()
+	openPeersPath := filepath.Join(tmpDir, "open-peers.json")
+	if err := os.WriteFile(openPeersPath, []byte(peersJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(openPeersPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runImportSigner(t, restarted, svcSeedHex,
+		"--network", netIDHex, "--role", "service", "--peers-file", openPeersPath, "--key-stdin", "--rotate",
+		"--last-seq", "2", "--prev-op-hash", storedAfter.PrevOpHash); err == nil || !strings.Contains(err.Error(), "0600") {
+		t.Fatalf("world-readable --peers-file: got %v, want 0600 permission error", err)
+	}
+	// Mutually exclusive --peers and --peers-file rejected.
+	if err := runImportSigner(t, restarted, svcSeedHex,
+		"--network", netIDHex, "--role", "service", "--peers", peersJSON, "--peers-file", openPeersPath, "--key-stdin", "--rotate",
+		"--last-seq", "2", "--prev-op-hash", storedAfter.PrevOpHash); err == nil {
+		t.Fatal("expected error when both --peers and --peers-file are supplied")
+	}
+	// Missing both --peers and --peers-file rejected.
+	if err := runImportSigner(t, restarted, svcSeedHex,
+		"--network", netIDHex, "--role", "service", "--key-stdin"); err == nil {
+		t.Fatal("expected error when neither --peers nor --peers-file is supplied")
+	}
+	// Mode-0600 --peers-file succeeds cleanly.
+	securePeersPath := filepath.Join(tmpDir, "peers.json")
+	if err := os.WriteFile(securePeersPath, []byte(peersJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(securePeersPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runImportSigner(t, restarted, svcSeedHex,
+		"--network", netIDHex, "--role", "service", "--peers-file", securePeersPath, "--key-stdin", "--rotate",
+		"--last-seq", "2", "--prev-op-hash", storedAfter.PrevOpHash); err != nil {
+		t.Fatalf("import via mode-0600 --peers-file: %v", err)
 	}
 }

@@ -47,6 +47,8 @@ admin.example.invalid {
 		@meshvpn_reverb path /replace-with-prefix/app/*
 		handle @meshvpn_reverb {
 			reverse_proxy 127.0.0.1:18280 {
+				# A socket must expire before revoked grants leave the 24h retry window.
+				stream_timeout 1h
 				header_up X-Forwarded-For {remote_host}
 				header_up X-Forwarded-Proto {scheme}
 			}
@@ -54,7 +56,14 @@ admin.example.invalid {
 
 		# Admin UI SPA static assets from the release `ui/` directory (built with
 		# VITE_BASE_PATH=/replace-with-prefix/).
+		# Update wss://admin.example.invalid in connect-src to match the site host.
 		handle {
+			header {
+				Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' wss://admin.example.invalid; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+				X-Frame-Options "DENY"
+				X-Content-Type-Options "nosniff"
+				Referrer-Policy "no-referrer"
+			}
 			uri strip_prefix /replace-with-prefix
 			root * /opt/meshvpn-admin-api/current/ui
 			try_files {path} /index.html

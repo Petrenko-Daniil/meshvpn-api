@@ -2,10 +2,12 @@
 package auth
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"strings"
 	"time"
 
 	"meshvpn.local/admin-api/internal/domain/authz"
@@ -47,6 +49,21 @@ type Device struct {
 	LastUsedAt *time.Time
 	CreatedIP  *string
 	CreatedAt  time.Time
+}
+
+// RealtimeLease is a persisted Reverb private-channel subscription lease
+// bound to one (session_id, network_id, socket_id) triple.
+type RealtimeLease struct {
+	ID           int64
+	SessionID    int64
+	OperatorID   int64
+	NetworkID    string
+	SocketID     string
+	MemberID     string
+	AuthorizedAt time.Time
+	ExpiresAt    time.Time
+	RevokedAt    *time.Time
+	RetainUntil  *time.Time
 }
 
 // ChangePasswordInput carries the parameters of Service.ChangePassword.
@@ -137,4 +154,57 @@ func GenerateOpaqueToken() (string, error) {
 		return "", err
 	}
 	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+const (
+	tokenPurposeSession = "session"
+	tokenPurposeDevice  = "device"
+	tokenMACTagBytes    = 16
+	tokenMACTagChars    = 22 // base64.RawURLEncoding.EncodedLen(16)
+)
+
+// DeriveTokenMACKey derives a 32-byte domain-separated HMAC key from secret
+// (such as APP_KEY). Returns nil when secret is empty.
+func DeriveTokenMACKey(secret string) []byte {
+	if secret == "" {
+		return nil
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte("meshvpn-admin-api:token-mac-v1"))
+	return mac.Sum(nil)
+}
+
+func signToken(key []byte, purpose, payload string) string {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(purpose))
+	mac.Write([]byte{':'})
+	mac.Write([]byte(payload))
+	tag := mac.Sum(nil)[:tokenMACTagBytes]
+	return payload + "." + base64.RawURLEncoding.EncodeToString(tag)
+}
+
+func verifyToken(keys [][]byte, purpose, raw string) bool {
+	payload, sig, ok := strings.Cut(raw, ".")
+	if !ok || len(payload) != base64.RawURLEncoding.EncodedLen(32) || len(sig) != tokenMACTagChars {
+		return false
+	}
+	// The database and rate limits key on the exact token text. Reject
+	// alternate base64 spellings of the same tag before any store lookup.
+	gotTag, err := base64.RawURLEncoding.Strict().DecodeString(sig)
+	if err != nil || len(gotTag) != tokenMACTagBytes {
+		return false
+	}
+	for _, key := range keys {
+		if len(key) == 0 {
+			continue
+		}
+		mac := hmac.New(sha256.New, key)
+		mac.Write([]byte(purpose))
+		mac.Write([]byte{':'})
+		mac.Write([]byte(payload))
+		if hmac.Equal(gotTag, mac.Sum(nil)[:tokenMACTagBytes]) {
+			return true
+		}
+	}
+	return false
 }
