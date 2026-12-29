@@ -314,10 +314,12 @@ func (m *memStore) RevokeRealtimeLeasesForOperator(_ context.Context, operatorID
 	return out, nil
 }
 
-func (m *memStore) ListRealtimeLeases(_ context.Context, limit int) ([]auth.RealtimeLease, error) {
+func (m *memStore) ListRealtimeLeases(_ context.Context, afterID int64, limit int) ([]auth.RealtimeLease, error) {
 	out := make([]auth.RealtimeLease, 0, len(m.leases))
 	for _, l := range m.leases {
-		out = append(out, l)
+		if l.ID > afterID {
+			out = append(out, l)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	if limit > 0 && len(out) > limit {

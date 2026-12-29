@@ -110,8 +110,8 @@ type Store interface {
 	// RevokeRealtimeLeasesForOperator marks all active leases of operatorID revoked
 	// with retainUntil and returns the member IDs of all leases of operatorID.
 	RevokeRealtimeLeasesForOperator(ctx context.Context, operatorID int64, revokedAt, retainUntil time.Time) ([]string, error)
-	// ListRealtimeLeases returns up to limit persisted realtime leases (active and retained revoked).
-	ListRealtimeLeases(ctx context.Context, limit int) ([]RealtimeLease, error)
+	// ListRealtimeLeases returns up to limit leases in ascending ID order after afterID (active and retained revoked).
+	ListRealtimeLeases(ctx context.Context, afterID int64, limit int) ([]RealtimeLease, error)
 	// MarkRealtimeLeaseRevoked marks leaseID revoked with retainUntil if not already revoked.
 	MarkRealtimeLeaseRevoked(ctx context.Context, leaseID int64, revokedAt, retainUntil time.Time) error
 	// DeleteRealtimeLease removes a revoked lease once its retention window has elapsed.
@@ -148,6 +148,8 @@ type Service struct {
 	realtimeRetainTTL time.Duration
 
 	realtimeMu sync.RWMutex
+	sweepMu    sync.Mutex
+	sweepAfter int64
 
 	tokenKeyMu sync.RWMutex
 	tokenKeys  [][]byte
@@ -381,51 +383,63 @@ func (s *Service) SweepRealtimeSessions(ctx context.Context) error {
 		return nil
 	}
 
-	leases, err := s.store.ListRealtimeLeases(ctx, realtimeSweepBatchLimit)
-	if err != nil {
+	if !s.sweepMu.TryLock() {
+		return nil
+	}
+	defer s.sweepMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(ctx, realtimeSweepBudget)
+	defer cancel()
+	// Resume after the last attempted member if a slow Reverb exhausted
+	// the previous budget. Wrap once so older leases are retried as well.
+	start := s.sweepAfter
+	wrapped := false
+	var firstErr error
+	for {
+		leases, err := s.store.ListRealtimeLeases(ctx, s.sweepAfter, realtimeSweepBatchLimit)
+		if err != nil {
+			return errors.Join(firstErr, err)
+		}
+		for _, lease := range leases {
+			if wrapped && lease.ID > start {
+				s.sweepAfter = 0
+				return firstErr
+			}
+			if err := ctx.Err(); err != nil {
+				return errors.Join(firstErr, err)
+			}
+			s.sweepAfter = lease.ID
+			if err := s.sweepLease(ctx, term, lease, now, retainTTL); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if len(leases) < realtimeSweepBatchLimit {
+			s.sweepAfter = 0
+			if start == 0 || wrapped {
+				return firstErr
+			}
+			wrapped = true
+		}
+	}
+}
+
+func (s *Service) sweepLease(ctx context.Context, term realtime.SessionTerminator, lease RealtimeLease, now time.Time, retainTTL time.Duration) error {
+	if lease.RevokedAt == nil {
+		revoke, err := s.shouldTerminateLease(ctx, lease, now)
+		if err != nil || !revoke {
+			return err
+		}
+		if err := s.store.MarkRealtimeLeaseRevoked(ctx, lease.ID, now, now.Add(retainTTL)); err != nil {
+			return err
+		}
+	}
+	if err := term.TerminateMember(ctx, lease.MemberID); err != nil {
 		return err
 	}
-
-	sweepCtx, cancel := context.WithTimeout(ctx, realtimeSweepBudget)
-	defer cancel()
-
-	var errs []error
-	for _, lease := range leases {
-		if sweepCtx.Err() != nil {
-			errs = append(errs, sweepCtx.Err())
-			break
-		}
-		if lease.RevokedAt != nil {
-			if err := term.TerminateMember(sweepCtx, lease.MemberID); err != nil {
-				errs = append(errs, err)
-				continue
-			}
-			if lease.RetainUntil != nil && !now.Before(*lease.RetainUntil) {
-				if err := s.store.DeleteRealtimeLease(ctx, lease.ID); err != nil {
-					errs = append(errs, err)
-				}
-			}
-			continue
-		}
-
-		revoke, err := s.shouldTerminateLease(ctx, lease, now)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		if !revoke {
-			continue
-		}
-		retainUntil := now.Add(retainTTL)
-		if err := s.store.MarkRealtimeLeaseRevoked(ctx, lease.ID, now, retainUntil); err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		if err := term.TerminateMember(sweepCtx, lease.MemberID); err != nil {
-			errs = append(errs, err)
-		}
+	if lease.RetainUntil != nil && !now.Before(*lease.RetainUntil) {
+		return s.store.DeleteRealtimeLease(ctx, lease.ID)
 	}
-	return errors.Join(errs...)
+	return nil
 }
 
 func (s *Service) shouldTerminateLease(ctx context.Context, lease RealtimeLease, now time.Time) (bool, error) {

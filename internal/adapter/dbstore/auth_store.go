@@ -555,11 +555,11 @@ func (AuthStore) RevokeRealtimeLeasesForOperator(ctx context.Context, operatorID
 	return out, nil
 }
 
-// ListRealtimeLeases returns up to limit persisted realtime leases.
-func (AuthStore) ListRealtimeLeases(ctx context.Context, limit int) ([]auth.RealtimeLease, error) {
+// ListRealtimeLeases returns up to limit leases in ascending ID order after afterID.
+func (AuthStore) ListRealtimeLeases(ctx context.Context, afterID int64, limit int) ([]auth.RealtimeLease, error) {
 	rows, err := db.Select[realtimeLeaseRow](ctx,
-		"select "+realtimeLeaseColumns+" from operator_realtime_leases order by id asc limit ?",
-		limit,
+		"select "+realtimeLeaseColumns+" from operator_realtime_leases where id > ? order by id asc limit ?",
+		afterID, limit,
 	)
 	if err != nil {
 		return nil, mapDBError(err)
