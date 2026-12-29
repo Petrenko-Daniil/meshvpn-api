@@ -71,6 +71,8 @@ type memRateLimiter struct {
 	limit   int
 	window  time.Duration
 	entries map[string]memRateWindow
+	keys    []string
+	next    int
 }
 
 func newMemRateLimiter(limit int, window time.Duration) *memRateLimiter {
@@ -99,14 +101,15 @@ func (l *memRateLimiter) hit(key string, now time.Time) (time.Duration, bool) {
 	defer l.mu.Unlock()
 	w, ok := l.entries[key]
 	if !ok || !now.Before(w.resetAt) {
-		if len(l.entries) >= maxMemLimiterEntries {
-			for k, v := range l.entries {
-				if !now.Before(v.resetAt) {
-					delete(l.entries, k)
-				}
-			}
-			if len(l.entries) >= maxMemLimiterEntries {
-				clear(l.entries)
+		if !ok {
+			// Evict one old key in constant time. Saturation must not
+			// reset the failure counts of all other sources.
+			if len(l.keys) < maxMemLimiterEntries {
+				l.keys = append(l.keys, key)
+			} else {
+				delete(l.entries, l.keys[l.next])
+				l.keys[l.next] = key
+				l.next = (l.next + 1) % len(l.keys)
 			}
 		}
 		w = memRateWindow{resetAt: now.Add(l.window)}
